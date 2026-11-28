@@ -15,6 +15,18 @@ export function parseIsoTimestamp(value: unknown, fallback?: string): string {
   ) {
     return (value as { toDate: () => Date }).toDate().toISOString();
   }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const seconds =
+      typeof record._seconds === 'number'
+        ? record._seconds
+        : typeof record.seconds === 'number'
+        ? record.seconds
+        : null;
+    if (seconds !== null && Number.isFinite(seconds)) {
+      return new Date(seconds * 1000).toISOString();
+    }
+  }
   if (typeof value === 'number' && Number.isFinite(value)) {
     const ms = value < 1e12 ? value * 1000 : value;
     return new Date(ms).toISOString();

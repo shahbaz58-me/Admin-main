@@ -11,6 +11,7 @@ import {
   isValidOrderStoragePath,
 } from '../validation';
 import { mapFirestoreDocToOrder } from '../orderMapper';
+import { mapFirestoreDocToMessage } from '../../hooks/useOrderMessages';
 import { shouldSendStatusEmail } from '../emailjs';
 import { Order } from '../../types';
 
@@ -267,5 +268,65 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
     expect(shouldSendStatusEmail('In Progress', 'Delivered')).toBe('Ready for Review');
     expect(shouldSendStatusEmail('Delivered', 'Completed')).toBe('Complete');
     expect(shouldSendStatusEmail('Under Review', 'Payment Pending')).toBeNull();
+  });
+
+  it('deserializes chat message snapshots using text, content, message, body, and timestamp variants', () => {
+    const textOnlyMsg = mapFirestoreDocToMessage(
+      {
+        id: 'm_text',
+        data: () => ({
+          text: 'Please check the sleeve print dimensions.',
+          uid: 'client_uid_1',
+          name: 'Jane Doe',
+          role: 'client',
+          timestamp: { seconds: 1735689600, nanoseconds: 0 },
+        }),
+      },
+      'brief_123',
+      { collection: 'briefs', parentId: 'brief_123' }
+    );
+    expect(textOnlyMsg.content).toBe('Please check the sleeve print dimensions.');
+    expect(textOnlyMsg.senderId).toBe('client_uid_1');
+    expect(textOnlyMsg.senderName).toBe('Jane Doe');
+    expect(textOnlyMsg.senderRole).toBe('client');
+    expect(textOnlyMsg.readByAdmin).toBe(false);
+    expect(textOnlyMsg.createdAt).toBe('2025-01-01T00:00:00.000Z');
+    expect(textOnlyMsg._sourceCollection).toBe('briefs');
+
+    const adminContentMsg = mapFirestoreDocToMessage(
+      {
+        id: 'm_admin',
+        data: () => ({
+          content: 'Separations uploaded for review.',
+          senderRole: 'Admin',
+          senderId: 'admin_1',
+          createdAt: { toDate: () => new Date('2026-02-01T12:00:00.000Z') },
+          attachments: [{ name: 'proof.png', url: 'https://example.com/proof.png' }],
+        }),
+      },
+      'brief_123'
+    );
+    expect(adminContentMsg.content).toBe('Separations uploaded for review.');
+    expect(adminContentMsg.senderRole).toBe('admin');
+    expect(adminContentMsg.readByAdmin).toBe(true);
+    expect(adminContentMsg.createdAt).toBe('2026-02-01T12:00:00.000Z');
+    expect(adminContentMsg.attachments).toHaveLength(1);
+
+    const nestedMsg = mapFirestoreDocToMessage(
+      {
+        id: 'm_nested',
+        data: () => ({
+          message: { text: 'Nested message body' },
+          sender: { name: 'Studio Rep', role: 'admin', email: 'rep@studio.com' },
+          sentAt: '2026-03-01T08:30:00.000Z',
+        }),
+      },
+      'brief_123'
+    );
+    expect(nestedMsg.content).toBe('Nested message body');
+    expect(nestedMsg.senderRole).toBe('admin');
+    expect(nestedMsg.senderName).toBe('Studio Rep');
+    expect(nestedMsg.senderEmail).toBe('rep@studio.com');
+    expect(nestedMsg.createdAt).toBe('2026-03-01T08:30:00.000Z');
   });
 });

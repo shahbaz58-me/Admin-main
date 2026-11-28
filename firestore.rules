@@ -358,7 +358,10 @@ service cloud.firestore {
             isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data) &&
             incoming().senderRole == 'client' &&
             incoming().senderId == request.auth.uid &&
-            incoming().content is string && incoming().content.size() > 0 && incoming().content.size() <= 2000 &&
+            (
+              ('content' in incoming() && incoming().content is string && incoming().content.size() > 0 && incoming().content.size() <= 2000) ||
+              ('text' in incoming() && incoming().text is string && incoming().text.size() > 0 && incoming().text.size() <= 2000)
+            ) &&
             (!('senderEmail' in incoming()) || (incoming().senderEmail is string && incoming().senderEmail.size() <= 128)) &&
             (!('attachments' in incoming()) || (incoming().attachments is list && incoming().attachments.size() <= 10))
           )

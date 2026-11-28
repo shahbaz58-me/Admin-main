@@ -24,6 +24,7 @@ import {
   FileCheck,
   Link2,
   Clock,
+  Paperclip,
 } from 'lucide-react';
 import { CurrencyCode, DeliverableFile, Order, OrderStatus } from '../types';
 import { ORDER_STATUS_STEPS, STATUS_CONFIG, PAYMENT_STATUS_CONFIG } from '../lib/statusConfig';
@@ -93,6 +94,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     removeDeliverable,
     updateOrderNotes,
     updateOrderSpecs,
+    resolveOrderCollection,
   } = useOrders();
 
   const [activeTab, setActiveTab] = useState<'brief' | 'payment' | 'deliverables' | 'history' | 'chat'>(
@@ -207,7 +209,12 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
   >(null);
 
   // Live order chat
-  const { messages, loading: messagesLoading, sendMessage, markAllAsRead } = useOrderMessages(order.id);
+  const parentCol = resolveOrderCollection(order.id);
+  const { messages, loading: messagesLoading, sendMessage, markAllAsRead } = useOrderMessages(
+    order.id,
+    parentCol,
+    order.sourceBriefId
+  );
   const [chatInput, setChatInput] = useState('');
   const [sendingMsg, setSendingMsg] = useState(false);
 
@@ -3065,6 +3072,14 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                 ) : (
                   messages.map((m) => {
                     const isAdminMsg = m.senderRole === 'admin';
+                    const parsedDate = new Date(m.createdAt);
+                    const formattedTime = Number.isNaN(parsedDate.getTime())
+                      ? ''
+                      : parsedDate.toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        });
+                    const hasAttachments = Array.isArray(m.attachments) && m.attachments.length > 0;
                     return (
                       <div
                         key={m.id}
@@ -3076,22 +3091,55 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                           <span className={`font-bold ${isAdminMsg ? 'text-emerald-800' : 'text-slate-700'}`}>
                             {isAdminMsg ? 'Studio Admin' : m.senderName}
                           </span>
-                          <span>·</span>
-                          <span>
-                            {new Date(m.createdAt).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
-                          </span>
+                          {formattedTime && (
+                            <>
+                              <span>·</span>
+                              <span>{formattedTime}</span>
+                            </>
+                          )}
                         </div>
                         <div
-                          className={`p-3.5 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap shadow-2xs ${
+                          className={`p-3.5 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap shadow-2xs space-y-2 ${
                             isAdminMsg
                               ? 'bg-emerald-600 text-white rounded-tr-xs'
                               : 'bg-white text-slate-900 border border-slate-200 rounded-tl-xs'
                           }`}
                         >
-                          {m.content}
+                          {m.content ? (
+                            <div>{m.content}</div>
+                          ) : !hasAttachments ? (
+                            <div className={isAdminMsg ? 'text-emerald-100 italic text-xs' : 'text-slate-400 italic text-xs'}>
+                              (Empty message)
+                            </div>
+                          ) : null}
+                          {hasAttachments && (
+                            <div className="space-y-1 pt-1">
+                              {m.attachments!.map((att, idx) =>
+                                att.url && isSafeExternalUrl(att.url) ? (
+                                  <a
+                                    key={`${m.id}_att_${idx}`}
+                                    href={att.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className={`flex items-center gap-1.5 text-xs underline ${
+                                      isAdminMsg ? 'text-emerald-50 hover:text-white' : 'text-emerald-700 hover:text-emerald-800'
+                                    }`}
+                                  >
+                                    <Paperclip className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="truncate">{att.name}</span>
+                                  </a>
+                                ) : (
+                                  <div
+                                    key={`${m.id}_att_${idx}`}
+                                    className="flex items-center gap-1.5 text-xs opacity-90"
+                                  >
+                                    <Paperclip className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="truncate">{att.name}</span>
+                                  </div>
+                                )
+                              )}
+                            </div>
+                          )}
                         </div>
                       </div>
                     );

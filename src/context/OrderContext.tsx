@@ -159,6 +159,7 @@ interface OrderContextType {
     result: { emailSent: boolean; emailSentAt?: string; emailDeliveryError?: string }
   ) => Promise<void>;
   deleteOrder: (orderId: string) => Promise<void>;
+  resolveOrderCollection: (orderId: string) => 'orders' | 'briefs';
 }
 
 const OrderContext = createContext<OrderContextType | undefined>(undefined);
@@ -1939,6 +1940,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         createOrder,
         recordEmailDispatchStatus,
         deleteOrder,
+        resolveOrderCollection,
       }}
     >
       {children}

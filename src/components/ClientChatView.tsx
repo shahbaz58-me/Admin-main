@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   MessageSquare,
   Search,
@@ -6,11 +6,13 @@ import {
   FileText,
   CheckCircle2,
   AlertTriangle,
+  Paperclip,
 } from 'lucide-react';
 import { Order } from '../types';
 import { useOrders } from '../context/OrderContext';
 import { useOrderMessages } from '../hooks/useOrderMessages';
 import { STATUS_CONFIG } from '../lib/statusConfig';
+import { isSafeExternalUrl } from '../lib/validation';
 
 interface ClientChatViewProps {
   onSelectOrder: (order: Order) => void;
@@ -21,23 +23,25 @@ export const ClientChatView: React.FC<ClientChatViewProps> = ({
   onSelectOrder,
   initialOrderId,
 }) => {
-  const { orders } = useOrders();
+  const { orders, resolveOrderCollection } = useOrders();
   const [selectedOrderId, setSelectedOrderId] = useState<string>(
     initialOrderId || (orders.length > 0 ? orders[0].id : '')
   );
   const [searchQuery, setSearchQuery] = useState('');
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (initialOrderId) {
       setSelectedOrderId(initialOrderId);
-    } else if (!selectedOrderId && orders.length > 0) {
+    } else if ((!selectedOrderId || !orders.some((o) => o.id === selectedOrderId)) && orders.length > 0) {
       setSelectedOrderId(orders[0].id);
     }
   }, [orders, selectedOrderId, initialOrderId]);
 
   const activeOrder = orders.find((o) => o.id === selectedOrderId);
+  const parentCol = activeOrder ? resolveOrderCollection(activeOrder.id) : 'briefs';
   const { messages, loading: messagesLoading, sendMessage, markAllAsRead } =
-    useOrderMessages(activeOrder?.id || null);
+    useOrderMessages(activeOrder?.id || null, parentCol, activeOrder?.sourceBriefId);
 
   const [inputMessage, setInputMessage] = useState('');
   const [sending, setSending] = useState(false);
@@ -48,6 +52,10 @@ export const ClientChatView: React.FC<ClientChatViewProps> = ({
       markAllAsRead();
     }
   }, [activeOrder, messages, markAllAsRead]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length, activeOrder?.id]);
 
   const filteredOrders = orders.filter((o) => {
     if (!searchQuery.trim()) return true;
@@ -225,6 +233,14 @@ export const ClientChatView: React.FC<ClientChatViewProps> = ({
             ) : (
               messages.map((m) => {
                 const isAdmin = m.senderRole === 'admin';
+                const parsedDate = new Date(m.createdAt);
+                const formattedTime = Number.isNaN(parsedDate.getTime())
+                  ? ''
+                  : parsedDate.toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    });
+                const hasAttachments = Array.isArray(m.attachments) && m.attachments.length > 0;
                 return (
                   <div
                     key={m.id}
@@ -236,27 +252,61 @@ export const ClientChatView: React.FC<ClientChatViewProps> = ({
                       <span className={`font-bold ${isAdmin ? 'text-emerald-800' : 'text-slate-700'}`}>
                         {isAdmin ? 'Studio Pre-Press Admin' : m.senderName}
                       </span>
-                      <span>·</span>
-                      <span>
-                        {new Date(m.createdAt).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </span>
+                      {formattedTime && (
+                        <>
+                          <span>·</span>
+                          <span>{formattedTime}</span>
+                        </>
+                      )}
                     </div>
                     <div
-                      className={`p-4 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap shadow-2xs ${
+                      className={`p-4 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap shadow-2xs space-y-2 ${
                         isAdmin
                           ? 'bg-emerald-600 text-white rounded-tr-xs'
                           : 'bg-white text-slate-900 border border-slate-200 rounded-tl-xs'
                       }`}
                     >
-                      {m.content}
+                      {m.content ? (
+                        <div>{m.content}</div>
+                      ) : !hasAttachments ? (
+                        <div className={isAdmin ? 'text-emerald-100 italic text-xs' : 'text-slate-400 italic text-xs'}>
+                          (Empty message)
+                        </div>
+                      ) : null}
+                      {hasAttachments && (
+                        <div className="space-y-1 pt-1">
+                          {m.attachments!.map((att, idx) =>
+                            att.url && isSafeExternalUrl(att.url) ? (
+                              <a
+                                key={`${m.id}_att_${idx}`}
+                                href={att.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className={`flex items-center gap-1.5 text-xs underline ${
+                                  isAdmin ? 'text-emerald-50 hover:text-white' : 'text-emerald-700 hover:text-emerald-800'
+                                }`}
+                              >
+                                <Paperclip className="w-3.5 h-3.5 shrink-0" />
+                                <span className="truncate">{att.name}</span>
+                              </a>
+                            ) : (
+                              <div
+                                key={`${m.id}_att_${idx}`}
+                                className="flex items-center gap-1.5 text-xs opacity-90"
+                              >
+                                <Paperclip className="w-3.5 h-3.5 shrink-0" />
+                                <span className="truncate">{att.name}</span>
+                              </div>
+                            )
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 );
               })
             )}
+            <div ref={messagesEndRef} />
           </div>
 
           {sendError && (

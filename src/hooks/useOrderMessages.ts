@@ -1,24 +1,181 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   collection,
-  query,
-  orderBy,
   onSnapshot,
   addDoc,
   doc,
   writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { parseIsoTimestamp } from '../lib/orderMapper';
 import { Message } from '../types';
 import { useAuth } from '../context/AuthContext';
 
+export interface MappedOrderMessage extends Message {
+  _sourceCollection?: 'briefs' | 'orders';
+  _sourceParentId?: string;
+}
+
+function extractMessageContent(data: Record<string, unknown>): string {
+  const candidates = [data.content, data.text, data.message, data.body];
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val;
+    }
+  }
+  if (data.message && typeof data.message === 'object') {
+    const nested = data.message as Record<string, unknown>;
+    if (typeof nested.text === 'string' && nested.text.trim()) return nested.text;
+    if (typeof nested.content === 'string' && nested.content.trim()) return nested.content;
+  }
+  if (data.content && typeof data.content === 'object') {
+    const nested = data.content as Record<string, unknown>;
+    if (typeof nested.text === 'string' && nested.text.trim()) return nested.text;
+  }
+  return '';
+}
+
+function normalizeSenderRole(data: Record<string, unknown>): 'admin' | 'client' {
+  if (data.isAdmin === true) return 'admin';
+  const rawSenderObj =
+    data.sender && typeof data.sender === 'object'
+      ? (data.sender as Record<string, unknown>)
+      : null;
+  const rawRole =
+    data.senderRole ??
+    data.role ??
+    data.senderType ??
+    data.from ??
+    rawSenderObj?.role ??
+    (typeof data.sender === 'string' ? data.sender : undefined);
+  if (typeof rawRole === 'string' && rawRole.trim().toLowerCase() === 'admin') {
+    return 'admin';
+  }
+  return 'client';
+}
+
+function normalizeAttachments(
+  raw: unknown
+): { name: string; url: string; size?: string; storagePath?: string }[] {
+  if (!Array.isArray(raw)) return [];
+  const result: { name: string; url: string; size?: string; storagePath?: string }[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (typeof item === 'string' && item.trim()) {
+      const url = item.trim();
+      const tail = url.split('?')[0].split('/').pop() || `attachment_${i + 1}`;
+      result.push({
+        name: decodeURIComponent(tail).slice(0, 128) || `attachment_${i + 1}`,
+        url,
+      });
+    } else if (item && typeof item === 'object') {
+      const f = item as Record<string, unknown>;
+      const url =
+        typeof f.url === 'string'
+          ? f.url.trim()
+          : typeof f.downloadUrl === 'string'
+          ? f.downloadUrl.trim()
+          : typeof f.fileUrl === 'string'
+          ? f.fileUrl.trim()
+          : '';
+      const storagePath =
+        typeof f.storagePath === 'string' && f.storagePath.trim()
+          ? f.storagePath.trim()
+          : undefined;
+      if (!url && !storagePath) continue;
+      const name =
+        (typeof f.name === 'string' && f.name.trim()) ||
+        (typeof f.fileName === 'string' && f.fileName.trim()) ||
+        (typeof f.title === 'string' && f.title.trim()) ||
+        `attachment_${i + 1}`;
+      const size =
+        typeof f.size === 'string' && f.size.trim()
+          ? f.size.trim()
+          : typeof f.fileSize === 'string' && f.fileSize.trim()
+          ? f.fileSize.trim()
+          : undefined;
+      result.push({
+        name,
+        url,
+        ...(size ? { size } : {}),
+        ...(storagePath ? { storagePath } : {}),
+      });
+    }
+  }
+  return result;
+}
+
+export function mapFirestoreDocToMessage(
+  docSnap: { id: string; data: () => Record<string, unknown> | undefined },
+  orderId: string,
+  sourceMeta?: { collection: 'briefs' | 'orders'; parentId: string }
+): MappedOrderMessage {
+  const raw = typeof docSnap.data === 'function' ? docSnap.data() : undefined;
+  const data: Record<string, unknown> = raw && typeof raw === 'object' ? raw : {};
+  const rawSenderObj =
+    data.sender && typeof data.sender === 'object'
+      ? (data.sender as Record<string, unknown>)
+      : null;
+
+  const senderRole = normalizeSenderRole(data);
+  const senderId =
+    (typeof data.senderId === 'string' && data.senderId.trim()) ||
+    (typeof data.uid === 'string' && data.uid.trim()) ||
+    (typeof data.userId === 'string' && data.userId.trim()) ||
+    (typeof data.authorId === 'string' && data.authorId.trim()) ||
+    (typeof rawSenderObj?.uid === 'string' && rawSenderObj.uid.trim()) ||
+    (typeof rawSenderObj?.id === 'string' && rawSenderObj.id.trim()) ||
+    '';
+
+  const senderName =
+    (typeof data.senderName === 'string' && data.senderName.trim()) ||
+    (typeof data.name === 'string' && data.name.trim()) ||
+    (typeof data.authorName === 'string' && data.authorName.trim()) ||
+    (typeof data.displayName === 'string' && data.displayName.trim()) ||
+    (typeof rawSenderObj?.name === 'string' && rawSenderObj.name.trim()) ||
+    (senderRole === 'admin' ? 'Press Ready Studio Admin' : 'Client');
+
+  const senderEmail =
+    (typeof data.senderEmail === 'string' && data.senderEmail.trim()) ||
+    (typeof data.email === 'string' && data.email.trim()) ||
+    (typeof rawSenderObj?.email === 'string' && rawSenderObj.email.trim()) ||
+    '';
+
+  const content = extractMessageContent(data);
+  const attachments = normalizeAttachments(data.attachments ?? data.files);
+  const createdAt = parseIsoTimestamp(
+    data.createdAt ?? data.timestamp ?? data.sentAt ?? data.created_at
+  );
+
+  return {
+    id: docSnap.id,
+    orderId,
+    senderId,
+    senderName,
+    senderRole,
+    senderEmail,
+    content,
+    attachments,
+    readByAdmin:
+      typeof data.readByAdmin === 'boolean' ? data.readByAdmin : senderRole === 'admin',
+    readByClient:
+      typeof data.readByClient === 'boolean' ? data.readByClient : senderRole === 'client',
+    createdAt,
+    ...(sourceMeta
+      ? { _sourceCollection: sourceMeta.collection, _sourceParentId: sourceMeta.parentId }
+      : {}),
+  };
+}
+
 export function useOrderMessages(
   orderId: string | null,
-  parentCollection: 'briefs' | 'orders' = 'briefs'
+  parentCollection: 'briefs' | 'orders' = 'briefs',
+  sourceBriefId?: string | null
 ) {
   const { user, isAdmin } = useAuth();
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [messages, setMessages] = useState<MappedOrderMessage[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const markingReadRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (!orderId || !isAdmin) {
@@ -28,87 +185,147 @@ export function useOrderMessages(
     }
 
     setLoading(true);
-    const messagesPath = `${parentCollection}/${orderId}/messages`;
-    const q = query(collection(db, messagesPath), orderBy('createdAt', 'asc'));
+    const primaryMessagesPath = `${parentCollection}/${orderId}/messages`;
 
-    const unsubscribe = onSnapshot(
-      q,
+    // Also subscribe to canonical /briefs/{sourceBriefId || orderId}/messages if the
+    // order lives in legacy /orders or references a distinct sourceBriefId, so no client
+    // messages are missed regardless of which collection received them.
+    const cleanSourceBriefId =
+      typeof sourceBriefId === 'string' && sourceBriefId.trim() ? sourceBriefId.trim() : null;
+    const secondaryBriefId =
+      parentCollection === 'orders'
+        ? cleanSourceBriefId || orderId
+        : cleanSourceBriefId && cleanSourceBriefId !== orderId
+        ? cleanSourceBriefId
+        : null;
+    const secondaryMessagesPath = secondaryBriefId
+      ? `briefs/${secondaryBriefId}/messages`
+      : null;
+
+    let primaryMap = new Map<string, MappedOrderMessage>();
+    let secondaryMap = new Map<string, MappedOrderMessage>();
+
+    const publishMerged = () => {
+      const merged = new Map<string, MappedOrderMessage>();
+      primaryMap.forEach((msg, id) => merged.set(id, msg));
+      // Canonical /briefs takes precedence if the same message ID exists in both
+      secondaryMap.forEach((msg, id) => merged.set(id, msg));
+
+      const sorted = Array.from(merged.values()).sort((a, b) => {
+        const ta = new Date(a.createdAt).getTime();
+        const tb = new Date(b.createdAt).getTime();
+        return (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0);
+      });
+      setMessages(sorted);
+      setLoading(false);
+    };
+
+    // Query without orderBy('createdAt') so documents using 'timestamp' / 'sentAt'
+    // instead of 'createdAt' are never silently dropped by Firestore.
+    const unsubPrimary = onSnapshot(
+      collection(db, primaryMessagesPath),
       (snapshot) => {
-        const msgs: Message[] = [];
+        const nextMap = new Map<string, MappedOrderMessage>();
         snapshot.forEach((docSnap) => {
-          const data = docSnap.data();
-          msgs.push({
-            id: docSnap.id,
-            orderId,
-            senderId: data.senderId || '',
-            senderName: data.senderName || 'Anonymous',
-            senderRole: data.senderRole || 'client',
-            senderEmail: data.senderEmail || '',
-            content: data.content || '',
-            attachments: Array.isArray(data.attachments) ? data.attachments : [],
-            readByAdmin: data.readByAdmin ?? true,
-            readByClient: data.readByClient ?? false,
-            createdAt: data.createdAt?.toDate
-              ? data.createdAt.toDate().toISOString()
-              : data.createdAt || new Date().toISOString(),
-          });
+          nextMap.set(
+            docSnap.id,
+            mapFirestoreDocToMessage(docSnap, orderId, {
+              collection: parentCollection,
+              parentId: orderId,
+            })
+          );
         });
-        setMessages(msgs);
-        setLoading(false);
+        primaryMap = nextMap;
+        publishMerged();
       },
       (error) => {
         setLoading(false);
         try {
-          handleFirestoreError(error, OperationType.LIST, messagesPath);
+          handleFirestoreError(error, OperationType.LIST, primaryMessagesPath);
         } catch {
-          // Handled via handleFirestoreError
+          // Logged via handleFirestoreError
         }
       }
     );
 
-    return () => unsubscribe();
-  }, [orderId, parentCollection, isAdmin]);
-
-  const sendMessage = async (
-    content: string,
-    attachments: { name: string; url: string; size?: string; storagePath?: string }[] = []
-  ) => {
-    if (!orderId || !content.trim() || !user?.uid) return;
-
-    const messagesPath = `${parentCollection}/${orderId}/messages`;
-    try {
-      await addDoc(collection(db, messagesPath), {
-        senderId: user.uid,
-        senderName: user.displayName || 'Press Ready Studio Admin',
-        senderRole: 'admin',
-        senderEmail: user.email || '',
-        content: content.trim().slice(0, 2000),
-        attachments,
-        readByAdmin: true,
-        readByClient: false,
-        createdAt: new Date().toISOString(),
-        lastSyncedBy: 'admin_panel',
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, messagesPath);
+    let unsubSecondary: (() => void) | null = null;
+    if (secondaryMessagesPath && secondaryMessagesPath !== primaryMessagesPath && secondaryBriefId) {
+      unsubSecondary = onSnapshot(
+        collection(db, secondaryMessagesPath),
+        (snapshot) => {
+          const nextMap = new Map<string, MappedOrderMessage>();
+          snapshot.forEach((docSnap) => {
+            nextMap.set(
+              docSnap.id,
+              mapFirestoreDocToMessage(docSnap, orderId, {
+                collection: 'briefs',
+                parentId: secondaryBriefId,
+              })
+            );
+          });
+          secondaryMap = nextMap;
+          publishMerged();
+        },
+        () => {
+          // Secondary fallback listener failure should not block primary thread
+        }
+      );
     }
-  };
 
-  const markAllAsRead = async () => {
-    if (!orderId || messages.length === 0) return;
+    return () => {
+      unsubPrimary();
+      if (unsubSecondary) unsubSecondary();
+    };
+  }, [orderId, parentCollection, sourceBriefId, isAdmin]);
+
+  const sendMessage = useCallback(
+    async (
+      content: string,
+      attachments: { name: string; url: string; size?: string; storagePath?: string }[] = []
+    ) => {
+      if (!orderId || !content.trim() || !user?.uid) return;
+
+      const messagesPath = `${parentCollection}/${orderId}/messages`;
+      try {
+        await addDoc(collection(db, messagesPath), {
+          senderId: user.uid,
+          senderName: user.displayName || 'Press Ready Studio Admin',
+          senderRole: 'admin',
+          senderEmail: user.email || '',
+          content: content.trim().slice(0, 2000),
+          attachments,
+          readByAdmin: true,
+          readByClient: false,
+          createdAt: new Date().toISOString(),
+          lastSyncedBy: 'admin_panel',
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, messagesPath);
+      }
+    },
+    [orderId, parentCollection, user?.uid, user?.displayName, user?.email]
+  );
+
+  const markAllAsRead = useCallback(async () => {
+    if (!orderId || messages.length === 0 || markingReadRef.current) return;
     const unread = messages.filter((m) => !m.readByAdmin);
     if (unread.length === 0) return;
 
+    markingReadRef.current = true;
     try {
       const batch = writeBatch(db);
       unread.forEach((m) => {
-        batch.update(doc(db, `${parentCollection}/${orderId}/messages`, m.id), { readByAdmin: true });
+        const col = m._sourceCollection || parentCollection;
+        const pid = m._sourceParentId || orderId;
+        batch.update(doc(db, `${col}/${pid}/messages`, m.id), { readByAdmin: true });
       });
       await batch.commit();
     } catch (err) {
       console.warn('Could not mark messages as read:', err);
+    } finally {
+      markingReadRef.current = false;
     }
-  };
+  }, [orderId, parentCollection, messages]);
 
   return {
     messages,
