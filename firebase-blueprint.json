@@ -1,0 +1,671 @@
+{
+  "entities": {
+    "Admin": {
+      "title": "Admin",
+      "description": "Authorized admin users keyed by Firebase Auth UID",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Verified email address of the administrator",
+          "maxLength": 128
+        },
+        "role": {
+          "type": "string",
+          "description": "Role level of the admin",
+          "enum": ["superadmin", "admin", "designer"]
+        },
+        "addedAt": {
+          "type": "string",
+          "description": "ISO timestamp when admin was added",
+          "maxLength": 64
+        },
+        "addedBy": {
+          "type": "string",
+          "description": "Email of admin who granted access",
+          "maxLength": 128
+        }
+      },
+      "required": ["email", "role"]
+    },
+    "AdminInvite": {
+      "title": "AdminInvite",
+      "description": "Email-keyed allowlist invitations claimed upon Google sign-in",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Lowercase invited email matching document ID",
+          "maxLength": 128
+        },
+        "role": {
+          "type": "string",
+          "description": "Role granted upon sign-in",
+          "enum": ["admin", "designer"]
+        },
+        "addedAt": {
+          "type": "string",
+          "description": "ISO timestamp when invitation was created",
+          "maxLength": 64
+        },
+        "addedBy": {
+          "type": "string",
+          "description": "Email of admin who created the invitation",
+          "maxLength": 128
+        }
+      },
+      "required": ["email", "role"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer artwork orders, independent payment details, deliverables, revision history, and activity log",
+      "type": "object",
+      "properties": {
+        "orderNumber": {
+          "type": "string",
+          "description": "Human readable order identifier",
+          "maxLength": 32
+        },
+        "clientName": {
+          "type": "string",
+          "description": "Client full name",
+          "maxLength": 100
+        },
+        "clientEmail": {
+          "type": "string",
+          "description": "Client email address",
+          "maxLength": 128
+        },
+        "clientCompany": {
+          "type": "string",
+          "description": "Client print shop or apparel brand",
+          "maxLength": 128
+        },
+        "clientPhone": {
+          "type": "string",
+          "description": "Client contact phone number",
+          "maxLength": 32
+        },
+        "designName": {
+          "type": "string",
+          "description": "Artwork title or job name",
+          "maxLength": 128
+        },
+        "serviceType": {
+          "type": "string",
+          "description": "Type of pre-press artwork service requested",
+          "maxLength": 64
+        },
+        "printMethod": {
+          "type": "string",
+          "description": "Target printing or decoration method",
+          "maxLength": 64
+        },
+        "dimensions": {
+          "type": "string",
+          "description": "Desired print output dimensions",
+          "maxLength": 64
+        },
+        "colorRequirements": {
+          "type": "string",
+          "description": "Pantone spot colors, CMYK, or stitch colors",
+          "maxLength": 256
+        },
+        "garmentType": {
+          "type": "string",
+          "description": "Apparel garment style and color",
+          "maxLength": 128
+        },
+        "turnaroundUrgency": {
+          "type": "string",
+          "description": "Rush or standard delivery timeframe",
+          "maxLength": 64
+        },
+        "numberOfItems": {
+          "type": "integer",
+          "description": "Number of artwork items or designs requested in the brief"
+        },
+        "artworkComplexity": {
+          "type": "string",
+          "description": "Artwork complexity level selected on the client brief",
+          "maxLength": 64
+        },
+        "numberOfRevisions": {
+          "type": "integer",
+          "description": "Number of included revisions for the order"
+        },
+        "deliveryRevisionsUnlocked": {
+          "type": "boolean",
+          "description": "Whether an authorized admin explicitly reopened Delivery Time and Revisions editing after payment verification"
+        },
+        "sourceBriefId": {
+          "type": "string",
+          "description": "Linked document ID from the Client Database briefs collection",
+          "maxLength": 128
+        },
+        "clientUid": {
+          "type": "string",
+          "description": "Immutable Firebase Auth UID of the owning client",
+          "maxLength": 128
+        },
+        "briefInstructions": {
+          "type": "string",
+          "description": "Detailed client notes and artwork instructions",
+          "maxLength": 4000
+        },
+        "emailSent": {
+          "type": "boolean",
+          "description": "Whether client invitation email was dispatched"
+        },
+        "emailSentAt": {
+          "type": "string",
+          "description": "ISO timestamp when client invitation email was dispatched",
+          "maxLength": 64
+        },
+        "emailDeliveryError": {
+          "type": "string",
+          "description": "Latest email dispatch error if automated delivery failed",
+          "maxLength": 500
+        },
+        "internalAdminNotes": {
+          "type": "string",
+          "description": "Private admin production notes never exposed to clients",
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "description": "Current lifecycle status of the artwork order",
+          "enum": [
+            "Under Review",
+            "Payment Pending",
+            "In Progress",
+            "Delivered",
+            "In Revision",
+            "Completed"
+          ]
+        },
+        "quoteAmount": {
+          "type": "number",
+          "description": "Independent project fee for this specific brief"
+        },
+        "currency": {
+          "type": "string",
+          "description": "Currency code for the project fee",
+          "enum": ["USD", "EUR", "GBP", "CAD", "AUD"]
+        },
+        "quoteBreakdown": {
+          "type": "string",
+          "description": "Itemized details of the quote",
+          "maxLength": 500
+        },
+        "paymentLink": {
+          "type": "string",
+          "description": "Verified HTTPS payment link specific to this order",
+          "maxLength": 2048
+        },
+        "paymentInstructions": {
+          "type": "string",
+          "description": "Optional instructions for completing payment",
+          "maxLength": 1000
+        },
+        "paymentStatus": {
+          "type": "string",
+          "description": "Payment condition of the order",
+          "enum": [
+            "Unquoted",
+            "Quote Sent",
+            "Pending Payment",
+            "Paid",
+            "Waived",
+            "Refunded"
+          ]
+        },
+        "paymentRequestedAt": {
+          "type": "string",
+          "description": "ISO timestamp when admin sent the payment request",
+          "maxLength": 64
+        },
+        "paymentRequestedBy": {
+          "type": "string",
+          "description": "Admin email who sent the payment request",
+          "maxLength": 128
+        },
+        "paymentVerifiedAt": {
+          "type": "string",
+          "description": "ISO timestamp when admin manually verified payment",
+          "maxLength": 64
+        },
+        "paymentVerifiedBy": {
+          "type": "string",
+          "description": "Admin email who manually verified payment",
+          "maxLength": 128
+        },
+        "paymentReference": {
+          "type": "string",
+          "description": "Optional provider transaction reference recorded by admin",
+          "maxLength": 128
+        },
+        "revisionNotes": {
+          "type": "string",
+          "description": "Latest revision feedback requested by client",
+          "maxLength": 2000
+        },
+        "revisionRequestedAt": {
+          "type": "string",
+          "description": "ISO timestamp of latest client revision request",
+          "maxLength": 64
+        },
+        "acceptedAt": {
+          "type": "string",
+          "description": "ISO timestamp when client accepted final delivery",
+          "maxLength": 64
+        },
+        "proofUrl": {
+          "type": "string",
+          "description": "Verified HTTPS URL for the client proof preview",
+          "maxLength": 2048
+        },
+        "finalFilesUrl": {
+          "type": "string",
+          "description": "Verified HTTPS URL for the final print-ready files archive or download link",
+          "maxLength": 2048
+        },
+        "watermarkedProofUrl": {
+          "type": "string",
+          "description": "Verified HTTPS URL for the watermarked proof preview for client review",
+          "maxLength": 2048
+        },
+        "watermarkedProofStoragePath": {
+          "type": "string",
+          "description": "Optional Firebase Storage path of the uploaded watermarked proof preview",
+          "maxLength": 512
+        },
+        "finalPrintReadyUrls": {
+          "type": "array",
+          "description": "Verified HTTPS URLs for final print-ready files (AI, EPS, PDF, 300 DPI PNG)"
+        },
+        "proofReadyAt": {
+          "type": "string",
+          "description": "ISO timestamp when proof and deliverables were marked Ready for Review",
+          "maxLength": 64
+        },
+        "reviewNotes": {
+          "type": "string",
+          "description": "Admin review update note visible to the client",
+          "maxLength": 2000
+        },
+        "clientReviewUpdate": {
+          "type": "string",
+          "description": "Client-visible review status update recorded by studio admin",
+          "maxLength": 2000
+        },
+        "reviewRecordedAt": {
+          "type": "string",
+          "description": "ISO timestamp when admin recorded the brief review update",
+          "maxLength": 64
+        },
+        "reviewRecordedBy": {
+          "type": "string",
+          "description": "Admin email who recorded the brief review update",
+          "maxLength": 128
+        },
+        "clientAcceptanceNotes": {
+          "type": "string",
+          "description": "Optional client note recorded upon final delivery acceptance",
+          "maxLength": 1000
+        },
+        "clientFeedback": {
+          "type": "string",
+          "description": "Client acceptance or review feedback note",
+          "maxLength": 1000
+        },
+        "clientPaymentConfirmedAt": {
+          "type": "string",
+          "description": "ISO timestamp when client reported completing external payment (advisory only; admin still verifies manually)",
+          "maxLength": 64
+        },
+        "clientPaymentReference": {
+          "type": "string",
+          "description": "Optional payment reference entered by the client pending admin verification",
+          "maxLength": 128
+        },
+        "deliverableSummaries": {
+          "type": "array",
+          "description": "Sanitized file metadata (name, size, format, version) visible to clients without exposing locked download URLs"
+        },
+        "briefNumber": {
+          "type": "string",
+          "description": "Compatibility alias for orderNumber on client-created brief documents",
+          "maxLength": 32
+        },
+        "artworkTitle": {
+          "type": "string",
+          "description": "Compatibility alias for designName on client-created brief documents",
+          "maxLength": 128
+        },
+        "amount": {
+          "type": "number",
+          "description": "Compatibility alias for quoteAmount on canonical brief documents"
+        },
+        "paymentUrl": {
+          "type": "string",
+          "description": "Compatibility alias for paymentLink on canonical brief documents",
+          "maxLength": 2048
+        },
+        "deliveryTime": {
+          "type": "string",
+          "description": "Compatibility alias for turnaroundUrgency on canonical brief documents",
+          "maxLength": 64
+        }
+      },
+      "required": ["orderNumber", "clientName", "clientEmail", "designName", "status", "paymentStatus"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Real-time chat messages between admin and client on an order",
+      "type": "object",
+      "properties": {
+        "senderId": {
+          "type": "string",
+          "description": "Auth UID of sender",
+          "maxLength": 128
+        },
+        "senderName": {
+          "type": "string",
+          "description": "Display name of sender",
+          "maxLength": 100
+        },
+        "senderRole": {
+          "type": "string",
+          "description": "Role of the message sender",
+          "enum": ["admin", "client"]
+        },
+        "senderEmail": {
+          "type": "string",
+          "description": "Email address of sender",
+          "maxLength": 128
+        },
+        "content": {
+          "type": "string",
+          "description": "Message text content",
+          "maxLength": 2000
+        },
+        "readByAdmin": {
+          "type": "boolean",
+          "description": "Whether an admin has seen the message"
+        },
+        "readByClient": {
+          "type": "boolean",
+          "description": "Whether client has seen the message"
+        }
+      },
+      "required": ["senderId", "senderName", "senderRole", "content"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "System and customer action alerts for admins",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Classification of notification event",
+          "enum": ["new_brief", "new_message", "revision_requested", "payment_made", "status_change", "order_completed"]
+        },
+        "title": {
+          "type": "string",
+          "description": "Headline of the alert",
+          "maxLength": 128
+        },
+        "message": {
+          "type": "string",
+          "description": "Brief description of the action",
+          "maxLength": 500
+        },
+        "orderId": {
+          "type": "string",
+          "description": "Associated order ID",
+          "maxLength": 128
+        },
+        "orderNumber": {
+          "type": "string",
+          "description": "Associated human readable order number",
+          "maxLength": 32
+        },
+        "read": {
+          "type": "boolean",
+          "description": "Read status of notification"
+        }
+      },
+      "required": ["type", "title", "message", "orderId", "read"]
+    },
+    "SyncLog": {
+      "title": "SyncLog",
+      "description": "Audit trail of synchronization attempts, status transitions, retries, and errors in the Admin Database",
+      "type": "object",
+      "properties": {
+        "direction": {
+          "type": "string",
+          "description": "Synchronization direction or stream source",
+          "enum": ["client_to_admin", "admin_to_client", "admin_db_listener"]
+        },
+        "operation": {
+          "type": "string",
+          "description": "Operation executed during synchronization",
+          "enum": ["create", "update", "delete", "sync_check", "retry"]
+        },
+        "status": {
+          "type": "string",
+          "description": "Current synchronization audit status",
+          "enum": ["pending", "retrying", "success", "failed", "skipped"]
+        },
+        "sourceDatabase": {
+          "type": "string",
+          "description": "Identifier of source Firestore database",
+          "maxLength": 128
+        },
+        "targetDatabase": {
+          "type": "string",
+          "description": "Identifier of target Firestore database",
+          "maxLength": 128
+        },
+        "sourceDocId": {
+          "type": "string",
+          "description": "Document ID in source database",
+          "maxLength": 128
+        },
+        "targetDocId": {
+          "type": "string",
+          "description": "Document ID in target database",
+          "maxLength": 128
+        },
+        "orderNumber": {
+          "type": "string",
+          "description": "Associated order number",
+          "maxLength": 32
+        },
+        "retryCount": {
+          "type": "integer",
+          "description": "Number of retry attempts performed"
+        },
+        "maxRetries": {
+          "type": "integer",
+          "description": "Configured maximum retry attempts"
+        },
+        "payloadHash": {
+          "type": "string",
+          "description": "Deterministic SHA-256 hash of synchronized payload for deduplication",
+          "maxLength": 128
+        },
+        "errorCode": {
+          "type": "string",
+          "description": "Error code if synchronization attempt failed",
+          "maxLength": 64
+        },
+        "errorMessage": {
+          "type": "string",
+          "description": "Sanitized error details recorded for troubleshooting",
+          "maxLength": 1000
+        },
+        "details": {
+          "type": "string",
+          "description": "Human-readable audit summary of sync attempt",
+          "maxLength": 1000
+        },
+        "actorEmail": {
+          "type": "string",
+          "description": "Email of admin or system actor initiating sync",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO timestamp when sync log entry was created",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO timestamp of latest status or retry update",
+          "maxLength": 64
+        },
+        "lastRetryAt": {
+          "type": "string",
+          "description": "ISO timestamp of most recent retry attempt",
+          "maxLength": 64
+        },
+        "resolvedAt": {
+          "type": "string",
+          "description": "ISO timestamp when synchronization succeeded",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "direction",
+        "operation",
+        "status",
+        "sourceDatabase",
+        "targetDatabase",
+        "retryCount",
+        "maxRetries",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MailMessage": {
+      "title": "MailMessage",
+      "description": "Outbound email documents queued by Cloud Functions for the Firebase Trigger Email extension",
+      "type": "object",
+      "properties": {
+        "to": {
+          "type": "array",
+          "description": "Recipient email addresses"
+        },
+        "from": {
+          "type": "string",
+          "description": "Sender email address",
+          "maxLength": 128
+        },
+        "orderId": {
+          "type": "string",
+          "description": "Associated order document ID",
+          "maxLength": 128
+        },
+        "orderNumber": {
+          "type": "string",
+          "description": "Associated order number",
+          "maxLength": 32
+        },
+        "statusStage": {
+          "type": "string",
+          "description": "Notification stage that triggered the email",
+          "enum": ["Ready for Review", "Complete"]
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO timestamp when email document was queued",
+          "maxLength": 64
+        }
+      },
+      "required": ["to", "message"]
+    },
+    "StatusEmailLog": {
+      "title": "StatusEmailLog",
+      "description": "Idempotency and delivery audit records for automated status-change emails",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "description": "Associated order document ID",
+          "maxLength": 128
+        },
+        "stage": {
+          "type": "string",
+          "description": "Email notification stage",
+          "enum": ["Ready for Review", "Complete"]
+        },
+        "provider": {
+          "type": "string",
+          "description": "Email delivery provider used",
+          "enum": ["sendgrid", "firebase_extension"]
+        },
+        "status": {
+          "type": "string",
+          "description": "Delivery status",
+          "enum": ["processing", "sent", "queued_extension", "skipped", "failed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO timestamp when notification processing began",
+          "maxLength": 64
+        }
+      },
+      "required": ["orderId", "stage", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": "Admin",
+      "description": "Authorized administrators keyed by Auth UID"
+    },
+    "/adminInvites/{inviteEmail}": {
+      "schema": "AdminInvite",
+      "description": "Invited administrators allowlisted by verified email"
+    },
+    "/briefs/{briefId}": {
+      "schema": "Order",
+      "description": "Canonical shared artwork briefs collection on ai-studio-7913c6fb-2aa9-4386-acf7-210eb4b17b26 used by both Client Website and Admin Panel. Admins have full access; clients have ownership-scoped read, submission, payment confirmation, revision, and acceptance rights."
+    },
+    "/briefs/{briefId}/messages/{messageId}": {
+      "schema": "Message",
+      "description": "Canonical shared message thread between admin and client for the brief."
+    },
+    "/orders/{orderId}": {
+      "schema": "Order",
+      "description": "Legacy artwork orders collection retained for backward compatibility."
+    },
+    "/orders/{orderId}/messages/{messageId}": {
+      "schema": "Message",
+      "description": "Legacy order message thread retained for backward compatibility."
+    },
+    "/notifications/{notificationId}": {
+      "schema": "Notification",
+      "description": "Admin notifications for new briefs, messages, revisions, payments, and order acceptance"
+    },
+    "/sync_logs/{syncLogId}": {
+      "schema": "SyncLog",
+      "description": "Audit logs tracking synchronization status, retry counts, and errors in the Admin Database"
+    },
+    "/mail/{mailId}": {
+      "schema": "MailMessage",
+      "description": "Server-generated email queue consumed by the Firebase Trigger Email extension"
+    },
+    "/status_email_logs/{logId}": {
+      "schema": "StatusEmailLog",
+      "description": "Server-side idempotency and audit log for status notification emails"
+    },
+    "/test/{testId}": {
+      "schema": {
+        "$ref": "#/entities/Admin"
+      },
+      "description": "Firestore connection validation path (Admin-only)"
+    }
+  }
+}

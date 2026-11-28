@@ -1,0 +1,457 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email is string;
+    }
+
+    function isPrimarySuperAdmin() {
+      return isEmailVerified() && request.auth.token.email.lower() == 'txrespect6@gmail.com';
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        isPrimarySuperAdmin() ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        exists(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower()))
+      );
+    }
+
+    function isManagerAdmin() {
+      return isEmailVerified() && (
+        isPrimarySuperAdmin() ||
+        (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role in ['superadmin', 'admin']
+        ) ||
+        (
+          exists(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())) &&
+          get(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())).data.role == 'admin'
+        )
+      );
+    }
+
+    function isClientBriefOwner(data) {
+      return isSignedIn() && (
+        ('clientUid' in data && data.clientUid == request.auth.uid) ||
+        ('clientEmail' in data && isEmailVerified() && data.clientEmail.lower() == request.auth.token.email.lower()) ||
+        ('email' in data && isEmailVerified() && data.email.lower() == request.auth.token.email.lower())
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailId(emailId) {
+      return emailId is string && emailId.size() > 3 && emailId.size() <= 128 &&
+        emailId.matches('^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isLowercaseEmailId(emailId) {
+      return emailId is string && emailId.size() > 3 && emailId.size() <= 128 &&
+        emailId == emailId.lower() &&
+        emailId.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function isValidAdminInvite(data, inviteEmail) {
+      return data.keys().hasAll(['email', 'role']) &&
+        data.keys().hasOnly(['email', 'role', 'addedAt', 'addedBy']) &&
+        data.email is string &&
+        data.email.size() > 3 &&
+        data.email.size() <= 128 &&
+        data.email == data.email.lower() &&
+        data.email == inviteEmail &&
+        data.role in ['admin', 'designer'] &&
+        (!('addedAt' in data) || (data.addedAt is string && data.addedAt.size() <= 64)) &&
+        (!('addedBy' in data) || (data.addedBy is string && data.addedBy.size() <= 128));
+    }
+
+    function isValidOrderStatus(status) {
+      return status in [
+        'Under Review',
+        'Payment Pending',
+        'In Progress',
+        'Delivered',
+        'In Revision',
+        'Completed',
+        'Brief Submitted',
+        'Brief Reviewed',
+        'Order In Progress',
+        'Ready for Review',
+        'Revision Requested',
+        'Order Completed'
+      ];
+    }
+
+    function isValidPaymentStatus(status) {
+      return status in ['Unquoted', 'Quote Sent', 'Pending Payment', 'Paid', 'Waived', 'Refunded'];
+    }
+
+    function isValidPaymentLink(link) {
+      return link == '' || (link is string && link.size() <= 2048 && link.matches('^https://[^\\s]+$'));
+    }
+
+    function isValidSyncLog(data) {
+      return data.keys().hasAll([
+        'direction',
+        'operation',
+        'status',
+        'sourceDatabase',
+        'targetDatabase',
+        'retryCount',
+        'maxRetries',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'direction',
+        'operation',
+        'status',
+        'sourceDatabase',
+        'targetDatabase',
+        'sourceDocId',
+        'targetDocId',
+        'orderNumber',
+        'retryCount',
+        'maxRetries',
+        'payloadHash',
+        'errorCode',
+        'errorMessage',
+        'details',
+        'actorEmail',
+        'createdAt',
+        'updatedAt',
+        'lastRetryAt',
+        'resolvedAt'
+      ]) &&
+      data.direction in ['client_to_admin', 'admin_to_client', 'admin_db_listener'] &&
+      data.operation in ['create', 'update', 'delete', 'sync_check', 'retry'] &&
+      data.status in ['pending', 'retrying', 'success', 'failed', 'skipped'] &&
+      data.sourceDatabase is string && data.sourceDatabase.size() > 0 && data.sourceDatabase.size() <= 128 &&
+      data.targetDatabase is string && data.targetDatabase.size() > 0 && data.targetDatabase.size() <= 128 &&
+      (!('sourceDocId' in data) || (data.sourceDocId is string && data.sourceDocId.size() <= 128)) &&
+      (!('targetDocId' in data) || (data.targetDocId is string && data.targetDocId.size() <= 128)) &&
+      (!('orderNumber' in data) || (data.orderNumber is string && data.orderNumber.size() <= 32)) &&
+      data.retryCount is int && data.retryCount >= 0 && data.retryCount <= 20 &&
+      data.maxRetries is int && data.maxRetries >= 0 && data.maxRetries <= 20 &&
+      (!('payloadHash' in data) || (data.payloadHash is string && data.payloadHash.size() <= 128)) &&
+      (!('errorCode' in data) || (data.errorCode is string && data.errorCode.size() <= 64)) &&
+      (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 1000)) &&
+      (!('details' in data) || (data.details is string && data.details.size() <= 1000)) &&
+      (!('actorEmail' in data) || (data.actorEmail is string && data.actorEmail.size() <= 128)) &&
+      data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64 &&
+      data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64 &&
+      (!('lastRetryAt' in data) || (data.lastRetryAt is string && data.lastRetryAt.size() <= 64)) &&
+      (!('resolvedAt' in data) || (data.resolvedAt is string && data.resolvedAt.size() <= 64));
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Connection test document (admin get only, no collection listing)
+    match /test/{testId} {
+      allow get: if isValidId(testId) && isAdmin();
+    }
+
+    // Admins collection (keyed by Firebase Auth UID)
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && isEmailVerified() && (request.auth.uid == adminId || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(adminId) && isEmailVerified() &&
+        incoming().keys().hasAll(['email', 'role']) &&
+        incoming().keys().hasOnly(['email', 'role', 'addedAt', 'addedBy']) &&
+        isLowercaseEmailId(incoming().email) &&
+        (!('addedAt' in incoming()) || (incoming().addedAt is string && incoming().addedAt.size() <= 64)) &&
+        (!('addedBy' in incoming()) || (incoming().addedBy is string && incoming().addedBy.size() <= 128)) && (
+          (
+            isManagerAdmin() &&
+            (
+              incoming().role in ['admin', 'designer'] ||
+              (isPrimarySuperAdmin() && incoming().role == 'superadmin')
+            )
+          ) ||
+          (
+            request.auth.uid == adminId &&
+            exists(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())) &&
+            incoming().email == request.auth.token.email.lower() &&
+            incoming().role == get(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())).data.role &&
+            incoming().role in ['admin', 'designer']
+          )
+        );
+      allow delete: if isValidId(adminId) && isManagerAdmin() &&
+        request.auth.uid != adminId &&
+        existing().email.lower() != 'txrespect6@gmail.com';
+    }
+
+    // Email-keyed admin invitations allowlist (lowercase document IDs strictly enforced on writes)
+    match /adminInvites/{inviteEmail} {
+      allow get: if isValidEmailId(inviteEmail) && isEmailVerified() &&
+        (isAdmin() || (inviteEmail == inviteEmail.lower() && request.auth.token.email.lower() == inviteEmail));
+      allow list: if isAdmin();
+      allow create, update: if isLowercaseEmailId(inviteEmail) &&
+        inviteEmail == inviteEmail.lower() &&
+        isManagerAdmin() &&
+        isValidAdminInvite(incoming(), inviteEmail);
+      allow delete: if isValidEmailId(inviteEmail) && isManagerAdmin() &&
+        inviteEmail.lower() != 'txrespect6@gmail.com';
+    }
+
+    // Canonical Admin DB Orders collection (strictly Admin-only; Client Website never accesses Admin DB directly)
+    match /orders/{orderId} {
+      allow list: if isAdmin();
+      allow get: if isValidId(orderId) && isAdmin();
+
+      allow create: if isValidId(orderId) &&
+        isAdmin() &&
+        isValidOrderStatus(incoming().status) &&
+        isValidPaymentStatus(incoming().paymentStatus) &&
+        (!('quoteAmount' in incoming()) || (incoming().quoteAmount is number && incoming().quoteAmount >= 0)) &&
+        (!('paymentLink' in incoming()) || isValidPaymentLink(incoming().paymentLink)) &&
+        (!('briefInstructions' in incoming()) || (incoming().briefInstructions is string && incoming().briefInstructions.size() <= 4000)) &&
+        incoming().orderNumber is string && incoming().orderNumber.size() > 0 && incoming().orderNumber.size() <= 32 &&
+        incoming().clientName is string && incoming().clientName.size() > 0 && incoming().clientName.size() <= 100 &&
+        incoming().clientEmail is string && incoming().clientEmail.size() > 3 && incoming().clientEmail.size() <= 128 &&
+        incoming().designName is string && incoming().designName.size() > 0 && incoming().designName.size() <= 128;
+
+      allow update: if isValidId(orderId) &&
+        isAdmin() &&
+        isValidOrderStatus(incoming().status) &&
+        isValidPaymentStatus(incoming().paymentStatus) &&
+        (!('quoteAmount' in incoming()) || (incoming().quoteAmount is number && incoming().quoteAmount >= 0)) &&
+        (!('paymentLink' in incoming()) || isValidPaymentLink(incoming().paymentLink)) &&
+        (!('briefInstructions' in incoming()) || (incoming().briefInstructions is string && incoming().briefInstructions.size() <= 4000)) &&
+        (!('reviewNotes' in incoming()) || (incoming().reviewNotes is string && incoming().reviewNotes.size() <= 2000)) &&
+        (!('clientReviewUpdate' in incoming()) || (incoming().clientReviewUpdate is string && incoming().clientReviewUpdate.size() <= 2000));
+
+      // Only manager admins can delete orders
+      allow delete: if isValidId(orderId) && isManagerAdmin();
+
+      // Messages subcollection (strictly Admin-only in Admin DB; Cloud Functions sync to/from Client DB)
+      match /messages/{messageId} {
+        allow list: if isValidId(orderId) && isAdmin();
+        allow get: if isValidId(orderId) && isValidId(messageId) && isAdmin();
+
+        allow create: if isValidId(orderId) && isValidId(messageId) &&
+          isAdmin() &&
+          incoming().senderRole == 'admin' &&
+          incoming().senderId == request.auth.uid &&
+          incoming().content is string && incoming().content.size() > 0 && incoming().content.size() <= 2000 &&
+          (!('senderEmail' in incoming()) || (incoming().senderEmail is string && incoming().senderEmail.size() <= 128)) &&
+          (!('attachments' in incoming()) || (incoming().attachments is list && incoming().attachments.size() <= 10));
+
+        allow update: if isValidId(orderId) && isValidId(messageId) &&
+          isAdmin() &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['readByAdmin']) &&
+          incoming().readByAdmin is bool;
+
+        allow delete: if isValidId(orderId) && isValidId(messageId) && isAdmin();
+      }
+    }
+
+    // Canonical Shared Briefs collection (/briefs) used by both Client Website and Admin Panel on ai-studio-7913c6fb-2aa9-4386-acf7-210eb4b17b26
+    match /briefs/{briefId} {
+      allow list: if isAdmin() || (isSignedIn() && isClientBriefOwner(resource.data));
+      allow get: if isValidId(briefId) && (isAdmin() || isClientBriefOwner(resource.data));
+
+      allow create: if isValidId(briefId) && (
+        (
+          isAdmin() &&
+          isValidOrderStatus(incoming().status) &&
+          isValidPaymentStatus(incoming().paymentStatus) &&
+          (!('quoteAmount' in incoming()) || (incoming().quoteAmount is number && incoming().quoteAmount >= 0)) &&
+          (!('amount' in incoming()) || (incoming().amount is number && incoming().amount >= 0)) &&
+          (!('paymentLink' in incoming()) || isValidPaymentLink(incoming().paymentLink)) &&
+          (!('paymentUrl' in incoming()) || isValidPaymentLink(incoming().paymentUrl)) &&
+          (!('briefInstructions' in incoming()) || (incoming().briefInstructions is string && incoming().briefInstructions.size() <= 4000)) &&
+          (!('reviewNotes' in incoming()) || (incoming().reviewNotes is string && incoming().reviewNotes.size() <= 2000)) &&
+          (!('clientReviewUpdate' in incoming()) || (incoming().clientReviewUpdate is string && incoming().clientReviewUpdate.size() <= 2000))
+        ) || (
+          isSignedIn() &&
+          isClientBriefOwner(incoming()) &&
+          isValidOrderStatus(incoming().status) &&
+          incoming().status in ['Under Review', 'Brief Submitted'] &&
+          isValidPaymentStatus(incoming().paymentStatus) &&
+          incoming().paymentStatus in ['Unquoted', 'Pending Payment'] &&
+          (!('quoteAmount' in incoming()) || incoming().quoteAmount == 0) &&
+          (!('amount' in incoming()) || incoming().amount == 0) &&
+          (!('paymentLink' in incoming()) || incoming().paymentLink == '') &&
+          (!('paymentUrl' in incoming()) || incoming().paymentUrl == '')
+        )
+      );
+
+      allow update: if isValidId(briefId) && (
+        (
+          isAdmin() &&
+          isValidOrderStatus(incoming().status) &&
+          isValidPaymentStatus(incoming().paymentStatus) &&
+          (!('quoteAmount' in incoming()) || (incoming().quoteAmount is number && incoming().quoteAmount >= 0)) &&
+          (!('amount' in incoming()) || (incoming().amount is number && incoming().amount >= 0)) &&
+          (!('paymentLink' in incoming()) || isValidPaymentLink(incoming().paymentLink)) &&
+          (!('paymentUrl' in incoming()) || isValidPaymentLink(incoming().paymentUrl)) &&
+          (!('briefInstructions' in incoming()) || (incoming().briefInstructions is string && incoming().briefInstructions.size() <= 4000)) &&
+          (!('reviewNotes' in incoming()) || (incoming().reviewNotes is string && incoming().reviewNotes.size() <= 2000)) &&
+          (!('clientReviewUpdate' in incoming()) || (incoming().clientReviewUpdate is string && incoming().clientReviewUpdate.size() <= 2000))
+        ) || (
+          isSignedIn() &&
+          isClientBriefOwner(existing()) &&
+          isClientBriefOwner(incoming()) &&
+          (!('quoteAmount' in incoming()) || !('quoteAmount' in existing()) || incoming().quoteAmount == existing().quoteAmount) &&
+          (!('amount' in incoming()) || !('amount' in existing()) || incoming().amount == existing().amount) &&
+          (!('paymentStatus' in incoming()) || incoming().paymentStatus == existing().paymentStatus) &&
+          (!('deliveryFiles' in incoming()) || incoming().deliveryFiles == existing().deliveryFiles) &&
+          (!('deliverables' in incoming()) || incoming().deliverables == existing().deliverables) &&
+          (
+            (
+              // Client confirms external payment submitted (pending admin verification)
+              incoming().diff(existing()).affectedKeys().hasOnly(['clientPaymentConfirmedAt', 'clientPaymentClaimed', 'updatedAt', 'notes', 'clientNotes'])
+            ) || (
+              // Client requests revision
+              isValidOrderStatus(incoming().status) &&
+              incoming().status in ['Revision Requested', 'In Revision'] &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'clientReviewUpdate', 'reviewNotes', 'revisionRequests', 'revisionsRemaining', 'updatedAt'])
+            ) || (
+              // Client accepts final deliverable
+              isValidOrderStatus(incoming().status) &&
+              incoming().status in ['Completed', 'Order Completed'] &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedAt', 'clientAcceptanceNotes', 'updatedAt'])
+            )
+          )
+        )
+      );
+
+      // Only manager admins can delete briefs
+      allow delete: if isValidId(briefId) && isManagerAdmin();
+
+      match /messages/{messageId} {
+        allow list: if isValidId(briefId) && (isAdmin() || (isSignedIn() && isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data)));
+        allow get: if isValidId(briefId) && isValidId(messageId) && (isAdmin() || (isSignedIn() && isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data)));
+
+        allow create: if isValidId(briefId) && isValidId(messageId) && (
+          (
+            isAdmin() &&
+            incoming().senderRole == 'admin' &&
+            incoming().senderId == request.auth.uid &&
+            incoming().content is string && incoming().content.size() > 0 && incoming().content.size() <= 2000 &&
+            (!('senderEmail' in incoming()) || (incoming().senderEmail is string && incoming().senderEmail.size() <= 128)) &&
+            (!('attachments' in incoming()) || (incoming().attachments is list && incoming().attachments.size() <= 10))
+          ) || (
+            isSignedIn() &&
+            isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data) &&
+            incoming().senderRole == 'client' &&
+            incoming().senderId == request.auth.uid &&
+            incoming().content is string && incoming().content.size() > 0 && incoming().content.size() <= 2000 &&
+            (!('senderEmail' in incoming()) || (incoming().senderEmail is string && incoming().senderEmail.size() <= 128)) &&
+            (!('attachments' in incoming()) || (incoming().attachments is list && incoming().attachments.size() <= 10))
+          )
+        );
+
+        allow update: if isValidId(briefId) && isValidId(messageId) && (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['readByAdmin']) &&
+            incoming().readByAdmin is bool
+          ) || (
+            isSignedIn() &&
+            isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['readByClient']) &&
+            incoming().readByClient is bool
+          )
+        );
+
+        allow delete: if isValidId(briefId) && isValidId(messageId) && isAdmin();
+      }
+
+      match /files/{fileId} {
+        allow list, get: if isValidId(briefId) && (isAdmin() || (isSignedIn() && isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data)));
+        allow create, update, delete: if isValidId(briefId) && isAdmin();
+      }
+
+      match /reviews/{reviewId} {
+        allow list, get: if isValidId(briefId) && (isAdmin() || (isSignedIn() && isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data)));
+        allow create: if isValidId(briefId) && (isAdmin() || (isSignedIn() && isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data)));
+        allow update, delete: if isValidId(briefId) && isAdmin();
+      }
+    }
+
+    // Admin Notifications collection (strictly Admin-only; Cloud Functions create alerts from Client DB events via Admin SDK)
+    match /notifications/{notificationId} {
+      allow list: if isAdmin();
+      allow get: if isValidId(notificationId) && isAdmin();
+      allow create: if isValidId(notificationId) &&
+        isAdmin() &&
+        incoming().keys().hasAll(['type', 'title', 'message', 'orderId', 'read']) &&
+        incoming().keys().hasOnly(['type', 'title', 'message', 'orderId', 'orderNumber', 'read', 'createdAt']) &&
+        isValidId(incoming().orderId) &&
+        incoming().title is string && incoming().title.size() > 0 && incoming().title.size() <= 128 &&
+        incoming().message is string && incoming().message.size() > 0 && incoming().message.size() <= 500 &&
+        (!('orderNumber' in incoming()) || (incoming().orderNumber is string && incoming().orderNumber.size() <= 32)) &&
+        incoming().type in ['new_brief', 'new_message', 'revision_requested', 'payment_made', 'status_change', 'order_completed'] &&
+        incoming().read == false;
+      allow update: if isValidId(notificationId) && isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read']) &&
+        incoming().read is bool;
+      allow delete: if isValidId(notificationId) && isAdmin();
+    }
+
+    // Synchronization audit logs collection (Admin Database only)
+    match /sync_logs/{syncLogId} {
+      allow list: if isAdmin();
+      allow get: if isValidId(syncLogId) && isAdmin();
+      allow create: if isValidId(syncLogId) && isAdmin() && isValidSyncLog(incoming());
+      allow update: if isValidId(syncLogId) && isAdmin() &&
+        isValidSyncLog(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().direction == existing().direction &&
+        incoming().sourceDatabase == existing().sourceDatabase &&
+        incoming().targetDatabase == existing().targetDatabase &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'operation',
+          'status',
+          'targetDocId',
+          'orderNumber',
+          'retryCount',
+          'payloadHash',
+          'errorCode',
+          'errorMessage',
+          'details',
+          'actorEmail',
+          'updatedAt',
+          'lastRetryAt',
+          'resolvedAt'
+        ]);
+      allow delete: if isValidId(syncLogId) && isManagerAdmin();
+    }
+
+    // Server-queued outbound emails and idempotency logs (read-only for admins, writes restricted to Admin SDK)
+    match /mail/{mailId} {
+      allow list: if isAdmin();
+      allow get: if isValidId(mailId) && isAdmin();
+      allow write: if false;
+    }
+
+    match /status_email_logs/{logId} {
+      allow list: if isAdmin();
+      allow get: if isValidId(logId) && isAdmin();
+      allow write: if false;
+    }
+  }
+}

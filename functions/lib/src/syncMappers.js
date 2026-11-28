@@ -1,0 +1,604 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.DELETE_FIELD_SENTINEL = exports.ADMIN_DB_ID = exports.CLIENT_DB_ID = void 0;
+exports.createSyncToken = createSyncToken;
+exports.isSyncEcho = isSyncEcho;
+exports.parseSyncTimestamp = parseSyncTimestamp;
+exports.normalizeOrderStatus = normalizeOrderStatus;
+exports.parsePositiveInt = parsePositiveInt;
+exports.parseNonNegativeInt = parseNonNegativeInt;
+exports.normalizeReferenceFiles = normalizeReferenceFiles;
+exports.extractClientBriefFields = extractClientBriefFields;
+exports.buildNewOrderFromClientBrief = buildNewOrderFromClientBrief;
+exports.buildOrderUpdateFromClientBrief = buildOrderUpdateFromClientBrief;
+exports.resolveTargetBriefId = resolveTargetBriefId;
+exports.buildNewClientBriefFromAdminOrder = buildNewClientBriefFromAdminOrder;
+exports.buildClientBriefUpdateFromAdminOrder = buildClientBriefUpdateFromAdminOrder;
+exports.normalizeSyncedMessage = normalizeSyncedMessage;
+exports.CLIENT_DB_ID = "ai-studio-creatixstudioele-542df622-eb76-4b60-891f-178de478a43b";
+exports.ADMIN_DB_ID = "ai-studio-7913c6fb-2aa9-4386-acf7-210eb4b17b26";
+function createSyncToken(actor, eventId) {
+    const cleanEventId = typeof eventId === "string" ? eventId.trim() : "";
+    if (cleanEventId) {
+        return `${actor}:${cleanEventId}`.slice(0, 128);
+    }
+    return `${actor}:${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+/**
+ * Detects whether an onDocumentUpdated event was triggered by the sync function
+ * itself (an echo) rather than a real application write.
+ *
+ * Unlike checking a sticky `lastSyncedBy` field alone, comparing `_syncToken`
+ * between `before` and `after` guarantees that subsequent Admin Panel or Client
+ * Website updates are never skipped even if the app leaves `lastSyncedBy` and
+ * `_syncToken` untouched on the document.
+ */
+function isSyncEcho(afterData, beforeData, ignoreSource) {
+    const afterToken = typeof afterData._syncToken === "string" ? afterData._syncToken.trim() : "";
+    const beforeToken = typeof beforeData._syncToken === "string" ? beforeData._syncToken.trim() : "";
+    return (Boolean(afterToken) &&
+        afterToken !== beforeToken &&
+        afterData.lastSyncedBy === ignoreSource);
+}
+function cleanString(value, maxLength) {
+    if (typeof value !== "string")
+        return "";
+    const trimmed = value.trim();
+    return maxLength ? trimmed.slice(0, maxLength) : trimmed;
+}
+function parseSyncTimestamp(value, fallback) {
+    if (value &&
+        typeof value === "object" &&
+        "toDate" in value &&
+        typeof value.toDate === "function") {
+        return value.toDate().toISOString();
+    }
+    if (value && typeof value === "object") {
+        const record = value;
+        const seconds = typeof record._seconds === "number"
+            ? record._seconds
+            : typeof record.seconds === "number"
+                ? record.seconds
+                : null;
+        if (seconds !== null && Number.isFinite(seconds)) {
+            return new Date(seconds * 1000).toISOString();
+        }
+    }
+    if (typeof value === "number" && Number.isFinite(value)) {
+        const ms = value < 1e12 ? value * 1000 : value;
+        return new Date(ms).toISOString();
+    }
+    if (typeof value === "string" && value.trim()) {
+        const parsed = new Date(value);
+        if (!Number.isNaN(parsed.getTime())) {
+            return parsed.toISOString();
+        }
+        return value.trim();
+    }
+    return fallback;
+}
+function normalizeOrderStatus(rawStatus) {
+    if (typeof rawStatus !== "string")
+        return "Under Review";
+    const normalized = rawStatus
+        .trim()
+        .toLowerCase()
+        .replace(/[_\-]+/g, " ")
+        .replace(/\s+/g, " ");
+    switch (normalized) {
+        case "brief submitted":
+        case "brief reviewed":
+        case "brief review":
+        case "submitted":
+        case "reviewed":
+        case "new":
+        case "pending":
+        case "under review":
+            return "Under Review";
+        case "payment pending":
+        case "pending payment":
+        case "awaiting payment":
+            return "Payment Pending";
+        case "order in progress":
+        case "in progress":
+        case "processing":
+            return "In Progress";
+        case "ready for review":
+        case "delivered":
+            return "Delivered";
+        case "revision requested":
+        case "revision":
+        case "revisions":
+        case "in revision":
+            return "In Revision";
+        case "order completed":
+        case "completed":
+        case "complete":
+        case "done":
+            return "Completed";
+        default:
+            return "Under Review";
+    }
+}
+function parsePositiveInt(value) {
+    if (value === undefined || value === null || value === "")
+        return undefined;
+    const num = typeof value === "number" ? value : Number(String(value).trim());
+    if (!Number.isFinite(num) || !Number.isInteger(num) || num < 1 || num > 100000) {
+        return undefined;
+    }
+    return num;
+}
+function parseNonNegativeInt(value) {
+    if (value === undefined || value === null || value === "")
+        return undefined;
+    const num = typeof value === "number" ? value : Number(String(value).trim());
+    if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0 || num > 100) {
+        return undefined;
+    }
+    return num;
+}
+function normalizeReferenceFiles(rawFiles, fallbackTimestamp) {
+    if (!Array.isArray(rawFiles))
+        return [];
+    const normalized = [];
+    for (let i = 0; i < rawFiles.length; i++) {
+        const item = rawFiles[i];
+        if (typeof item === "string" && item.trim()) {
+            const url = item.trim();
+            const tail = url.split("?")[0].split("/").pop() || `reference_${i + 1}`;
+            normalized.push({
+                id: `ref_${i + 1}`,
+                name: decodeURIComponent(tail).slice(0, 128) || `reference_${i + 1}`,
+                url,
+                fileType: "Reference File",
+                fileSize: "",
+                uploadedAt: fallbackTimestamp,
+            });
+            continue;
+        }
+        if (item && typeof item === "object") {
+            const f = item;
+            const url = cleanString(f.url || f.downloadUrl || f.fileUrl || f.src || f.href);
+            if (!url)
+                continue;
+            const name = cleanString(f.name || f.fileName || f.filename || f.title, 128) ||
+                `reference_${i + 1}`;
+            const id = cleanString(f.id, 128) || `ref_${i + 1}`;
+            const fileType = cleanString(f.fileType || f.contentType || f.mimeType || f.type, 64) ||
+                "Reference File";
+            const fileSize = cleanString(f.fileSize || f.sizeFormatted, 32) ||
+                (typeof f.size === "number" && Number.isFinite(f.size) ? `${f.size} B` : "");
+            const uploadedAt = parseSyncTimestamp(f.uploadedAt || f.createdAt, fallbackTimestamp);
+            normalized.push({
+                id,
+                name,
+                url,
+                fileType,
+                fileSize,
+                uploadedAt,
+            });
+        }
+    }
+    return normalized;
+}
+function extractClientBriefFields(rawData, briefId, nowIso) {
+    const createdAt = parseSyncTimestamp(rawData.createdAt ?? rawData.submittedAt ?? rawData.created_at ?? rawData.timestamp, nowIso);
+    const updatedAt = parseSyncTimestamp(rawData.updatedAt ?? rawData.updated_at, createdAt);
+    const orderNumber = cleanString(rawData.orderNumber || rawData.briefNumber, 32) ||
+        `PRA-${briefId.substring(0, 4).toUpperCase()}`;
+    const clientName = cleanString(rawData.clientName || rawData.name || rawData.fullName, 100) ||
+        "Anonymous Client";
+    const clientEmail = cleanString(rawData.clientEmail || rawData.email, 128).toLowerCase();
+    const clientCompany = cleanString(rawData.clientCompany || rawData.company || rawData.shopName, 128);
+    const clientPhone = cleanString(rawData.clientPhone || rawData.phone, 32);
+    const designName = cleanString(rawData.designName || rawData.artworkTitle || rawData.projectTitle || rawData.title, 128) || "Untitled Artwork";
+    const briefInstructions = cleanString(rawData.briefInstructions || rawData.instructions || rawData.description || rawData.notes, 4000);
+    const serviceType = cleanString(rawData.serviceType || rawData.service, 64);
+    const printMethod = cleanString(rawData.printMethod || rawData.method, 64);
+    const dimensions = cleanString(rawData.dimensions || rawData.size, 64);
+    const colorRequirements = cleanString(rawData.colorRequirements || rawData.colors, 256);
+    const garmentType = cleanString(rawData.garmentType || rawData.garment || rawData.substrate, 128);
+    const turnaroundUrgency = cleanString(rawData.turnaroundUrgency || rawData.turnaround || rawData.deliveryTime, 64);
+    const numberOfItems = parsePositiveInt(rawData.numberOfItems ?? rawData.itemCount ?? rawData.itemsCount);
+    const artworkComplexity = cleanString(rawData.artworkComplexity ?? rawData.complexityLevel ?? rawData.complexity, 64);
+    const numberOfRevisions = parseNonNegativeInt(rawData.numberOfRevisions ?? rawData.revisions ?? rawData.revisionsIncluded);
+    const referenceFiles = normalizeReferenceFiles(rawData.referenceFiles ?? rawData.files ?? rawData.attachments, createdAt);
+    const clientUid = cleanString(rawData.clientUid || rawData.userId || rawData.uid, 128);
+    const status = normalizeOrderStatus(rawData.status);
+    return {
+        orderNumber,
+        clientName,
+        clientEmail,
+        clientCompany,
+        clientPhone,
+        designName,
+        briefInstructions,
+        serviceType,
+        printMethod,
+        dimensions,
+        colorRequirements,
+        garmentType,
+        turnaroundUrgency,
+        numberOfItems,
+        artworkComplexity,
+        numberOfRevisions,
+        referenceFiles,
+        clientUid,
+        status,
+        createdAt,
+        updatedAt,
+    };
+}
+function buildNewOrderFromClientBrief(rawData, briefId, nowIso = new Date().toISOString(), syncToken = createSyncToken("client_sync")) {
+    const fields = extractClientBriefFields(rawData, briefId, nowIso);
+    const orderDoc = {
+        orderNumber: fields.orderNumber,
+        clientName: fields.clientName,
+        clientEmail: fields.clientEmail,
+        clientCompany: fields.clientCompany,
+        clientPhone: fields.clientPhone,
+        designName: fields.designName,
+        serviceType: fields.serviceType,
+        printMethod: fields.printMethod,
+        dimensions: fields.dimensions,
+        colorRequirements: fields.colorRequirements,
+        garmentType: fields.garmentType,
+        turnaroundUrgency: fields.turnaroundUrgency,
+        briefInstructions: fields.briefInstructions,
+        referenceFiles: fields.referenceFiles,
+        sourceBriefId: briefId,
+        status: fields.status,
+        paymentStatus: "Unquoted",
+        quoteAmount: 0,
+        currency: "USD",
+        paymentLink: "",
+        deliverables: [],
+        revisionHistory: [],
+        activityHistory: [
+            {
+                id: `brief_synced_${briefId}`,
+                eventKey: `brief_synced_${briefId}`,
+                action: "Brief Submitted",
+                details: `Client brief ${fields.orderNumber} synchronized from Client Database.`,
+                actorRole: "client",
+                actorEmail: fields.clientEmail || undefined,
+                timestamp: fields.createdAt,
+            },
+        ].map((entry) => {
+            if (!entry.actorEmail) {
+                const { actorEmail: _removed, ...rest } = entry;
+                return rest;
+            }
+            return entry;
+        }),
+        createdAt: fields.createdAt,
+        updatedAt: fields.updatedAt,
+        lastSyncedBy: "client_sync",
+        _syncToken: syncToken,
+    };
+    if (fields.numberOfItems !== undefined) {
+        orderDoc.numberOfItems = fields.numberOfItems;
+    }
+    if (fields.artworkComplexity) {
+        orderDoc.artworkComplexity = fields.artworkComplexity;
+    }
+    if (fields.numberOfRevisions !== undefined) {
+        orderDoc.numberOfRevisions = fields.numberOfRevisions;
+    }
+    if (fields.clientUid) {
+        orderDoc.clientUid = fields.clientUid;
+    }
+    return orderDoc;
+}
+function buildOrderUpdateFromClientBrief(newData, oldData, existingOrder, briefId, nowIso = new Date().toISOString(), syncToken = createSyncToken("client_sync")) {
+    if (isSyncEcho(newData, oldData, "admin_sync")) {
+        return null;
+    }
+    const next = extractClientBriefFields(newData, briefId, nowIso);
+    const prev = extractClientBriefFields(oldData, briefId, nowIso);
+    const updatePayload = {};
+    const assignIfChanged = (key, nextVal, currentVal) => {
+        if (nextVal === undefined)
+            return;
+        if (JSON.stringify(nextVal) !== JSON.stringify(currentVal)) {
+            updatePayload[key] = nextVal;
+        }
+    };
+    if (next.orderNumber !== prev.orderNumber || !existingOrder.orderNumber) {
+        assignIfChanged("orderNumber", next.orderNumber, existingOrder.orderNumber);
+    }
+    if (next.clientName !== "Anonymous Client" || !existingOrder.clientName) {
+        assignIfChanged("clientName", next.clientName, existingOrder.clientName);
+    }
+    if (next.clientEmail) {
+        assignIfChanged("clientEmail", next.clientEmail, existingOrder.clientEmail);
+    }
+    if (next.clientCompany || next.clientCompany !== prev.clientCompany) {
+        assignIfChanged("clientCompany", next.clientCompany, existingOrder.clientCompany);
+    }
+    if (next.clientPhone || next.clientPhone !== prev.clientPhone) {
+        assignIfChanged("clientPhone", next.clientPhone, existingOrder.clientPhone);
+    }
+    if (next.designName !== "Untitled Artwork" || !existingOrder.designName) {
+        assignIfChanged("designName", next.designName, existingOrder.designName);
+    }
+    if (next.briefInstructions || next.briefInstructions !== prev.briefInstructions) {
+        assignIfChanged("briefInstructions", next.briefInstructions, existingOrder.briefInstructions);
+    }
+    if (next.serviceType || next.serviceType !== prev.serviceType) {
+        assignIfChanged("serviceType", next.serviceType, existingOrder.serviceType);
+    }
+    if (next.printMethod || next.printMethod !== prev.printMethod) {
+        assignIfChanged("printMethod", next.printMethod, existingOrder.printMethod);
+    }
+    if (next.dimensions || next.dimensions !== prev.dimensions) {
+        assignIfChanged("dimensions", next.dimensions, existingOrder.dimensions);
+    }
+    if (next.colorRequirements || next.colorRequirements !== prev.colorRequirements) {
+        assignIfChanged("colorRequirements", next.colorRequirements, existingOrder.colorRequirements);
+    }
+    if (next.garmentType || next.garmentType !== prev.garmentType) {
+        assignIfChanged("garmentType", next.garmentType, existingOrder.garmentType);
+    }
+    if (next.turnaroundUrgency &&
+        existingOrder.paymentStatus !== "Paid" &&
+        next.turnaroundUrgency !== prev.turnaroundUrgency) {
+        assignIfChanged("turnaroundUrgency", next.turnaroundUrgency, existingOrder.turnaroundUrgency);
+    }
+    if (next.numberOfItems !== undefined) {
+        assignIfChanged("numberOfItems", next.numberOfItems, existingOrder.numberOfItems);
+    }
+    if (next.artworkComplexity) {
+        assignIfChanged("artworkComplexity", next.artworkComplexity, existingOrder.artworkComplexity);
+    }
+    if (next.numberOfRevisions !== undefined &&
+        existingOrder.paymentStatus !== "Paid" &&
+        next.numberOfRevisions !== prev.numberOfRevisions) {
+        assignIfChanged("numberOfRevisions", next.numberOfRevisions, existingOrder.numberOfRevisions);
+    }
+    if (next.referenceFiles.length > 0 || prev.referenceFiles.length > 0) {
+        assignIfChanged("referenceFiles", next.referenceFiles, existingOrder.referenceFiles);
+    }
+    if (next.clientUid && !existingOrder.clientUid) {
+        updatePayload.clientUid = next.clientUid;
+    }
+    if (!existingOrder.sourceBriefId) {
+        updatePayload.sourceBriefId = briefId;
+    }
+    // Client-initiated post-delivery lifecycle actions (Revision Request or Order Acceptance)
+    const existingStatus = normalizeOrderStatus(existingOrder.status);
+    if (existingStatus === "Delivered" &&
+        (next.status === "In Revision" || next.status === "Completed")) {
+        updatePayload.status = next.status;
+    }
+    if (typeof newData.revisionNotes === "string" && newData.revisionNotes.trim()) {
+        assignIfChanged("revisionNotes", newData.revisionNotes.trim().slice(0, 2000), existingOrder.revisionNotes);
+    }
+    if (newData.revisionRequestedAt) {
+        const revAt = parseSyncTimestamp(newData.revisionRequestedAt, nowIso);
+        assignIfChanged("revisionRequestedAt", revAt, existingOrder.revisionRequestedAt);
+    }
+    if (Array.isArray(newData.revisionHistory) && newData.revisionHistory.length > 0) {
+        assignIfChanged("revisionHistory", newData.revisionHistory, existingOrder.revisionHistory);
+    }
+    if (newData.acceptedAt) {
+        const accAt = parseSyncTimestamp(newData.acceptedAt, nowIso);
+        assignIfChanged("acceptedAt", accAt, existingOrder.acceptedAt);
+    }
+    if (Object.keys(updatePayload).length === 0) {
+        return null;
+    }
+    updatePayload.updatedAt = nowIso;
+    updatePayload.lastSyncedBy = "client_sync";
+    updatePayload._syncToken = syncToken;
+    return updatePayload;
+}
+function resolveTargetBriefId(orderData, orderId) {
+    const sourceBriefId = cleanString(orderData.sourceBriefId, 128);
+    return sourceBriefId || orderId;
+}
+function isClearedPaymentStatus(status) {
+    return status === "Paid" || status === "Waived";
+}
+function buildNewClientBriefFromAdminOrder(orderData, orderId, nowIso = new Date().toISOString(), syncToken = createSyncToken("admin_sync")) {
+    if (orderData.lastSyncedBy === "client_sync") {
+        return null;
+    }
+    const createdAt = parseSyncTimestamp(orderData.createdAt, nowIso);
+    const updatedAt = parseSyncTimestamp(orderData.updatedAt, createdAt);
+    const paymentStatus = cleanString(orderData.paymentStatus, 32) || "Unquoted";
+    const paymentCleared = isClearedPaymentStatus(paymentStatus);
+    const normalizedStatus = normalizeOrderStatus(orderData.status);
+    const safeStatus = !paymentCleared &&
+        (normalizedStatus === "In Progress" ||
+            normalizedStatus === "Delivered" ||
+            normalizedStatus === "In Revision" ||
+            normalizedStatus === "Completed")
+        ? paymentStatus === "Pending Payment"
+            ? "Payment Pending"
+            : "Under Review"
+        : normalizedStatus;
+    const briefDoc = {
+        orderNumber: cleanString(orderData.orderNumber, 32) ||
+            `PRA-${orderId.substring(0, 4).toUpperCase()}`,
+        clientName: cleanString(orderData.clientName, 100) || "Client",
+        clientEmail: cleanString(orderData.clientEmail, 128).toLowerCase(),
+        clientCompany: cleanString(orderData.clientCompany, 128),
+        clientPhone: cleanString(orderData.clientPhone, 32),
+        designName: cleanString(orderData.designName, 128) || "Untitled Artwork",
+        serviceType: cleanString(orderData.serviceType, 64),
+        printMethod: cleanString(orderData.printMethod, 64),
+        dimensions: cleanString(orderData.dimensions, 64),
+        colorRequirements: cleanString(orderData.colorRequirements, 256),
+        garmentType: cleanString(orderData.garmentType, 128),
+        turnaroundUrgency: cleanString(orderData.turnaroundUrgency, 64),
+        deliveryRevisionsUnlocked: Boolean(orderData.deliveryRevisionsUnlocked),
+        briefInstructions: cleanString(orderData.briefInstructions, 4000),
+        referenceFiles: Array.isArray(orderData.referenceFiles)
+            ? orderData.referenceFiles
+            : [],
+        status: safeStatus,
+        quoteAmount: typeof orderData.quoteAmount === "number" && Number.isFinite(orderData.quoteAmount)
+            ? orderData.quoteAmount
+            : 0,
+        currency: cleanString(orderData.currency, 8) || "USD",
+        quoteBreakdown: cleanString(orderData.quoteBreakdown, 1000),
+        paymentLink: cleanString(orderData.paymentLink, 2048),
+        paymentInstructions: cleanString(orderData.paymentInstructions, 2000),
+        paymentStatus,
+        deliverables: paymentCleared && Array.isArray(orderData.deliverables)
+            ? orderData.deliverables
+            : [],
+        revisionHistory: Array.isArray(orderData.revisionHistory)
+            ? orderData.revisionHistory
+            : [],
+        activityHistory: Array.isArray(orderData.activityHistory)
+            ? orderData.activityHistory
+            : [],
+        sourceOrderId: orderId,
+        createdAt,
+        updatedAt,
+        lastSyncedBy: "admin_sync",
+        _syncToken: syncToken,
+    };
+    const numberOfItems = parsePositiveInt(orderData.numberOfItems);
+    if (numberOfItems !== undefined) {
+        briefDoc.numberOfItems = numberOfItems;
+    }
+    const artworkComplexity = cleanString(orderData.artworkComplexity, 64);
+    if (artworkComplexity) {
+        briefDoc.artworkComplexity = artworkComplexity;
+    }
+    const numberOfRevisions = parseNonNegativeInt(orderData.numberOfRevisions);
+    if (numberOfRevisions !== undefined) {
+        briefDoc.numberOfRevisions = numberOfRevisions;
+    }
+    const clientUid = cleanString(orderData.clientUid, 128);
+    if (clientUid) {
+        briefDoc.clientUid = clientUid;
+    }
+    if (orderData.paymentRequestedAt) {
+        briefDoc.paymentRequestedAt = parseSyncTimestamp(orderData.paymentRequestedAt, nowIso);
+    }
+    const paymentRequestedBy = cleanString(orderData.paymentRequestedBy, 128);
+    if (paymentRequestedBy) {
+        briefDoc.paymentRequestedBy = paymentRequestedBy;
+    }
+    if (orderData.paymentVerifiedAt) {
+        briefDoc.paymentVerifiedAt = parseSyncTimestamp(orderData.paymentVerifiedAt, nowIso);
+    }
+    const paymentVerifiedBy = cleanString(orderData.paymentVerifiedBy, 128);
+    if (paymentVerifiedBy) {
+        briefDoc.paymentVerifiedBy = paymentVerifiedBy;
+    }
+    const paymentReference = cleanString(orderData.paymentReference, 128);
+    if (paymentReference) {
+        briefDoc.paymentReference = paymentReference;
+    }
+    return briefDoc;
+}
+const ADMIN_TO_CLIENT_SYNC_FIELDS = [
+    "orderNumber",
+    "designName",
+    "briefInstructions",
+    "numberOfItems",
+    "artworkComplexity",
+    "turnaroundUrgency",
+    "numberOfRevisions",
+    "deliveryRevisionsUnlocked",
+    "status",
+    "quoteAmount",
+    "currency",
+    "quoteBreakdown",
+    "paymentLink",
+    "paymentInstructions",
+    "paymentStatus",
+    "paymentRequestedAt",
+    "paymentRequestedBy",
+    "paymentVerifiedAt",
+    "paymentVerifiedBy",
+    "paymentReference",
+    "deliverables",
+    "revisionHistory",
+    "activityHistory",
+];
+exports.DELETE_FIELD_SENTINEL = "__SYNC_DELETE_FIELD__";
+function buildClientBriefUpdateFromAdminOrder(newOrder, oldOrder, existingBrief, nowIso = new Date().toISOString(), syncToken = createSyncToken("admin_sync")) {
+    if (isSyncEcho(newOrder, oldOrder, "client_sync")) {
+        return null;
+    }
+    const paymentCleared = isClearedPaymentStatus(newOrder.paymentStatus);
+    const updatePayload = {};
+    for (const field of ADMIN_TO_CLIENT_SYNC_FIELDS) {
+        if (newOrder[field] === undefined) {
+            if (existingBrief[field] !== undefined && oldOrder[field] !== undefined) {
+                updatePayload[field] = exports.DELETE_FIELD_SENTINEL;
+            }
+            continue;
+        }
+        if (field === "deliverables" &&
+            !paymentCleared &&
+            Array.isArray(newOrder.deliverables) &&
+            newOrder.deliverables.length > 0) {
+            continue;
+        }
+        if (field === "status" &&
+            !paymentCleared &&
+            (newOrder.status === "In Progress" ||
+                newOrder.status === "Delivered" ||
+                newOrder.status === "In Revision" ||
+                newOrder.status === "Completed") &&
+            existingBrief.status !== newOrder.status) {
+            continue;
+        }
+        if (JSON.stringify(newOrder[field]) !== JSON.stringify(existingBrief[field])) {
+            updatePayload[field] = newOrder[field];
+        }
+    }
+    if (Object.keys(updatePayload).length === 0) {
+        return null;
+    }
+    updatePayload.updatedAt = nowIso;
+    updatePayload.lastSyncedBy = "admin_sync";
+    updatePayload._syncToken = syncToken;
+    return updatePayload;
+}
+function normalizeSyncedMessage(msgData, orderId, syncedBy, nowIso = new Date().toISOString(), syncToken = createSyncToken(syncedBy)) {
+    const ignoreSource = syncedBy === "client_sync" ? "admin_sync" : "client_sync";
+    if (msgData.lastSyncedBy === ignoreSource) {
+        return null;
+    }
+    const content = cleanString(msgData.content ?? msgData.text ?? msgData.message ?? msgData.body, 2000);
+    const senderRole = msgData.senderRole === "admin" || msgData.senderRole === "client"
+        ? msgData.senderRole
+        : syncedBy === "admin_sync"
+            ? "admin"
+            : "client";
+    const senderId = cleanString(msgData.senderId || msgData.uid || msgData.userId, 128);
+    const senderName = cleanString(msgData.senderName || msgData.name, 100) ||
+        (senderRole === "admin" ? "Press Ready Studio Admin" : "Client");
+    const senderEmail = cleanString(msgData.senderEmail || msgData.email, 128).toLowerCase();
+    const attachments = Array.isArray(msgData.attachments) ? msgData.attachments : [];
+    const createdAt = parseSyncTimestamp(msgData.createdAt ?? msgData.timestamp, nowIso);
+    const normalized = {
+        orderId,
+        senderId,
+        senderName,
+        senderRole,
+        senderEmail,
+        content,
+        attachments,
+        readByAdmin: typeof msgData.readByAdmin === "boolean"
+            ? msgData.readByAdmin
+            : senderRole === "admin",
+        readByClient: typeof msgData.readByClient === "boolean"
+            ? msgData.readByClient
+            : senderRole === "client",
+        createdAt,
+        lastSyncedBy: syncedBy,
+        _syncToken: syncToken,
+    };
+    return normalized;
+}
+//# sourceMappingURL=syncMappers.js.map

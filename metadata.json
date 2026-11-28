@@ -1,0 +1,6 @@
+{
+  "name": "Press Ready Art Admin",
+  "description": "Real-time pre-press artwork order and brief administration portal for Press Ready Art, with instant brief review, client messaging, quoting, payment tracking, deliverable management, and notifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
