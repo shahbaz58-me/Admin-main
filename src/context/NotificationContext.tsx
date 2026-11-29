@@ -40,7 +40,7 @@ interface NotificationContextType {
 const NotificationContext = createContext<NotificationContextType | undefined>(undefined);
 
 export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { isAdmin } = useAuth();
+  const { user, isAdmin, loading: authLoading } = useAuth();
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [liveAlertNotifications, setLiveAlertNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -48,12 +48,12 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const seenIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (!isAdmin) {
+    if (authLoading || !user || !isAdmin) {
       setNotifications([]);
       setLiveAlertNotifications([]);
       hasInitializedRef.current = false;
       seenIdsRef.current.clear();
-      setLoading(false);
+      setLoading(authLoading);
       return;
     }
 
@@ -112,7 +112,7 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
     );
 
     return () => unsubscribe();
-  }, [isAdmin]);
+  }, [authLoading, user, isAdmin]);
 
   const dismissLiveToast = (id: string) => {
     setLiveAlertNotifications((prev) => prev.filter((item) => item.id !== id));

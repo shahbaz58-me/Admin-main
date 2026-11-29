@@ -1,9 +1,19 @@
-import { Order } from '../types';
+import { Order, OrderStatus, PaymentStatus } from '../types';
 import {
+  appendActivityEvent,
+  formatCurrency,
+  generateNextOrderNumber,
+  isPaymentCleared,
+  isValidEmail,
+  isValidHttpsUrl,
   normalizeArtworkComplexity,
   normalizeCurrency,
   normalizeOrderStatus,
   parseNumberOfItems,
+  validateBriefSpecsInput,
+  validateNumberOfRevisions,
+  validateQuoteAmount,
+  validateStatusTransition,
 } from './validation';
 
 export function parseIsoTimestamp(value: unknown, fallback?: string): string {
@@ -313,3 +323,215 @@ export function mapFirestoreDocToOrder(docSnap: {
     updatedAt: parseIsoTimestamp(data.updatedAt ?? data.updated_at, createdAt),
   };
 }
+
+export interface BuildNewBriefPayloadParams {
+  orderId: string;
+  orderData: Partial<Order>;
+  existingOrders: Array<Pick<Order, 'orderNumber' | 'clientEmail' | 'clientUid'>>;
+  adminEmail?: string | null;
+  now?: string;
+}
+
+export function buildNewBriefFirestorePayload({
+  orderId,
+  orderData,
+  existingOrders,
+  adminEmail,
+  now = new Date().toISOString(),
+}: BuildNewBriefPayloadParams): {
+  orderNumber: string;
+  initialStatus: OrderStatus;
+  initialPaymentStatus: PaymentStatus;
+  documentData: Record<string, unknown>;
+} {
+  const specsCheck = validateBriefSpecsInput({
+    numberOfItems: orderData.numberOfItems,
+    artworkComplexity: orderData.artworkComplexity,
+  });
+  if (specsCheck.valid === false) {
+    throw new Error(specsCheck.error);
+  }
+
+  const revCheck = validateNumberOfRevisions(orderData.numberOfRevisions);
+  if (revCheck.valid === false) {
+    throw new Error(revCheck.error);
+  }
+
+  const quoteCheck = validateQuoteAmount(orderData.quoteAmount ?? 0);
+  if (quoteCheck.valid === false) {
+    throw new Error(quoteCheck.error);
+  }
+
+  const cleanPaymentLink = (orderData.paymentLink || '').trim();
+  if (cleanPaymentLink && !isValidHttpsUrl(cleanPaymentLink)) {
+    throw new Error('Custom Payment Link must be a valid verified HTTPS URL.');
+  }
+
+  const clientName = (orderData.clientName || '').trim().slice(0, 100);
+  if (!clientName) {
+    throw new Error('Client Name is required.');
+  }
+
+  const clientEmail = (orderData.clientEmail || '').trim().toLowerCase().slice(0, 128);
+  if (!isValidEmail(clientEmail)) {
+    throw new Error('Valid Client Email address is required.');
+  }
+
+  const designName = (orderData.designName || '').trim().slice(0, 128);
+  if (!designName) {
+    throw new Error('Brief Title is required.');
+  }
+
+  const hasQuoteOrLink = quoteCheck.value > 0 || Boolean(cleanPaymentLink);
+  const initialPaymentStatus: PaymentStatus =
+    orderData.paymentStatus || (hasQuoteOrLink ? 'Pending Payment' : 'Unquoted');
+  const initialStatus: OrderStatus = normalizeOrderStatus(
+    orderData.status || (hasQuoteOrLink ? 'Payment Pending' : 'Under Review')
+  );
+
+  const transitionCheck = validateStatusTransition(
+    'Under Review',
+    initialStatus,
+    initialPaymentStatus
+  );
+  if (transitionCheck.valid === false) {
+    throw new Error(transitionCheck.error);
+  }
+
+  if (
+    Array.isArray(orderData.deliverables) &&
+    orderData.deliverables.length > 0 &&
+    !isPaymentCleared(initialPaymentStatus)
+  ) {
+    throw new Error('Deliverables cannot be attached before payment is verified or waived.');
+  }
+
+  const explicitClientUid =
+    typeof orderData.clientUid === 'string' ? orderData.clientUid.trim().slice(0, 128) : '';
+  const matchedClientUid =
+    explicitClientUid ||
+    existingOrders
+      .find(
+        (o) =>
+          typeof o.clientEmail === 'string' &&
+          o.clientEmail.trim().toLowerCase() === clientEmail &&
+          typeof o.clientUid === 'string' &&
+          Boolean(o.clientUid.trim())
+      )
+      ?.clientUid?.trim() ||
+    '';
+
+  const resolvedSourceBriefId = orderData.sourceBriefId?.trim() || orderId;
+  const orderNumber =
+    orderData.orderNumber?.trim() ||
+    generateNextOrderNumber(existingOrders.map((o) => o.orderNumber));
+
+  const clientCompany = (orderData.clientCompany || '').trim().slice(0, 128);
+  const clientPhone = (orderData.clientPhone || '').trim().slice(0, 32);
+  const turnaroundUrgency = (orderData.turnaroundUrgency || '').trim().slice(0, 64);
+  const briefInstructions = (orderData.briefInstructions || '').trim().slice(0, 4000);
+  const currency = normalizeCurrency(orderData.currency || 'USD');
+  const referenceFiles = Array.isArray(orderData.referenceFiles) ? orderData.referenceFiles : [];
+
+  const initialHistory = appendActivityEvent([], {
+    eventKey: `brief_created_${orderNumber}`,
+    action: 'Brief Submitted',
+    details: `Order ${orderNumber} created for ${clientName}.`,
+    actorRole: 'admin',
+    actorEmail: adminEmail || undefined,
+    timestamp: now,
+  });
+
+  const documentData: Record<string, unknown> = {
+    orderNumber,
+    briefNumber: orderNumber,
+    sourceBriefId: resolvedSourceBriefId,
+    sourceOrderId: orderId,
+    clientName,
+    name: clientName,
+    clientEmail,
+    email: clientEmail,
+    clientCompany,
+    company: clientCompany,
+    clientPhone,
+    phone: clientPhone,
+    designName,
+    artworkTitle: designName,
+    title: designName,
+    projectTitle: designName,
+    serviceType: orderData.serviceType || '',
+    printMethod: orderData.printMethod || '',
+    dimensions: orderData.dimensions || '',
+    colorRequirements: orderData.colorRequirements || '',
+    garmentType: orderData.garmentType || '',
+    turnaroundUrgency,
+    deliveryTime: turnaroundUrgency,
+    turnaround: turnaroundUrgency,
+    briefInstructions,
+    description: briefInstructions,
+    instructions: briefInstructions,
+    referenceFiles,
+    files: referenceFiles,
+    status: initialStatus,
+    quoteAmount: quoteCheck.value,
+    amount: quoteCheck.value,
+    currency,
+    quoteBreakdown: orderData.quoteBreakdown || '',
+    paymentLink: cleanPaymentLink,
+    paymentUrl: cleanPaymentLink,
+    paymentInstructions: orderData.paymentInstructions || '',
+    paymentStatus: initialPaymentStatus,
+    deliverables: orderData.deliverables || [],
+    deliverableSummaries: [],
+    finalPrintReadyUrls: [],
+    downloadUnlocked: false,
+    proofUrl: '',
+    finalFilesUrl: '',
+    watermarkedProofUrl: '',
+    revisionNotes: orderData.revisionNotes || '',
+    revisionHistory: [],
+    activityHistory: initialHistory,
+    internalAdminNotes: orderData.internalAdminNotes || '',
+    createdAt: now,
+    submittedAt: now,
+    updatedAt: now,
+    lastSyncedBy: 'admin_panel',
+  };
+
+  if (initialPaymentStatus === 'Pending Payment') {
+    const formattedAmount = formatCurrency(quoteCheck.value, currency);
+    documentData.paymentRequestedAt = now;
+    documentData.paymentRequestedBy = adminEmail || 'Admin';
+    documentData.clientNotification = {
+      type: 'payment_pending',
+      title: `Quote ready for ${orderNumber}`,
+      message: `Price set to ${formattedAmount}. Status moved to Payment Pending.`,
+      createdAt: now,
+    };
+  }
+
+  if (specsCheck.numberOfItems !== null) {
+    documentData.numberOfItems = specsCheck.numberOfItems;
+    documentData.itemCount = specsCheck.numberOfItems;
+  }
+  if (specsCheck.artworkComplexity !== null) {
+    documentData.artworkComplexity = specsCheck.artworkComplexity;
+    documentData.complexityLevel = specsCheck.artworkComplexity;
+  }
+  if (revCheck.value !== null) {
+    documentData.numberOfRevisions = revCheck.value;
+    documentData.revisionsIncluded = revCheck.value;
+  }
+  if (matchedClientUid) {
+    documentData.clientUid = matchedClientUid;
+    documentData.userId = matchedClientUid;
+  }
+
+  return {
+    orderNumber,
+    initialStatus,
+    initialPaymentStatus,
+    documentData,
+  };
+}
+

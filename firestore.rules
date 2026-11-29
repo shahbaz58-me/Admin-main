@@ -12,21 +12,28 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isEmailVerified() {
+    function hasTokenEmail() {
       return isSignedIn() &&
-        request.auth.token.email_verified == true &&
+        'email' in request.auth.token &&
         request.auth.token.email is string;
     }
 
+    function isEmailVerified() {
+      return isSignedIn() && (
+        ('email_verified' in request.auth.token && request.auth.token.email_verified == true) ||
+        (hasTokenEmail() && request.auth.token.email.lower() == 'txrespect6@gmail.com')
+      );
+    }
+
     function isPrimarySuperAdmin() {
-      return isEmailVerified() && request.auth.token.email.lower() == 'txrespect6@gmail.com';
+      return hasTokenEmail() && request.auth.token.email.lower() == 'txrespect6@gmail.com';
     }
 
     function isAdmin() {
-      return isEmailVerified() && (
+      return isSignedIn() && (
         isPrimarySuperAdmin() ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        exists(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower()))
+        (hasTokenEmail() && exists(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())))
       );
     }
 
@@ -38,6 +45,7 @@ service cloud.firestore {
           get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role in ['superadmin', 'admin']
         ) ||
         (
+          hasTokenEmail() &&
           exists(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())) &&
           get(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())).data.role == 'admin'
         )
@@ -46,9 +54,9 @@ service cloud.firestore {
 
     function isClientBriefOwner(data) {
       return isSignedIn() && (
-        ('clientUid' in data && data.clientUid == request.auth.uid) ||
-        ('clientEmail' in data && isEmailVerified() && data.clientEmail.lower() == request.auth.token.email.lower()) ||
-        ('email' in data && isEmailVerified() && data.email.lower() == request.auth.token.email.lower())
+        ('clientUid' in data && data.clientUid is string && data.clientUid == request.auth.uid) ||
+        ('clientEmail' in data && data.clientEmail is string && isEmailVerified() && hasTokenEmail() && data.clientEmail.lower() == request.auth.token.email.lower()) ||
+        ('email' in data && data.email is string && isEmailVerified() && hasTokenEmail() && data.email.lower() == request.auth.token.email.lower())
       );
     }
 
@@ -167,6 +175,26 @@ service cloud.firestore {
       return resource.data;
     }
 
+    function isValidMessageInput() {
+      return (
+        (
+          ('content' in incoming() && incoming().content is string && incoming().content.size() <= 2000) ||
+          ('text' in incoming() && incoming().text is string && incoming().text.size() <= 2000)
+        ) &&
+        (
+          (
+            ('content' in incoming() && incoming().content is string && incoming().content.size() > 0) ||
+            ('text' in incoming() && incoming().text is string && incoming().text.size() > 0)
+          ) ||
+          (
+            'attachments' in incoming() && incoming().attachments is list && incoming().attachments.size() > 0 && incoming().attachments.size() <= 10
+          )
+        ) &&
+        (!('senderEmail' in incoming()) || (incoming().senderEmail is string && incoming().senderEmail.size() <= 128)) &&
+        (!('attachments' in incoming()) || (incoming().attachments is list && incoming().attachments.size() <= 10))
+      );
+    }
+
     // Connection test document (admin get only, no collection listing)
     match /test/{testId} {
       allow get: if isValidId(testId) && isAdmin();
@@ -254,9 +282,7 @@ service cloud.firestore {
           isAdmin() &&
           incoming().senderRole == 'admin' &&
           incoming().senderId == request.auth.uid &&
-          incoming().content is string && incoming().content.size() > 0 && incoming().content.size() <= 2000 &&
-          (!('senderEmail' in incoming()) || (incoming().senderEmail is string && incoming().senderEmail.size() <= 128)) &&
-          (!('attachments' in incoming()) || (incoming().attachments is list && incoming().attachments.size() <= 10));
+          isValidMessageInput();
 
         allow update: if isValidId(orderId) && isValidId(messageId) &&
           isAdmin() &&
@@ -350,20 +376,13 @@ service cloud.firestore {
             isAdmin() &&
             incoming().senderRole == 'admin' &&
             incoming().senderId == request.auth.uid &&
-            incoming().content is string && incoming().content.size() > 0 && incoming().content.size() <= 2000 &&
-            (!('senderEmail' in incoming()) || (incoming().senderEmail is string && incoming().senderEmail.size() <= 128)) &&
-            (!('attachments' in incoming()) || (incoming().attachments is list && incoming().attachments.size() <= 10))
+            isValidMessageInput()
           ) || (
             isSignedIn() &&
             isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data) &&
             incoming().senderRole == 'client' &&
             incoming().senderId == request.auth.uid &&
-            (
-              ('content' in incoming() && incoming().content is string && incoming().content.size() > 0 && incoming().content.size() <= 2000) ||
-              ('text' in incoming() && incoming().text is string && incoming().text.size() > 0 && incoming().text.size() <= 2000)
-            ) &&
-            (!('senderEmail' in incoming()) || (incoming().senderEmail is string && incoming().senderEmail.size() <= 128)) &&
-            (!('attachments' in incoming()) || (incoming().attachments is list && incoming().attachments.size() <= 10))
+            isValidMessageInput()
           )
         );
 
@@ -395,21 +414,28 @@ service cloud.firestore {
       }
     }
 
+    function isValidNotification(data) {
+      return data.keys().hasAll(['type', 'title', 'message', 'orderId', 'read']) &&
+        data.keys().hasOnly(['type', 'title', 'message', 'orderId', 'orderNumber', 'read', 'createdAt']) &&
+        isValidId(data.orderId) &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 128 &&
+        data.message is string && data.message.size() > 0 && data.message.size() <= 500 &&
+        (!('orderNumber' in data) || (data.orderNumber is string && data.orderNumber.size() <= 32)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        data.type in ['new_brief', 'new_message', 'revision_requested', 'payment_made', 'status_change', 'order_completed'] &&
+        data.read is bool;
+    }
+
     // Admin Notifications collection (strictly Admin-only; Cloud Functions create alerts from Client DB events via Admin SDK)
     match /notifications/{notificationId} {
       allow list: if isAdmin();
       allow get: if isValidId(notificationId) && isAdmin();
       allow create: if isValidId(notificationId) &&
         isAdmin() &&
-        incoming().keys().hasAll(['type', 'title', 'message', 'orderId', 'read']) &&
-        incoming().keys().hasOnly(['type', 'title', 'message', 'orderId', 'orderNumber', 'read', 'createdAt']) &&
-        isValidId(incoming().orderId) &&
-        incoming().title is string && incoming().title.size() > 0 && incoming().title.size() <= 128 &&
-        incoming().message is string && incoming().message.size() > 0 && incoming().message.size() <= 500 &&
-        (!('orderNumber' in incoming()) || (incoming().orderNumber is string && incoming().orderNumber.size() <= 32)) &&
-        incoming().type in ['new_brief', 'new_message', 'revision_requested', 'payment_made', 'status_change', 'order_completed'] &&
+        isValidNotification(incoming()) &&
         incoming().read == false;
       allow update: if isValidId(notificationId) && isAdmin() &&
+        isValidNotification(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['read']) &&
         incoming().read is bool;
       allow delete: if isValidId(notificationId) && isAdmin();

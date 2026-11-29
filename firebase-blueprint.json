@@ -434,6 +434,11 @@
         "read": {
           "type": "boolean",
           "description": "Read status of notification"
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO timestamp when notification was created",
+          "maxLength": 64
         }
       },
       "required": ["type", "title", "message", "orderId", "read"]

@@ -55,7 +55,8 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
     name: string,
     title: string,
     amount: string,
-    link: string
+    link: string,
+    statusLabel?: string
   ) => {
     setEmailError(null);
     setEmailRetrying(true);
@@ -64,6 +65,11 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
       if (!idToken) {
         throw new Error('Authentication session expired. Please sign in again to send emails.');
       }
+
+      const parsedAmount = Number(amount) || 0;
+      const cleanLink = link.trim();
+      const resolvedStatus =
+        statusLabel || (parsedAmount > 0 || Boolean(cleanLink) ? 'Payment Pending' : 'Under Review');
 
       const res = await fetch('/api/briefs/send-invitation', {
         method: 'POST',
@@ -76,11 +82,16 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
           clientEmail: email.trim().toLowerCase(),
           clientName: name.trim(),
           designName: title.trim(),
-          quoteAmount: Number(amount) || 0,
-          paymentLink: link.trim(),
+          quoteAmount: parsedAmount,
+          paymentLink: cleanLink,
+          status: resolvedStatus,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+        sentAt?: string;
+      };
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Email provider dispatch failed.');
       }
@@ -110,6 +121,9 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
     setEmailError(null);
 
     const cleanEmail = clientEmail.trim().toLowerCase();
+    if (cleanEmail !== clientEmail) {
+      setClientEmail(cleanEmail);
+    }
     const cleanName = clientName.trim();
     const cleanTitle = designName.trim();
     const cleanDesc = briefInstructions.trim();
@@ -157,6 +171,10 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
       return;
     }
 
+    const hasQuoteOrLink = quoteCheck.value > 0 || Boolean(cleanLink);
+    const initialPaymentStatus = hasQuoteOrLink ? 'Pending Payment' : 'Unquoted';
+    const initialStatus = hasQuoteOrLink ? 'Payment Pending' : 'Under Review';
+
     setSubmitting(true);
     try {
       const orderId = await createOrder({
@@ -171,13 +189,21 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
         quoteAmount: quoteCheck.value,
         currency: 'USD',
         paymentLink: cleanLink,
-        paymentStatus: cleanLink ? 'Pending Payment' : 'Unquoted',
-        status: 'Under Review',
+        paymentStatus: initialPaymentStatus,
+        status: initialStatus,
         referenceFiles: [],
         deliverables: [],
       });
 
-      await handleSendEmailInvite(orderId, cleanEmail, cleanName, cleanTitle, String(quoteCheck.value), cleanLink);
+      await handleSendEmailInvite(
+        orderId,
+        cleanEmail,
+        cleanName,
+        cleanTitle,
+        String(quoteCheck.value),
+        cleanLink,
+        initialStatus
+      );
     } catch (err) {
       console.error(err);
       setErrorMsg(err instanceof Error ? err.message : 'Failed to create brief.');
@@ -239,7 +265,14 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
                   type="button"
                   onClick={() =>
                     createdOrderId &&
-                    handleSendEmailInvite(createdOrderId, clientEmail, clientName, designName, quoteAmount, paymentLink)
+                    handleSendEmailInvite(
+                      createdOrderId,
+                      clientEmail.trim().toLowerCase(),
+                      clientName.trim(),
+                      designName.trim(),
+                      quoteAmount,
+                      paymentLink.trim()
+                    )
                   }
                   disabled={emailRetrying}
                   className="px-3 py-1.5 text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
@@ -289,6 +322,7 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
                   disabled={Boolean(createdOrderId)}
                   value={clientEmail}
                   onChange={(e) => setClientEmail(e.target.value)}
+                  onBlur={(e) => setClientEmail(e.target.value.trim().toLowerCase())}
                   placeholder=""
                   className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-xl text-slate-900 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-500/20 font-mono shadow-2xs disabled:bg-slate-50"
                 />
@@ -447,7 +481,13 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
           </div>
 
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 leading-relaxed">
-            <strong>Workflow Notice:</strong> Creating this brief records it in Firestore under status <strong>Under Review</strong>, associates it with the client email, saves payment in USD, and dispatches client notification.
+            <strong>Workflow Notice:</strong> Creating this brief records it in Firestore under status{' '}
+            <strong>
+              {(Number(quoteAmount) || 0) > 0 || paymentLink.trim()
+                ? 'Payment Pending'
+                : 'Under Review'}
+            </strong>
+            , links it directly to the client&apos;s lowercase email for their <strong>Your Orders</strong> dashboard, saves payment in USD, and dispatches client notification.
           </div>
 
           <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-200">

@@ -10,7 +10,8 @@ import {
   validateStatusTransition,
   isValidOrderStoragePath,
 } from '../validation';
-import { mapFirestoreDocToOrder } from '../orderMapper';
+import { buildNewBriefFirestorePayload, mapFirestoreDocToOrder } from '../orderMapper';
+import { extractClientBriefFields } from '../../../functions/src/syncMappers';
 import { mapFirestoreDocToMessage } from '../../hooks/useOrderMessages';
 import { shouldSendStatusEmail } from '../emailjs';
 import { Order } from '../../types';
@@ -328,5 +329,115 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
     expect(nestedMsg.senderName).toBe('Studio Rep');
     expect(nestedMsg.senderEmail).toBe('rep@studio.com');
     expect(nestedMsg.createdAt).toBe('2026-03-01T08:30:00.000Z');
+  });
+
+  it('builds + New Brief /briefs payload with lowercase email, matching clientUid, client-website aliases, and accurate payment/review status', () => {
+    const fixedNow = '2026-06-01T14:30:00.000Z';
+
+    // Case 1: Quoted fee with no link yet -> Payment Pending + Pending Payment + all client aliases
+    const quotedResult = buildNewBriefFirestorePayload({
+      orderId: 'brief_new_1',
+      orderData: {
+        clientName: '  Alex Rivera  ',
+        clientEmail: '  Alex.Rivera@BrandStudio.COM  ',
+        designName: '  Vintage Varsity Crest  ',
+        briefInstructions: '  6-color simulated process on black fleece.  ',
+        numberOfItems: 2,
+        artworkComplexity: 'Premium',
+        turnaroundUrgency: 'Standard (24-48h)',
+        numberOfRevisions: 3,
+        quoteAmount: 145,
+        currency: 'USD',
+        paymentLink: '',
+      },
+      existingOrders: [
+        {
+          orderNumber: 'PRA-1045',
+          clientEmail: 'alex.rivera@brandstudio.com',
+          clientUid: 'uid_alex_99',
+        },
+      ],
+      adminEmail: 'txrespect6@gmail.com',
+      now: fixedNow,
+    });
+
+    const doc = quotedResult.documentData;
+    expect(quotedResult.orderNumber).toBe('PRA-1046');
+    expect(quotedResult.initialStatus).toBe('Payment Pending');
+    expect(quotedResult.initialPaymentStatus).toBe('Pending Payment');
+    expect(doc.clientEmail).toBe('alex.rivera@brandstudio.com');
+    expect(doc.email).toBe('alex.rivera@brandstudio.com');
+    expect(doc.clientName).toBe('Alex Rivera');
+    expect(doc.name).toBe('Alex Rivera');
+    expect(doc.clientUid).toBe('uid_alex_99');
+    expect(doc.userId).toBe('uid_alex_99');
+    expect(doc.designName).toBe('Vintage Varsity Crest');
+    expect(doc.artworkTitle).toBe('Vintage Varsity Crest');
+    expect(doc.title).toBe('Vintage Varsity Crest');
+    expect(doc.projectTitle).toBe('Vintage Varsity Crest');
+    expect(doc.briefInstructions).toBe('6-color simulated process on black fleece.');
+    expect(doc.description).toBe('6-color simulated process on black fleece.');
+    expect(doc.instructions).toBe('6-color simulated process on black fleece.');
+    expect(doc.numberOfItems).toBe(2);
+    expect(doc.itemCount).toBe(2);
+    expect(doc.artworkComplexity).toBe('Premium');
+    expect(doc.complexityLevel).toBe('Premium');
+    expect(doc.turnaroundUrgency).toBe('Standard (24-48h)');
+    expect(doc.deliveryTime).toBe('Standard (24-48h)');
+    expect(doc.turnaround).toBe('Standard (24-48h)');
+    expect(doc.numberOfRevisions).toBe(3);
+    expect(doc.revisionsIncluded).toBe(3);
+    expect(doc.quoteAmount).toBe(145);
+    expect(doc.amount).toBe(145);
+    expect(doc.status).toBe('Payment Pending');
+    expect(doc.paymentStatus).toBe('Pending Payment');
+    expect(doc.paymentRequestedAt).toBe(fixedNow);
+    expect(doc.createdAt).toBe(fixedNow);
+    expect(doc.submittedAt).toBe(fixedNow);
+    expect(doc.updatedAt).toBe(fixedNow);
+    expect(doc.downloadUnlocked).toBe(false);
+    expect(doc.deliverableSummaries).toEqual([]);
+
+    // Round-trip through Admin mapper and Client Brief extractor
+    const adminMapped = mapFirestoreDocToOrder({ id: 'brief_new_1', data: () => doc });
+    expect(adminMapped.clientEmail).toBe('alex.rivera@brandstudio.com');
+    expect(adminMapped.status).toBe('Payment Pending');
+    expect(adminMapped.paymentStatus).toBe('Pending Payment');
+    expect(adminMapped.clientUid).toBe('uid_alex_99');
+
+    const clientExtracted = extractClientBriefFields(doc, 'brief_new_1', fixedNow);
+    expect(clientExtracted.clientEmail).toBe('alex.rivera@brandstudio.com');
+    expect(clientExtracted.clientName).toBe('Alex Rivera');
+    expect(clientExtracted.designName).toBe('Vintage Varsity Crest');
+    expect(clientExtracted.briefInstructions).toBe('6-color simulated process on black fleece.');
+    expect(clientExtracted.numberOfItems).toBe(2);
+    expect(clientExtracted.artworkComplexity).toBe('Premium');
+    expect(clientExtracted.numberOfRevisions).toBe(3);
+
+    // Case 2: $0 quote and no payment link -> Under Review + Unquoted, no clientUid when new client
+    const unquotedResult = buildNewBriefFirestorePayload({
+      orderId: 'brief_new_2',
+      orderData: {
+        clientName: 'New Client',
+        clientEmail: 'NEW.CLIENT@SHOP.IO',
+        designName: 'Pocket Logo',
+        briefInstructions: 'Single color white ink.',
+        numberOfItems: 1,
+        artworkComplexity: 'Basic',
+        turnaroundUrgency: 'Rush (12h)',
+        quoteAmount: 0,
+        paymentLink: '',
+      },
+      existingOrders: [],
+      adminEmail: 'txrespect6@gmail.com',
+      now: fixedNow,
+    });
+
+    expect(unquotedResult.initialStatus).toBe('Under Review');
+    expect(unquotedResult.initialPaymentStatus).toBe('Unquoted');
+    expect(unquotedResult.documentData.clientEmail).toBe('new.client@shop.io');
+    expect(unquotedResult.documentData.email).toBe('new.client@shop.io');
+    expect(unquotedResult.documentData.clientUid).toBeUndefined();
+    expect(unquotedResult.documentData.paymentRequestedAt).toBeUndefined();
   });
 });

@@ -703,6 +703,8 @@ function validateInvitationPayload(body) {
   if (paymentLink && !isValidHttpsUrl(paymentLink)) {
     return { valid: false, error: "paymentLink must be a valid HTTPS URL." };
   }
+  const normalizedQuote = Math.round(quoteAmount * 100) / 100;
+  const status = typeof raw.status === "string" && raw.status.trim() ? normalizeOrderStatus(raw.status) : normalizedQuote > 0 || Boolean(paymentLink) ? "Payment Pending" : "Under Review";
   return {
     valid: true,
     data: {
@@ -711,8 +713,9 @@ function validateInvitationPayload(body) {
       clientEmail,
       clientName,
       designName,
-      quoteAmount: Math.round(quoteAmount * 100) / 100,
-      paymentLink
+      quoteAmount: normalizedQuote,
+      paymentLink,
+      status
     }
   };
 }
@@ -825,7 +828,7 @@ async function dispatchRealEmail(payload) {
   const textBody = [
     `Hello ${payload.clientName},`,
     "",
-    `Your artwork brief "${payload.designName}" has been recorded under status Under Review.`,
+    `Your artwork brief "${payload.designName}" has been recorded under status ${payload.status}.`,
     `Quoted Amount: $${payload.quoteAmount.toFixed(2)} USD`,
     payload.paymentLink ? `Payment Link: ${payload.paymentLink}` : "",
     "",
@@ -833,7 +836,7 @@ async function dispatchRealEmail(payload) {
   ].filter(Boolean).join("\n");
   const htmlBody = [
     `<p>Hello ${escapeHtml2(payload.clientName)},</p>`,
-    `<p>Your artwork brief <strong>${escapeHtml2(payload.designName)}</strong> has been recorded under status <strong>Under Review</strong>.</p>`,
+    `<p>Your artwork brief <strong>${escapeHtml2(payload.designName)}</strong> has been recorded under status <strong>${escapeHtml2(payload.status)}</strong>.</p>`,
     `<p><strong>Quoted Amount:</strong> $${payload.quoteAmount.toFixed(2)} USD</p>`,
     payload.paymentLink ? `<p><strong>Payment Link:</strong> <a href="${escapeHtml2(payload.paymentLink)}">${escapeHtml2(payload.paymentLink)}</a></p>` : "",
     `<p>Press Ready Art Studio</p>`

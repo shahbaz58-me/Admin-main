@@ -35,7 +35,6 @@ import {
   canEditDeliveryAndRevisions,
   formatCurrency,
   formatFileSize,
-  generateNextOrderNumber,
   inferDeliverableFileNameFromUrl,
   inferDeliverableFileType,
   isPaymentCleared,
@@ -57,7 +56,7 @@ import {
   validateReviewNote,
   validateStatusTransition,
 } from '../lib/validation';
-import { mapFirestoreDocToOrder } from '../lib/orderMapper';
+import { buildNewBriefFirestorePayload, mapFirestoreDocToOrder } from '../lib/orderMapper';
 import { useAuth } from './AuthContext';
 import { useNotifications } from './NotificationContext';
 
@@ -87,6 +86,8 @@ export interface SaveDeliverablesAndProofParams {
   proofUrl?: string;
   finalFilesUrl?: string;
   finalFileMetaByUrl?: Record<string, { name: string; storagePath?: string; fileSize?: string; fileType?: string }>;
+  deliverables?: DeliverableFile[];
+  deliveryMessage?: string;
   setReadyForReview?: boolean;
 }
 
@@ -209,7 +210,7 @@ async function callPrivilegedOrderApi(
 }
 
 export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { isAdmin, adminEmail, adminRole } = useAuth();
+  const { user, loading: authLoading, isAdmin, adminEmail, adminRole } = useAuth();
   const { createNotification } = useNotifications();
   const createNotificationRef = useRef(createNotification);
   createNotificationRef.current = createNotification;
@@ -233,14 +234,14 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!isAdmin) {
+    if (authLoading || !user || !isAdmin) {
       hasInitializedOrdersRef.current = false;
       previousOrderStatesRef.current.clear();
       docCollectionMapRef.current.clear();
       setOrders([]);
       setSelectedOrderId(null);
       setSyncError(null);
-      setLoading(false);
+      setLoading(authLoading);
       return;
     }
 
@@ -416,7 +417,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       unsubBriefs();
       unsubLegacyOrders();
     };
-  }, [isAdmin]);
+  }, [authLoading, user, isAdmin]);
 
   const selectedOrder = useMemo(
     () => orders.find((o) => o.id === selectedOrderId) || null,
@@ -1197,6 +1198,8 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const nextStatus: OrderStatus = shouldSetReview ? 'Delivered' : order.status;
     const statusChangedToReview = shouldSetReview && order.status !== 'Delivered';
 
+    const cleanDeliveryMessage = params.deliveryMessage?.trim() || '';
+
     const apiOutcome = await callPrivilegedOrderApi(
       `/api/orders/${encodeURIComponent(orderId)}/deliver`,
       {
@@ -1206,6 +1209,8 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         proofUrl: check.proofUrl,
         finalFilesUrl: check.finalFilesUrl,
         finalFileMetaByUrl: params.finalFileMetaByUrl,
+        deliverables: params.deliverables,
+        resolutionNotes: cleanDeliveryMessage || undefined,
         setReadyForReview: shouldSetReview,
       }
     );
@@ -1230,8 +1235,14 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const now = new Date().toISOString();
     const paymentCleared = isPaymentCleared(order.paymentStatus);
     const existingDeliverables = Array.isArray(order.deliverables) ? order.deliverables : [];
-    const existingUrls = new Set(existingDeliverables.map((d) => d.url));
-    const nextVersion = existingDeliverables.length + 1;
+    const incomingDeliverables =
+      paymentCleared && Array.isArray(params.deliverables) ? params.deliverables : [];
+    const mergedFromIncoming =
+      incomingDeliverables.length > 0
+        ? appendDeliverablesUnique(existingDeliverables, incomingDeliverables)
+        : existingDeliverables;
+    const existingUrls = new Set(mergedFromIncoming.map((d) => d.url));
+    const nextVersion = mergedFromIncoming.length + 1;
 
     const newDeliverableEntries: DeliverableFile[] = [];
     if (paymentCleared) {
@@ -1250,19 +1261,21 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           fileSize: meta?.fileSize || 'External HTTPS URL',
           uploadedAt: now,
           uploadedBy: adminEmail || 'Admin',
-          notes: 'Final Print-Ready File',
+          notes: cleanDeliveryMessage || 'Final Print-Ready File',
         });
       });
     }
 
     const mergedDeliverables =
       newDeliverableEntries.length > 0
-        ? appendDeliverablesUnique(existingDeliverables, newDeliverableEntries)
-        : existingDeliverables;
+        ? appendDeliverablesUnique(mergedFromIncoming, newDeliverableEntries)
+        : mergedFromIncoming;
 
+    const isInRevision =
+      order.status === 'In Revision' || (order.status as string) === 'Revision Requested';
     const nextRevisionHistory =
-      shouldSetReview && order.status === 'In Revision'
-        ? resolveOpenRevisions(order.revisionHistory, adminEmail || 'Admin')
+      shouldSetReview && isInRevision
+        ? resolveOpenRevisions(order.revisionHistory, adminEmail || 'Admin', cleanDeliveryMessage || undefined)
         : order.revisionHistory;
 
     const cleanDirectProofUrl = check.proofUrl || '';
@@ -1281,12 +1294,15 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const updatedHistory = appendActivityEvent(order.activityHistory, {
       action: shouldSetReview
-        ? 'Proof & Deliverables Marked Delivered'
+        ? isInRevision
+          ? 'Revision Completed & Resubmitted'
+          : 'Proof & Deliverables Marked Delivered'
         : 'Deliverables & Proof Saved',
       details:
-        summaryParts.length > 0
+        cleanDeliveryMessage ||
+        (summaryParts.length > 0
           ? `${summaryParts.join('; ')}.`
-          : 'Updated Deliverables & Proof URLs.',
+          : 'Updated Deliverables & Proof URLs.'),
       actorRole: 'admin',
       actorEmail: adminEmail || undefined,
       timestamp: now,
@@ -1326,6 +1342,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               type: 'order_delivered',
               title: `Proof ready for review: ${order.orderNumber}`,
               message:
+                cleanDeliveryMessage ||
                 'Your watermarked delivery preview is ready. Review and accept delivery or request a revision.',
               createdAt: now,
             },
@@ -1745,129 +1762,28 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const createOrder = async (orderData: Partial<Order>): Promise<string> => {
     const ordersPath = 'briefs';
     try {
-      const specsCheck = validateBriefSpecsInput({
-        numberOfItems: orderData.numberOfItems,
-        artworkComplexity: orderData.artworkComplexity,
-      });
-      if (specsCheck.valid === false) {
-        throw new Error(specsCheck.error);
-      }
-
-      const revCheck = validateNumberOfRevisions(orderData.numberOfRevisions);
-      if (revCheck.valid === false) {
-        throw new Error(revCheck.error);
-      }
-
-      const quoteCheck = validateQuoteAmount(orderData.quoteAmount ?? 0);
-      if (quoteCheck.valid === false) {
-        throw new Error(quoteCheck.error);
-      }
-
-      const cleanPaymentLink = (orderData.paymentLink || '').trim();
-      if (cleanPaymentLink && !isValidHttpsUrl(cleanPaymentLink)) {
-        throw new Error('Custom Payment Link must be a valid verified HTTPS URL.');
-      }
-
-      const initialStatus = normalizeOrderStatus(orderData.status || 'Under Review');
-      const initialPaymentStatus: PaymentStatus =
-        orderData.paymentStatus || (cleanPaymentLink ? 'Pending Payment' : 'Unquoted');
-      const transitionCheck = validateStatusTransition(
-        'Under Review',
-        initialStatus,
-        initialPaymentStatus
-      );
-      if (transitionCheck.valid === false) {
-        throw new Error(transitionCheck.error);
-      }
-      if (
-        Array.isArray(orderData.deliverables) &&
-        orderData.deliverables.length > 0 &&
-        !isPaymentCleared(initialPaymentStatus)
-      ) {
-        throw new Error('Deliverables cannot be attached before payment is verified or waived.');
-      }
-
       const now = new Date().toISOString();
       const orderRef = doc(collection(db, ordersPath));
-      const resolvedSourceBriefId = orderData.sourceBriefId?.trim() || orderRef.id;
-      const orderNumber =
-        orderData.orderNumber || generateNextOrderNumber(orders.map((o) => o.orderNumber));
-      const initialHistory = appendActivityEvent([], {
-        eventKey: `brief_created_${orderNumber}`,
-        action: 'Brief Submitted',
-        details: `Order ${orderNumber} created for ${orderData.clientName || 'Client'}.`,
-        actorRole: 'admin',
-        actorEmail: adminEmail || undefined,
-        timestamp: now,
+      const { orderNumber, documentData } = buildNewBriefFirestorePayload({
+        orderId: orderRef.id,
+        orderData,
+        existingOrders: orders,
+        adminEmail,
+        now,
       });
 
-      const clientName = (orderData.clientName || '').trim().slice(0, 100);
-      const clientEmail = (orderData.clientEmail || '').trim().toLowerCase().slice(0, 128);
-      const designName = (orderData.designName || '').trim().slice(0, 128);
+      await setDoc(orderRef, documentData);
 
-      const newOrder: Record<string, unknown> = {
-        orderNumber,
-        briefNumber: orderNumber,
-        clientName,
-        name: clientName,
-        clientEmail,
-        email: clientEmail,
-        clientCompany: (orderData.clientCompany || '').trim().slice(0, 128),
-        clientPhone: (orderData.clientPhone || '').trim().slice(0, 32),
-        designName,
-        artworkTitle: designName,
-        serviceType: orderData.serviceType || '',
-        printMethod: orderData.printMethod || '',
-        dimensions: orderData.dimensions || '',
-        colorRequirements: orderData.colorRequirements || '',
-        garmentType: orderData.garmentType || '',
-        turnaroundUrgency: (orderData.turnaroundUrgency || '').trim().slice(0, 64),
-        deliveryTime: (orderData.turnaroundUrgency || '').trim().slice(0, 64),
-        briefInstructions: (orderData.briefInstructions || '').trim().slice(0, 4000),
-        referenceFiles: orderData.referenceFiles || [],
-        sourceBriefId: resolvedSourceBriefId,
-        status: initialStatus,
-        quoteAmount: quoteCheck.value,
-        amount: quoteCheck.value,
-        currency: normalizeCurrency(orderData.currency || 'USD'),
-        quoteBreakdown: orderData.quoteBreakdown || '',
-        paymentLink: cleanPaymentLink,
-        paymentUrl: cleanPaymentLink,
-        paymentInstructions: orderData.paymentInstructions || '',
-        paymentStatus: initialPaymentStatus,
-        deliverables: orderData.deliverables || [],
-        revisionNotes: orderData.revisionNotes || '',
-        revisionHistory: [],
-        activityHistory: initialHistory,
-        internalAdminNotes: orderData.internalAdminNotes || '',
-        createdAt: now,
-        updatedAt: now,
-        lastSyncedBy: 'admin_panel',
-      };
-
-      if (specsCheck.numberOfItems !== null) {
-        newOrder.numberOfItems = specsCheck.numberOfItems;
-      }
-      if (specsCheck.artworkComplexity !== null) {
-        newOrder.artworkComplexity = specsCheck.artworkComplexity;
-      }
-      if (revCheck.value !== null) {
-        newOrder.numberOfRevisions = revCheck.value;
-      }
-      if (orderData.clientUid?.trim()) {
-        newOrder.clientUid = orderData.clientUid.trim();
-      }
-
-      await setDoc(orderRef, newOrder);
-
-      await createNotification(
+      createNotification(
         'new_brief',
         `New brief submitted: ${orderNumber}`,
-        `${String(newOrder.clientName)} submitted "${String(newOrder.designName)}".`,
+        `${String(documentData.clientName)} submitted "${String(documentData.designName)}".`,
         orderRef.id,
         orderNumber,
-        `brief_submitted`
-      );
+        'brief_submitted'
+      ).catch((notifErr) => {
+        console.warn('Admin notification write failed after brief creation:', notifErr);
+      });
 
       return orderRef.id;
     } catch (err) {

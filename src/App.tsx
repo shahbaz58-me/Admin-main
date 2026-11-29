@@ -56,20 +56,20 @@ function AdminAppContent() {
   };
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col lg:flex-row font-sans">
+    <div className="min-h-screen bg-[#F5F5F7] text-slate-900 flex flex-col lg:flex-row font-sans antialiased selection:bg-emerald-500/20">
       {/* Mobile Top App Bar for opening sidebar */}
-      <div className="lg:hidden flex items-center justify-between p-4 bg-white border-b border-slate-200">
+      <div className="lg:hidden flex items-center justify-between px-5 py-3.5 bg-white/80 backdrop-blur-xl border-b border-black/[0.06] sticky top-0 z-30">
         <button
           onClick={() => setMobileSidebarOpen(true)}
-          className="p-2 text-slate-600 hover:text-slate-900 rounded-xl hover:bg-slate-100"
+          className="p-2 text-slate-600 hover:text-slate-900 rounded-xl hover:bg-black/[0.04] transition-colors cursor-pointer"
         >
           <Menu className="w-5 h-5" />
         </button>
         <div className="flex items-center gap-2.5">
-          <div className="w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center font-extrabold text-xs">
+          <div className="w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center font-bold text-xs shadow-xs">
             PR
           </div>
-          <span className="text-sm font-bold text-slate-900">Press Ready Art Admin</span>
+          <span className="text-sm font-semibold tracking-tight text-slate-900">Press Ready Art</span>
         </div>
         <div className="w-8" /> {/* spacer */}
       </div>

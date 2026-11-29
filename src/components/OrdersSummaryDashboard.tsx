@@ -40,25 +40,25 @@ export const OrdersSummaryDashboard: React.FC<OrdersSummaryDashboardProps> = ({
   return (
     <section
       aria-label="Orders summary dashboard"
-      className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5"
+      className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4"
     >
       <button
         type="button"
         onClick={() => onSelectStatus('all')}
-        className={`text-left p-4 sm:p-5 bg-white border rounded-2xl transition-colors cursor-pointer ${
+        className={`text-left p-5 bg-white border rounded-2xl transition-all cursor-pointer ${
           selectedStatusTab === 'all'
-            ? 'border-emerald-300 ring-1 ring-emerald-200/60'
-            : 'border-slate-200/90 hover:border-slate-300'
+            ? 'border-slate-900 ring-2 ring-slate-900/10 shadow-sm'
+            : 'border-black/[0.06] hover:border-black/[0.12] shadow-[0_2px_8px_rgba(0,0,0,0.02)] hover:shadow-[0_4px_12px_rgba(0,0,0,0.04)]'
         }`}
       >
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-slate-500">Active orders</span>
-          <Layers className="w-4 h-4 text-emerald-600 shrink-0" />
+          <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Active orders</span>
+          <Layers className="w-4 h-4 text-slate-400 shrink-0" />
         </div>
-        <div className="text-2xl sm:text-3xl font-bold font-mono text-slate-900 mt-1.5 tabular-nums">
+        <div className="text-3xl font-bold tracking-tight text-slate-900 mt-2 tabular-nums">
           {stats.activeOrders}
         </div>
-        <div className="text-xs text-slate-500 mt-1 tabular-nums">
+        <div className="text-xs text-slate-500 mt-1.5 tabular-nums">
           {stats.inProgress} in progress · {stats.inRevision} revision{stats.inRevision === 1 ? '' : 's'}
         </div>
       </button>
@@ -66,20 +66,20 @@ export const OrdersSummaryDashboard: React.FC<OrdersSummaryDashboardProps> = ({
       <button
         type="button"
         onClick={() => toggleFilter('Under Review')}
-        className={`text-left p-4 sm:p-5 bg-white border rounded-2xl transition-colors cursor-pointer ${
+        className={`text-left p-5 bg-white border rounded-2xl transition-all cursor-pointer ${
           selectedStatusTab === 'Under Review'
-            ? 'border-amber-300 ring-1 ring-amber-200/70'
-            : 'border-slate-200/90 hover:border-amber-200'
+            ? 'border-amber-500 ring-2 ring-amber-500/10 shadow-sm'
+            : 'border-black/[0.06] hover:border-amber-300 shadow-[0_2px_8px_rgba(0,0,0,0.02)] hover:shadow-[0_4px_12px_rgba(0,0,0,0.04)]'
         }`}
       >
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-slate-500">Pending reviews</span>
-          <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+          <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Pending reviews</span>
+          <Clock className="w-4 h-4 text-amber-500 shrink-0" />
         </div>
-        <div className="text-2xl sm:text-3xl font-bold font-mono text-slate-900 mt-1.5 tabular-nums">
+        <div className="text-3xl font-bold tracking-tight text-slate-900 mt-2 tabular-nums">
           {stats.underReview}
         </div>
-        <div className="text-xs text-slate-500 mt-1 tabular-nums">
+        <div className="text-xs text-slate-500 mt-1.5 tabular-nums">
           {stats.paymentPending} payment pending · {stats.delivered} delivered
         </div>
       </button>
@@ -87,35 +87,35 @@ export const OrdersSummaryDashboard: React.FC<OrdersSummaryDashboardProps> = ({
       <button
         type="button"
         onClick={() => toggleFilter('Completed')}
-        className={`text-left p-4 sm:p-5 bg-white border rounded-2xl transition-colors cursor-pointer ${
+        className={`text-left p-5 bg-white border rounded-2xl transition-all cursor-pointer ${
           selectedStatusTab === 'Completed'
-            ? 'border-emerald-300 ring-1 ring-emerald-200/70'
-            : 'border-slate-200/90 hover:border-emerald-200'
+            ? 'border-emerald-600 ring-2 ring-emerald-600/10 shadow-sm'
+            : 'border-black/[0.06] hover:border-emerald-300 shadow-[0_2px_8px_rgba(0,0,0,0.02)] hover:shadow-[0_4px_12px_rgba(0,0,0,0.04)]'
         }`}
       >
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-slate-500">
+          <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
             Completed ({stats.currentMonthLabel})
           </span>
           <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
         </div>
-        <div className="text-2xl sm:text-3xl font-bold font-mono text-slate-900 mt-1.5 tabular-nums">
+        <div className="text-3xl font-bold tracking-tight text-slate-900 mt-2 tabular-nums">
           {stats.completedThisMonth}
         </div>
-        <div className="text-xs text-slate-500 mt-1 tabular-nums">
+        <div className="text-xs text-slate-500 mt-1.5 tabular-nums">
           {stats.completedTotal} completed all time
         </div>
       </button>
 
-      <div className="p-4 sm:p-5 bg-emerald-50/50 border border-emerald-200/80 rounded-2xl">
+      <div className="p-5 bg-white border border-black/[0.06] rounded-2xl shadow-[0_2px_8px_rgba(0,0,0,0.02)]">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-emerald-800">Verified paid</span>
-          <DollarSign className="w-4 h-4 text-emerald-700 shrink-0" />
+          <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Verified paid</span>
+          <DollarSign className="w-4 h-4 text-emerald-600 shrink-0" />
         </div>
-        <div className="text-2xl sm:text-3xl font-bold font-mono text-emerald-950 mt-1.5 tabular-nums">
+        <div className="text-3xl font-bold tracking-tight text-emerald-700 mt-2 tabular-nums">
           ${stats.totalPaidRevenue.toFixed(2)}
         </div>
-        <div className="text-xs text-emerald-700 font-medium mt-1 tabular-nums">
+        <div className="text-xs text-slate-500 mt-1.5 tabular-nums">
           +${stats.pendingPaymentAmount.toFixed(2)} awaiting payment
         </div>
       </div>
