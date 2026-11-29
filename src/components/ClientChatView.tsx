@@ -41,7 +41,7 @@ export const ClientChatView: React.FC<ClientChatViewProps> = ({
   const activeOrder = orders.find((o) => o.id === selectedOrderId);
   const parentCol = activeOrder ? resolveOrderCollection(activeOrder.id) : 'briefs';
   const { messages, loading: messagesLoading, sendMessage, markAllAsRead } =
-    useOrderMessages(activeOrder?.id || null, parentCol, activeOrder?.sourceBriefId);
+    useOrderMessages(activeOrder?.id || null, parentCol, activeOrder?.sourceBriefId, activeOrder?.clientEmail);
 
   const [inputMessage, setInputMessage] = useState('');
   const [sending, setSending] = useState(false);

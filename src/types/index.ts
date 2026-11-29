@@ -159,6 +159,7 @@ export interface Message {
   senderName: string;
   senderRole: 'admin' | 'client';
   senderEmail: string;
+  clientEmail?: string;
   content: string;
   attachments?: { name: string; url: string; size?: string; storagePath?: string }[];
   readByAdmin: boolean;

@@ -12,7 +12,7 @@ import {
 } from '../validation';
 import { buildNewBriefFirestorePayload, mapFirestoreDocToOrder } from '../orderMapper';
 import { extractClientBriefFields } from '../../../functions/src/syncMappers';
-import { mapFirestoreDocToMessage } from '../../hooks/useOrderMessages';
+import { buildAdminMessagePayload, mapFirestoreDocToMessage } from '../../hooks/useOrderMessages';
 import { shouldSendStatusEmail } from '../emailjs';
 import { Order } from '../../types';
 
@@ -439,5 +439,33 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
     expect(unquotedResult.documentData.email).toBe('new.client@shop.io');
     expect(unquotedResult.documentData.clientUid).toBeUndefined();
     expect(unquotedResult.documentData.paymentRequestedAt).toBeUndefined();
+  });
+
+  it('includes trimmed lowercase clientEmail in admin chat message documents for direct subcollection security rules', () => {
+    const fixedNow = '2026-11-29T10:30:00.000Z';
+    const payload = buildAdminMessagePayload({
+      senderId: 'admin_uid_1',
+      senderName: 'Studio Admin',
+      senderEmail: '  TxRespect6@GMAIL.com ',
+      clientEmail: '  Client.Buyer@ExampleShop.COM ',
+      content: '  Proof is ready for your review!  ',
+      now: fixedNow,
+    });
+
+    expect(payload.clientEmail).toBe('client.buyer@exampleshop.com');
+    expect(payload.senderEmail).toBe('txrespect6@gmail.com');
+    expect(payload.senderRole).toBe('admin');
+    expect(payload.senderId).toBe('admin_uid_1');
+    expect(payload.content).toBe('Proof is ready for your review!');
+    expect(payload.readByAdmin).toBe(true);
+    expect(payload.readByClient).toBe(false);
+    expect(payload.createdAt).toBe(fixedNow);
+
+    const mapped = mapFirestoreDocToMessage(
+      { id: 'msg_1', data: () => payload as unknown as Record<string, unknown> },
+      'brief_123'
+    );
+    expect(mapped.clientEmail).toBe('client.buyer@exampleshop.com');
+    expect(mapped.senderRole).toBe('admin');
   });
 });

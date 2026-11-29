@@ -142,7 +142,8 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
   const { messages, loading: messagesLoading, sendMessage, markAllAsRead } = useOrderMessages(
     order.id,
     parentCol,
-    order.sourceBriefId
+    order.sourceBriefId,
+    order.clientEmail
   );
   const [chatInput, setChatInput] = useState('');
   const [sendingMsg, setSendingMsg] = useState(false);

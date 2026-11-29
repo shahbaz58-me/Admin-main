@@ -385,6 +385,11 @@
           "description": "Email address of sender",
           "maxLength": 128
         },
+        "clientEmail": {
+          "type": "string",
+          "description": "Lowercase email address of the owning order client for direct subcollection read rules",
+          "maxLength": 128
+        },
         "content": {
           "type": "string",
           "description": "Message text content",

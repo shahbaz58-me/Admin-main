@@ -8,6 +8,7 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { parseIsoTimestamp } from '../lib/orderMapper';
+import { normalizeEmail } from '../lib/validation';
 import { Message } from '../types';
 import { useAuth } from '../context/AuthContext';
 
@@ -141,6 +142,11 @@ export function mapFirestoreDocToMessage(
     (typeof rawSenderObj?.email === 'string' && rawSenderObj.email.trim()) ||
     '';
 
+  const clientEmail =
+    typeof data.clientEmail === 'string' && data.clientEmail.trim()
+      ? normalizeEmail(data.clientEmail)
+      : undefined;
+
   const content = extractMessageContent(data);
   const attachments = normalizeAttachments(data.attachments ?? data.files);
   const createdAt = parseIsoTimestamp(
@@ -154,6 +160,7 @@ export function mapFirestoreDocToMessage(
     senderName,
     senderRole,
     senderEmail,
+    ...(clientEmail ? { clientEmail } : {}),
     content,
     attachments,
     readByAdmin:
@@ -167,10 +174,40 @@ export function mapFirestoreDocToMessage(
   };
 }
 
+export function buildAdminMessagePayload(params: {
+  senderId: string;
+  senderName?: string | null;
+  senderEmail?: string | null;
+  clientEmail?: string | null;
+  content: string;
+  attachments?: { name: string; url: string; size?: string; storagePath?: string }[];
+  now?: string;
+}) {
+  const normalizedClientEmail = normalizeEmail(params.clientEmail).slice(0, 128);
+  const normalizedSenderEmail = params.senderEmail
+    ? normalizeEmail(params.senderEmail).slice(0, 128)
+    : '';
+
+  return {
+    senderId: params.senderId,
+    senderName: (params.senderName || 'Press Ready Studio Admin').slice(0, 100),
+    senderRole: 'admin' as const,
+    senderEmail: normalizedSenderEmail,
+    ...(normalizedClientEmail ? { clientEmail: normalizedClientEmail } : {}),
+    content: params.content.trim().slice(0, 2000),
+    attachments: params.attachments ?? [],
+    readByAdmin: true,
+    readByClient: false,
+    createdAt: (params.now || new Date().toISOString()).slice(0, 64),
+    lastSyncedBy: 'admin_panel' as const,
+  };
+}
+
 export function useOrderMessages(
   orderId: string | null,
   parentCollection: 'briefs' | 'orders' = 'briefs',
-  sourceBriefId?: string | null
+  sourceBriefId?: string | null,
+  clientEmail?: string | null
 ) {
   const { user, isAdmin } = useAuth();
   const [messages, setMessages] = useState<MappedOrderMessage[]>([]);
@@ -281,29 +318,28 @@ export function useOrderMessages(
   const sendMessage = useCallback(
     async (
       content: string,
-      attachments: { name: string; url: string; size?: string; storagePath?: string }[] = []
+      attachments: { name: string; url: string; size?: string; storagePath?: string }[] = [],
+      clientEmailOverride?: string | null
     ) => {
       if (!orderId || !content.trim() || !user?.uid) return;
 
       const messagesPath = `${parentCollection}/${orderId}/messages`;
+      const payload = buildAdminMessagePayload({
+        senderId: user.uid,
+        senderName: user.displayName,
+        senderEmail: user.email,
+        clientEmail: clientEmailOverride ?? clientEmail,
+        content,
+        attachments,
+      });
+
       try {
-        await addDoc(collection(db, messagesPath), {
-          senderId: user.uid,
-          senderName: user.displayName || 'Press Ready Studio Admin',
-          senderRole: 'admin',
-          senderEmail: user.email || '',
-          content: content.trim().slice(0, 2000),
-          attachments,
-          readByAdmin: true,
-          readByClient: false,
-          createdAt: new Date().toISOString(),
-          lastSyncedBy: 'admin_panel',
-        });
+        await addDoc(collection(db, messagesPath), payload);
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, messagesPath);
       }
     },
-    [orderId, parentCollection, user?.uid, user?.displayName, user?.email]
+    [orderId, parentCollection, clientEmail, user?.uid, user?.displayName, user?.email]
   );
 
   const markAllAsRead = useCallback(async () => {

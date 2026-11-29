@@ -191,6 +191,7 @@ service cloud.firestore {
           )
         ) &&
         (!('senderEmail' in incoming()) || (incoming().senderEmail is string && incoming().senderEmail.size() <= 128)) &&
+        (!('clientEmail' in incoming()) || (incoming().clientEmail is string && incoming().clientEmail.size() <= 128)) &&
         (!('attachments' in incoming()) || (incoming().attachments is list && incoming().attachments.size() <= 10))
       );
     }
@@ -368,8 +369,20 @@ service cloud.firestore {
       allow delete: if isValidId(briefId) && isManagerAdmin();
 
       match /messages/{messageId} {
-        allow list: if isValidId(briefId) && (isAdmin() || (isSignedIn() && isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data)));
-        allow get: if isValidId(briefId) && isValidId(messageId) && (isAdmin() || (isSignedIn() && isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data)));
+        allow list: if isValidId(briefId) && (
+          isAdmin() ||
+          (isSignedIn() && (
+            isClientBriefOwner(resource.data) ||
+            isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data)
+          ))
+        );
+        allow get: if isValidId(briefId) && isValidId(messageId) && (
+          isAdmin() ||
+          (isSignedIn() && (
+            isClientBriefOwner(resource.data) ||
+            isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data)
+          ))
+        );
 
         allow create: if isValidId(briefId) && isValidId(messageId) && (
           (
