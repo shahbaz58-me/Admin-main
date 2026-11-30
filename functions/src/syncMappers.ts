@@ -884,7 +884,7 @@ export function normalizeSyncedMessage(
       : syncedBy === "admin_sync"
       ? "admin"
       : "client";
-  const senderId = cleanString(msgData.senderId || msgData.uid || msgData.userId, 128);
+  const senderId = cleanString(msgData.senderId || msgData.senderUid || msgData.uid || msgData.userId, 128);
   const senderName =
     cleanString(msgData.senderName || msgData.name, 100) ||
     (senderRole === "admin" ? "Press Ready Studio Admin" : "Client");
