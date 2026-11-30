@@ -1442,7 +1442,8 @@ export async function startServer() {
     });
   }
 
-  const port = 3000;
+  const configuredPort = Number.parseInt(process.env.PORT || '3000', 10);
+  const port = Number.isFinite(configuredPort) && configuredPort > 0 ? configuredPort : 3000;
   app.listen(port, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${port}`);
   });

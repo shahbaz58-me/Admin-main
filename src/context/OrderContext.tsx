@@ -192,7 +192,14 @@ async function callPrivilegedOrderApi(
     return { handled: false, reason: 'network' };
   }
 
-  const parsed = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  const contentType = response.headers.get('content-type') || '';
+  let parsed: Record<string, unknown> = {};
+  if (contentType.toLowerCase().includes('application/json')) {
+    const payload: unknown = await response.json().catch(() => null);
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      parsed = payload as Record<string, unknown>;
+    }
+  }
 
   if (response.status === 503 && parsed.code === 'SERVER_IAM_NOT_CONFIGURED') {
     return { handled: false, reason: 'iam_unavailable' };
@@ -204,6 +211,14 @@ async function callPrivilegedOrderApi(
         ? parsed.error
         : `Server request failed (${response.status}).`;
     throw new Error(errMsg);
+  }
+
+  // A Hosting SPA fallback can return index.html with HTTP 200 for a missing /api route.
+  // Never treat a non-JSON or unsuccessful response as a completed privileged operation.
+  if (!contentType.toLowerCase().includes('application/json') || parsed.success !== true) {
+    throw new Error(
+      'The admin API returned an invalid response. No success was confirmed; check the Admin API deployment and /api routing.'
+    );
   }
 
   return { handled: true, data: parsed };
