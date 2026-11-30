@@ -796,7 +796,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
               <CreditCard className="w-4 h-4" />
               <span>Payment</span>
               <span className={`text-[11px] font-mono ${order.paymentStatus === 'Paid' ? 'text-emerald-700 font-semibold' : 'text-slate-400'}`}>
-                {currSymbol}{order.quoteAmount.toFixed(0)} · {order.paymentStatus}
+                {currSymbol}{(order.quoteAmount || 0).toFixed(0)} · {order.paymentStatus}
               </span>
             </button>
 

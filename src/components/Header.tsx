@@ -140,7 +140,7 @@ export const Header: React.FC<HeaderProps> = ({
                       <div
                         key={n.id}
                         onClick={() => {
-                          markAsRead(n.id);
+                          void markAsRead(n.id).catch(() => {});
                           onNavigateNotifications();
                           setShowNotifMenu(false);
                         }}

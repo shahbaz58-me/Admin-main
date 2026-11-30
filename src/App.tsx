@@ -18,6 +18,7 @@ import { HostingGuideModal } from './components/HostingGuideModal';
 import { NewOrderModal } from './components/NewOrderModal';
 import { LoginScreen } from './components/LoginScreen';
 import { NotificationToastStack } from './components/NotificationToastStack';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { Order } from './types';
 import { Menu } from 'lucide-react';
 
@@ -146,12 +147,14 @@ function AdminAppContent() {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <NotificationProvider>
-        <OrderProvider>
-          <AdminAppContent />
-        </OrderProvider>
-      </NotificationProvider>
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <NotificationProvider>
+          <OrderProvider>
+            <AdminAppContent />
+          </OrderProvider>
+        </NotificationProvider>
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }

@@ -112,7 +112,7 @@ export const NotificationToastStack: React.FC = () => {
   }
 
   const handleOpen = (n: NotificationItem) => {
-    void markAsRead(n.id);
+    void markAsRead(n.id).catch(() => {});
     dismissLiveToast(n.id);
     const matched = orders.find((o) => o.id === n.orderId || o.orderNumber === n.orderNumber);
     if (matched) {
@@ -169,7 +169,7 @@ export const NotificationToastStack: React.FC = () => {
             <div className="mt-2.5 flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => void markAsRead(n.id)}
+                onClick={() => void markAsRead(n.id).catch(() => {})}
                 className="px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
               >
                 Mark Read

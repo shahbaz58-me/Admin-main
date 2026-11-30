@@ -34,7 +34,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({ onSelectOr
 
   const handleOpenOrder = (n: NotificationItem) => {
     setMissingOrderNotice(null);
-    markAsRead(n.id);
+    void markAsRead(n.id).catch(() => {});
     const matched = orders.find((o) => o.id === n.orderId || o.orderNumber === n.orderNumber);
     if (matched) {
       onSelectOrder(matched);
@@ -80,7 +80,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({ onSelectOr
 
         {notifications.length > 0 && (
           <button
-            onClick={markAllAsRead}
+            onClick={() => void markAllAsRead().catch(() => {})}
             disabled={unreadCount === 0}
             className="flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold text-[#1D1D1F] bg-black/[0.04] hover:bg-black/[0.08] disabled:opacity-40 rounded-xl transition-all whitespace-nowrap self-start sm:self-auto cursor-pointer"
           >
@@ -183,7 +183,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({ onSelectOr
                   <ExternalLink className="w-3 h-3 text-[#86868B]" />
                 </button>
                 <button
-                  onClick={() => deleteNotification(n.id)}
+                  onClick={() => void deleteNotification(n.id).catch(() => {})}
                   className="p-1.5 text-[#86868B] hover:text-rose-600 rounded-lg transition-colors cursor-pointer"
                   title="Delete alert"
                 >

@@ -105,15 +105,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             : { authorized: false as const, reason: 'No matching invitation.' };
 
           if (claim.authorized) {
-            setIsAdmin(true);
-            setAdminRole(claim.role);
-
-            // Claim /admins/{uid} using the exact normalized record from /adminInvites/{email}
+            // Materialize /admins/{uid} before activating downstream listeners
             try {
               await setDoc(adminDocRef, claim.adminRecord, { merge: true });
             } catch (claimErr) {
               console.warn('Could not materialize /admins/{uid} doc:', claimErr);
             }
+
+            setIsAdmin(true);
+            setAdminRole(claim.role);
           } else {
             setIsAdmin(false);
             setAdminRole(null);
