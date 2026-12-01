@@ -62,7 +62,7 @@ import {
   mapSupabaseBriefRowsToOrders,
   subscribeSupabaseOrderList,
 } from '../lib/supabaseOrderList';
-import { adminListBriefs, adminSetBriefStatus } from '../lib/supabaseWorkflow';
+import { adminListBriefs, adminSetBriefStatus, adminSendPaymentRequest } from '../lib/supabaseWorkflow';
 import { parseApiResponse } from '../lib/apiHelper';
 import { buildDeliverableSummaries, sanitizeActivityHistoryForClient } from '../../functions/src/syncMappers';
 import { useAuth } from './AuthContext';
@@ -688,6 +688,18 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const cleanInstructions = (params.paymentInstructions || '').trim();
     const cleanBreakdown = (params.quoteBreakdown || '').trim();
     const cleanReviewNotes = noteCheck.value;
+
+    if (isSupabaseOrdersEnabled()) {
+      await adminSendPaymentRequest({
+        briefId: orderId, amount: Number(params.amount), currency: params.currency,
+        paymentLink: cleanLink, paymentInstructions: cleanInstructions,
+        quoteBreakdown: cleanBreakdown, reviewNotes: cleanReviewNotes,
+        deliveryTime: params.deliveryTime !== undefined ? dtCheck.value : null,
+        numberOfRevisions: params.numberOfRevisions !== undefined ? revCheck.value : null,
+      });
+      await refreshSupabaseOrders();
+      return;
+    }
 
     const apiOutcome = await callPrivilegedOrderApi(
       `/api/orders/${encodeURIComponent(orderId)}/quote-update`,
