@@ -1,15 +1,23 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { User, onAuthStateChanged } from 'firebase/auth';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { auth, db, loginWithGoogle, logoutUser, PRIMARY_ADMIN_EMAIL } from '../lib/firebase';
-import {
-  getAdminInviteLookupId,
-  normalizeEmail,
-  resolveAdminInviteClaim,
-} from '../lib/validation';
+import { supabase } from '../lib/supabase';
+import { normalizeEmail } from '../lib/validation';
+
+export interface SupabaseAdminUser {
+  id: string;
+  email: string;
+  role: 'superadmin' | 'admin' | 'designer';
+  addedAt: string;
+  addedBy?: string;
+}
 
 interface AuthContextType {
-  user: User | null;
+  user: {
+    uid: string;
+    email: string | null;
+    emailVerified: boolean;
+    displayName?: string;
+    photoURL?: string;
+  } | null;
   loading: boolean;
   isAdmin: boolean;
   adminRole: 'superadmin' | 'admin' | 'designer' | null;
@@ -23,131 +31,150 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<{
+    uid: string;
+    email: string | null;
+    emailVerified: boolean;
+    displayName?: string;
+    photoURL?: string;
+  } | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [isAdmin, setIsAdmin] = useState<boolean>(false);
   const [adminRole, setAdminRole] = useState<'superadmin' | 'admin' | 'designer' | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
-      setUser(currentUser);
-      setAuthError(null);
+  const verifyAdminSession = async (sessionUser: any) => {
+    if (!sessionUser || !sessionUser.email) {
+      setUser(null);
+      setIsAdmin(false);
+      setAdminRole(null);
+      setLoading(false);
+      return;
+    }
 
-      if (!currentUser) {
-        setIsAdmin(false);
-        setAdminRole(null);
-        setLoading(false);
-        return;
-      }
-
-      // Security rules enforce email_verified == true
-      if (!currentUser.emailVerified || !currentUser.email) {
-        setIsAdmin(false);
-        setAdminRole(null);
-        setAuthError('A verified Google email address is required to access the admin portal.');
-        setLoading(false);
-        return;
-      }
-
-      try {
-        const userEmail = getAdminInviteLookupId(currentUser.email);
-        if (!userEmail) {
-          setIsAdmin(false);
-          setAdminRole(null);
-          setAuthError('A valid email address is required to access the admin portal.');
-          setLoading(false);
-          return;
-        }
-        const isPrimary = userEmail === normalizeEmail(PRIMARY_ADMIN_EMAIL);
-
-        const adminDocRef = doc(db, 'admins', currentUser.uid);
-        let adminSnap;
-        try {
-          adminSnap = await getDoc(adminDocRef);
-        } catch {
-          // Proceed to check primary or invite record
-        }
-
-        if (isPrimary) {
-          setIsAdmin(true);
-          setAdminRole('superadmin');
-          try {
-            await setDoc(
-              adminDocRef,
-              {
-                email: userEmail,
-                role: 'superadmin',
-                addedAt: new Date().toISOString(),
-                addedBy: 'System Bootstrap',
-              },
-              { merge: true }
-            );
-          } catch {
-            // Rules already authorize primary superadmin email directly
-          }
-        } else if (adminSnap && adminSnap.exists()) {
-          const data = adminSnap.data();
-          setIsAdmin(true);
-          setAdminRole(data?.role || 'admin');
-        } else {
-          // Check normalized lowercase email-keyed invitation in /adminInvites/{email}
-          const inviteRef = doc(db, 'adminInvites', userEmail);
-          let inviteSnap;
-          try {
-            inviteSnap = await getDoc(inviteRef);
-          } catch {
-            // Not authorized or offline
-          }
-
-          const claim = inviteSnap && inviteSnap.exists()
-            ? resolveAdminInviteClaim(userEmail, inviteSnap.id, inviteSnap.data())
-            : { authorized: false as const, reason: 'No matching invitation.' };
-
-          if (claim.authorized) {
-            // Materialize /admins/{uid} before activating downstream listeners
-            try {
-              await setDoc(adminDocRef, claim.adminRecord, { merge: true });
-            } catch (claimErr) {
-              console.warn('Could not materialize /admins/{uid} doc:', claimErr);
-            }
-
-            setIsAdmin(true);
-            setAdminRole(claim.role);
-          } else {
-            setIsAdmin(false);
-            setAdminRole(null);
-          }
-        }
-      } catch (err: unknown) {
-        console.error('Error verifying admin authorization:', err);
-        setAuthError(err instanceof Error ? err.message : 'Failed to verify admin status.');
-        setIsAdmin(false);
-        setAdminRole(null);
-      } finally {
-        setLoading(false);
-      }
+    const normalizedUserEmail = normalizeEmail(sessionUser.email);
+    const meta = sessionUser.user_metadata || sessionUser.identities?.[0]?.identity_data || {};
+    setUser({
+      uid: sessionUser.id,
+      email: sessionUser.email,
+      emailVerified: true,
+      displayName: meta.full_name || meta.name || sessionUser.email.split('@')[0],
+      photoURL: meta.avatar_url || meta.picture || '',
     });
-
-    return () => unsubscribe();
-  }, []);
-
-  const handleSignIn = async () => {
-    setLoading(true);
     setAuthError(null);
+
+    if (!supabase) {
+      setAuthError('Supabase client not initialized.');
+      setLoading(false);
+      return;
+    }
+
     try {
-      await loginWithGoogle();
+      // 1. Check database-side is_admin() function
+      const { data: isAdminRpc, error: rpcError } = await supabase.rpc('is_admin');
+      if (!rpcError && isAdminRpc === true) {
+        setIsAdmin(true);
+        setAdminRole('superadmin');
+        setLoading(false);
+        return;
+      }
+
+      // 2. Check public.admins table directly by email or user id
+      const { data: adminRecord, error: adminError } = await supabase
+        .from('admins' as any)
+        .select('*')
+        .or(`id.eq.${sessionUser.id},email.eq.${normalizedUserEmail}`)
+        .maybeSingle();
+
+      if (!adminError && adminRecord) {
+        setIsAdmin(true);
+        setAdminRole((adminRecord as any).role || 'admin');
+      } else {
+        setIsAdmin(false);
+        setAdminRole(null);
+        setAuthError('Access denied: Your account is not authorized as an administrator.');
+      }
     } catch (err: unknown) {
-      console.error('Sign-in error:', err);
-      setAuthError(err instanceof Error ? err.message : 'Sign-in failed. Please try again.');
+      console.error('Error verifying admin status via Supabase:', err);
+      setIsAdmin(false);
+      setAdminRole(null);
+      setAuthError(err instanceof Error ? err.message : 'Failed to verify admin status.');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleSignOut = async () => {
+  useEffect(() => {
+    if (!supabase) {
+      setLoading(false);
+      setAuthError('Supabase connection is not configured.');
+      return;
+    }
+
+    let mounted = true;
+
+    // Get initial session
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (!mounted) return;
+      if (session?.user) {
+        void verifyAdminSession(session.user);
+      } else {
+        setUser(null);
+        setIsAdmin(false);
+        setAdminRole(null);
+        setLoading(false);
+      }
+    });
+
+    // Listen to auth state changes
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!mounted) return;
+      if (session?.user) {
+        setLoading(true);
+        void verifyAdminSession(session.user);
+      } else {
+        setUser(null);
+        setIsAdmin(false);
+        setAdminRole(null);
+        setLoading(false);
+      }
+    });
+
+    return () => {
+      mounted = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  const handleSignIn = async () => {
+    if (!supabase) {
+      setAuthError('Supabase client not connected.');
+      return;
+    }
+    setLoading(true);
+    setAuthError(null);
     try {
-      await logoutUser();
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: window.location.origin,
+        },
+      });
+      if (error) throw error;
+    } catch (err: unknown) {
+      console.error('Sign-in error:', err);
+      setAuthError(err instanceof Error ? err.message : 'Sign-in failed. Please try again.');
+      setLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (!supabase) return;
+    try {
+      await supabase.auth.signOut();
+      setUser(null);
       setIsAdmin(false);
       setAdminRole(null);
     } catch (err: unknown) {
