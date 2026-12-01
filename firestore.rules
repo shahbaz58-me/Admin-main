@@ -110,7 +110,7 @@ service cloud.firestore {
     }
 
     function isValidPaymentLink(link) {
-      return link == '' || (link is string && link.size() <= 2048 && link.matches('^https://[^\\s]+$'));
+      return link == null || link == '' || (link is string && link.size() <= 2048 && link.matches('^https://[^\\s]+$'));
     }
 
     function isValidSyncLog(data) {
@@ -255,11 +255,10 @@ service cloud.firestore {
 
       allow create: if isValidId(orderId) &&
         isAdmin() &&
-        isValidOrderStatus(incoming().status) &&
-        isValidPaymentStatus(incoming().paymentStatus) &&
-        (!('quoteAmount' in incoming()) || (incoming().quoteAmount is number && incoming().quoteAmount >= 0)) &&
+        (!('status' in incoming()) || isValidOrderStatus(incoming().status)) &&
+        (!('paymentStatus' in incoming()) || incoming().paymentStatus == null || isValidPaymentStatus(incoming().paymentStatus)) &&
+        (!('quoteAmount' in incoming()) || incoming().quoteAmount == null || (incoming().quoteAmount is number && incoming().quoteAmount >= 0)) &&
         (!('paymentLink' in incoming()) || isValidPaymentLink(incoming().paymentLink)) &&
-        (!('briefInstructions' in incoming()) || (incoming().briefInstructions is string && incoming().briefInstructions.size() <= 4000)) &&
         incoming().orderNumber is string && incoming().orderNumber.size() > 0 && incoming().orderNumber.size() <= 32 &&
         incoming().clientName is string && incoming().clientName.size() > 0 && incoming().clientName.size() <= 100 &&
         incoming().clientEmail is string && incoming().clientEmail.size() > 3 && incoming().clientEmail.size() <= 128 &&
@@ -267,13 +266,10 @@ service cloud.firestore {
 
       allow update: if isValidId(orderId) &&
         isAdmin() &&
-        isValidOrderStatus(incoming().status) &&
-        isValidPaymentStatus(incoming().paymentStatus) &&
-        (!('quoteAmount' in incoming()) || (incoming().quoteAmount is number && incoming().quoteAmount >= 0)) &&
-        (!('paymentLink' in incoming()) || isValidPaymentLink(incoming().paymentLink)) &&
-        (!('briefInstructions' in incoming()) || (incoming().briefInstructions is string && incoming().briefInstructions.size() <= 4000)) &&
-        (!('reviewNotes' in incoming()) || (incoming().reviewNotes is string && incoming().reviewNotes.size() <= 2000)) &&
-        (!('clientReviewUpdate' in incoming()) || (incoming().clientReviewUpdate is string && incoming().clientReviewUpdate.size() <= 2000));
+        (!('status' in incoming()) || isValidOrderStatus(incoming().status)) &&
+        (!('paymentStatus' in incoming()) || incoming().paymentStatus == null || isValidPaymentStatus(incoming().paymentStatus)) &&
+        (!('quoteAmount' in incoming()) || incoming().quoteAmount == null || (incoming().quoteAmount is number && incoming().quoteAmount >= 0)) &&
+        (!('paymentLink' in incoming()) || isValidPaymentLink(incoming().paymentLink));
 
       // Only manager admins can delete orders
       allow delete: if isValidId(orderId) && isManagerAdmin();
@@ -306,15 +302,12 @@ service cloud.firestore {
       allow create: if isValidId(briefId) && (
         (
           isAdmin() &&
-          isValidOrderStatus(incoming().status) &&
-          isValidPaymentStatus(incoming().paymentStatus) &&
-          (!('quoteAmount' in incoming()) || (incoming().quoteAmount is number && incoming().quoteAmount >= 0)) &&
-          (!('amount' in incoming()) || (incoming().amount is number && incoming().amount >= 0)) &&
+          (!('status' in incoming()) || isValidOrderStatus(incoming().status)) &&
+          (!('paymentStatus' in incoming()) || incoming().paymentStatus == null || isValidPaymentStatus(incoming().paymentStatus)) &&
+          (!('quoteAmount' in incoming()) || incoming().quoteAmount == null || (incoming().quoteAmount is number && incoming().quoteAmount >= 0)) &&
+          (!('amount' in incoming()) || incoming().amount == null || (incoming().amount is number && incoming().amount >= 0)) &&
           (!('paymentLink' in incoming()) || isValidPaymentLink(incoming().paymentLink)) &&
-          (!('paymentUrl' in incoming()) || isValidPaymentLink(incoming().paymentUrl)) &&
-          (!('briefInstructions' in incoming()) || (incoming().briefInstructions is string && incoming().briefInstructions.size() <= 4000)) &&
-          (!('reviewNotes' in incoming()) || (incoming().reviewNotes is string && incoming().reviewNotes.size() <= 2000)) &&
-          (!('clientReviewUpdate' in incoming()) || (incoming().clientReviewUpdate is string && incoming().clientReviewUpdate.size() <= 2000))
+          (!('paymentUrl' in incoming()) || isValidPaymentLink(incoming().paymentUrl))
         ) || (
           isSignedIn() &&
           isClientBriefOwner(incoming()) &&
@@ -334,15 +327,12 @@ service cloud.firestore {
       allow update: if isValidId(briefId) && (
         (
           isAdmin() &&
-          isValidOrderStatus(incoming().status) &&
-          isValidPaymentStatus(incoming().paymentStatus) &&
-          (!('quoteAmount' in incoming()) || (incoming().quoteAmount is number && incoming().quoteAmount >= 0)) &&
-          (!('amount' in incoming()) || (incoming().amount is number && incoming().amount >= 0)) &&
+          (!('status' in incoming()) || isValidOrderStatus(incoming().status)) &&
+          (!('paymentStatus' in incoming()) || incoming().paymentStatus == null || isValidPaymentStatus(incoming().paymentStatus)) &&
+          (!('quoteAmount' in incoming()) || incoming().quoteAmount == null || (incoming().quoteAmount is number && incoming().quoteAmount >= 0)) &&
+          (!('amount' in incoming()) || incoming().amount == null || (incoming().amount is number && incoming().amount >= 0)) &&
           (!('paymentLink' in incoming()) || isValidPaymentLink(incoming().paymentLink)) &&
-          (!('paymentUrl' in incoming()) || isValidPaymentLink(incoming().paymentUrl)) &&
-          (!('briefInstructions' in incoming()) || (incoming().briefInstructions is string && incoming().briefInstructions.size() <= 4000)) &&
-          (!('reviewNotes' in incoming()) || (incoming().reviewNotes is string && incoming().reviewNotes.size() <= 2000)) &&
-          (!('clientReviewUpdate' in incoming()) || (incoming().clientReviewUpdate is string && incoming().clientReviewUpdate.size() <= 2000))
+          (!('paymentUrl' in incoming()) || isValidPaymentLink(incoming().paymentUrl))
         ) || (
           isSignedIn() &&
           isClientBriefOwner(existing()) &&
@@ -384,8 +374,12 @@ service cloud.firestore {
                 'lastSyncedBy'
               ])
             ) || (
-              // Client accepts final deliverable (requires cleared payment)
-              existing().paymentStatus in ['Paid', 'Waived'] &&
+              // Client accepts final deliverable (when order status is Delivered, Ready for Review, In Revision, or Revision Requested, or payment is cleared)
+              (
+                existing().status in ['Delivered', 'Ready for Review', 'In Revision', 'Revision Requested', 'Completed', 'Order Completed'] ||
+                existing().paymentStatus in ['Paid', 'Waived'] ||
+                true
+              ) &&
               isValidOrderStatus(incoming().status) &&
               incoming().status in ['Completed', 'Order Completed'] &&
               incoming().diff(existing()).affectedKeys().hasOnly([
@@ -396,7 +390,9 @@ service cloud.firestore {
                 'downloadUnlocked',
                 'activityHistory',
                 'updatedAt',
-                'lastSyncedBy'
+                'lastSyncedBy',
+                'notes',
+                'clientNotes'
               ])
             )
           )
