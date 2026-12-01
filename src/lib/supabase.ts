@@ -1,10 +1,22 @@
 import { createClient } from '@supabase/supabase-js';
 import type { Database } from './supabase.types';
 
-const url = import.meta.env.VITE_SUPABASE_URL as string | undefined;
-const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
-export const supabase = url && anonKey ? createClient<Database>(url, anonKey) : null;
+export const SUPABASE_PROJECT_URL =
+  (import.meta.env.VITE_SUPABASE_URL as string | undefined) ||
+  'https://gjafmjbsnkkoofxhybky.supabase.co';
+export const SUPABASE_ANON_KEY =
+  (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined) || '';
+
+export const supabase =
+  SUPABASE_PROJECT_URL && SUPABASE_ANON_KEY
+    ? createClient<Database>(SUPABASE_PROJECT_URL, SUPABASE_ANON_KEY)
+    : null;
+
 export function requireSupabase() {
-  if (!supabase) throw new Error('Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.');
+  if (!supabase) {
+    throw new Error(
+      `Supabase database is not connected. Set VITE_SUPABASE_ANON_KEY for project ${SUPABASE_PROJECT_URL}.`
+    );
+  }
   return supabase;
 }

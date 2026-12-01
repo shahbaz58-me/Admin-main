@@ -34,6 +34,8 @@ function normalizeOrderStatus(rawStatus) {
     case "pending":
     case "under review":
       return "Under Review";
+    case "quote sent":
+    case "payment submitted":
     case "payment pending":
     case "pending payment":
     case "awaiting payment":
