@@ -8,12 +8,34 @@ export async function adminListBriefs() {
   return data ?? [];
 }
 export async function adminSetBriefStatus(id: string, status: string, adminNotes?: string) {
-  const { data, error } = await requireSupabase().from('briefs').update({ status, ...(adminNotes !== undefined ? { admin_notes: adminNotes } : {}) }).eq('id', id).select().single();
+  if (status === 'Order In Progress') {
+    const { data, error } = await requireSupabase().rpc('admin_start_order', { p_brief_id: id });
+    if (error) throw error;
+    if (adminNotes !== undefined) {
+      const { error: noteError } = await requireSupabase().from('briefs').update({ admin_notes: adminNotes }).eq('id', id);
+      if (noteError) throw noteError;
+    }
+    return data;
+  }
+  if (adminNotes !== undefined && status === 'notes-only') {
+    const { data, error } = await requireSupabase().from('briefs').update({ admin_notes: adminNotes }).eq('id', id).select().single();
+    if (error) throw error;
+    return data;
+  }
+  throw new Error('Use dedicated workflow RPC for status transitions.');
+}
+export async function adminVerifyPaymentProof(proofId: string, decision: 'approved' | 'rejected') {
+  const { data, error } = await requireSupabase().rpc('admin_review_payment_proof', { p_proof_id: proofId, p_decision: decision });
   if (error) throw error;
   return data;
 }
-export async function adminVerifyPayment(id: string, adminId: string) {
-  const { data, error } = await requireSupabase().from('briefs').update({ payment_status: 'verified', payment_verified_at: new Date().toISOString(), payment_verified_by: adminId }).eq('id', id).select().single();
+export async function adminPublishDelivery(input: { briefId: string; name: string; storagePath: string; contentType: string; sizeBytes: number; isPreview?: boolean; notes?: string | null; idempotencyKey?: string | null }) {
+  const { data, error } = await requireSupabase().rpc('admin_publish_delivery', {
+    p_brief_id: input.briefId, p_name: input.name, p_storage_path: input.storagePath,
+    p_content_type: input.contentType, p_size_bytes: input.sizeBytes,
+    p_is_preview: input.isPreview ?? false, p_notes: input.notes ?? null,
+    p_idempotency_key: input.idempotencyKey ?? null
+  });
   if (error) throw error;
   return data;
 }
