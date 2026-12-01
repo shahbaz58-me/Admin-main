@@ -4,7 +4,7 @@ import { supabase } from './supabase';
 import { AdminBriefRow, adminListBriefs, adminSubscribeBriefs } from './supabaseWorkflow';
 
 export function isSupabaseOrdersEnabled(): boolean {
-  return Boolean(supabase) && import.meta.env.VITE_USE_FIREBASE_ROLLBACK !== 'true';
+  return Boolean(supabase);
 }
 
 export function sortOrdersByCreatedAtDesc(orders: Order[]): Order[] {
