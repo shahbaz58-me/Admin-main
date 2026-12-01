@@ -22,3 +22,22 @@ export async function adminAddMessage(input: TablesInsert<'messages'>) {
   if (error) throw error;
   return data;
 }
+
+
+/** Subscribe to the admin order list; fetch once immediately to avoid missing the initial state. */
+export async function adminSubscribeBriefs(callback: (rows: AdminBriefRow[]) => void) {
+  const client = requireSupabase();
+  const refresh = async () => { const { data, error } = await client.from('briefs').select('*').order('created_at', { ascending: false }); if (!error) callback(data ?? []); };
+  void refresh();
+  const channel = client.channel('admin-brief-list').on('postgres_changes', { event: '*', schema: 'public', table: 'briefs' }, async () => { await refresh(); }).subscribe();
+  return () => { void client.removeChannel(channel); };
+}
+
+/** Subscribe to the selected order; initial fetch is performed before relying on events. */
+export async function adminSubscribeBrief(id: string, callback: (row: AdminBriefRow | null) => void) {
+  const client = requireSupabase();
+  const refresh = async () => { const { data, error } = await client.from('briefs').select('*').eq('id', id).maybeSingle(); if (!error) callback(data); };
+  void refresh();
+  const channel = client.channel('admin-brief:'+id).on('postgres_changes', { event: '*', schema: 'public', table: 'briefs', filter: 'id=eq.'+id }, async () => { await refresh(); }).subscribe();
+  return () => { void client.removeChannel(channel); };
+}
