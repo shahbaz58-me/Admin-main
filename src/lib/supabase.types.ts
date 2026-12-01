@@ -332,7 +332,10 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
-      is_admin: { Args: Record<PropertyKey, never>; Returns: boolean }
+      is_admin: { Args: Record<PropertyKey, never>; Returns: boolean },
+      admin_start_order: { Args: { p_brief_id: string }; Returns: Tables<'briefs'> },
+      admin_review_payment_proof: { Args: { p_proof_id: string; p_decision: string }; Returns: Tables<'payment_proofs'> },
+      admin_publish_delivery: { Args: { p_brief_id: string; p_name: string; p_storage_path: string; p_content_type: string; p_size_bytes: number; p_is_preview?: boolean; p_notes?: string | null; p_idempotency_key?: string | null }; Returns: Tables<'deliverables'> }
     }
     Enums: {
       [_ in never]: never
