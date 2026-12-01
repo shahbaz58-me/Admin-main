@@ -42,6 +42,8 @@ export function normalizeOrderStatus(rawStatus: unknown): OrderStatus {
     case 'pending':
     case 'under review':
       return 'Under Review';
+    case 'quote sent':
+    case 'payment submitted':
     case 'payment pending':
     case 'pending payment':
     case 'awaiting payment':
@@ -65,6 +67,34 @@ export function normalizeOrderStatus(rawStatus: unknown): OrderStatus {
       return 'Completed';
     default:
       return 'Under Review';
+  }
+}
+
+export function normalizePaymentStatus(rawPaymentStatus: unknown): PaymentStatus {
+  if (typeof rawPaymentStatus !== 'string') return 'Unquoted';
+  const normalized = rawPaymentStatus
+    .trim()
+    .toLowerCase()
+    .replace(/[_\-]+/g, ' ')
+    .replace(/\s+/g, ' ');
+  switch (normalized) {
+    case 'unquoted':
+      return 'Unquoted';
+    case 'quote sent':
+      return 'Quote Sent';
+    case 'pending payment':
+    case 'payment pending':
+    case 'pending':
+      return 'Pending Payment';
+    case 'paid':
+    case 'verified':
+      return 'Paid';
+    case 'waived':
+      return 'Waived';
+    case 'refunded':
+      return 'Refunded';
+    default:
+      return 'Unquoted';
   }
 }
 

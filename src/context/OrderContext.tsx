@@ -57,6 +57,12 @@ import {
   validateStatusTransition,
 } from '../lib/validation';
 import { buildNewBriefFirestorePayload, mapFirestoreDocToOrder } from '../lib/orderMapper';
+import {
+  isSupabaseOrdersEnabled,
+  mapSupabaseBriefRowsToOrders,
+  subscribeSupabaseOrderList,
+} from '../lib/supabaseOrderList';
+import { adminListBriefs, adminSetBriefStatus } from '../lib/supabaseWorkflow';
 import { parseApiResponse } from '../lib/apiHelper';
 import { buildDeliverableSummaries, sanitizeActivityHistoryForClient } from '../../functions/src/syncMappers';
 import { useAuth } from './AuthContext';
@@ -280,6 +286,27 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     setLoading(true);
     setSyncError(null);
+
+    if (isSupabaseOrdersEnabled()) {
+      const unsubscribeSupabase = subscribeSupabaseOrderList({
+        onOrders: (mappedOrders, nextCollectionMap) => {
+          docCollectionMapRef.current = nextCollectionMap;
+          setOrders(mappedOrders);
+          setLoading(false);
+          setSyncError(null);
+        },
+        onError: (message) => {
+          setLoading(false);
+          setSyncError(message);
+        },
+      });
+
+      return () => {
+        docCollectionMapRef.current.clear();
+        unsubscribeSupabase();
+      };
+    }
+
     const briefsPath = 'briefs';
     const briefsRef = collection(db, briefsPath);
     const legacyOrdersRef = collection(db, 'orders');
@@ -492,9 +519,29 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const getOrderOrThrow = (orderId: string): Order => {
     const found = orders.find((o) => o.id === orderId);
     if (!found) {
-      throw new Error(`Order ${orderId} was not found in active Firestore state.`);
+      throw new Error(
+        `Order ${orderId} was not found in active ${
+          isSupabaseOrdersEnabled() ? 'Supabase' : 'Firestore'
+        } state.`
+      );
     }
     return found;
+  };
+
+  const refreshSupabaseOrders = async () => {
+    const rows = await adminListBriefs();
+    const { orders: mappedOrders, collectionMap } = mapSupabaseBriefRowsToOrders(rows);
+    docCollectionMapRef.current = collectionMap;
+    setOrders(mappedOrders);
+    setSyncError(null);
+  };
+
+  const assertFirebaseWriteMode = (actionLabel: string) => {
+    if (isSupabaseOrdersEnabled()) {
+      throw new Error(
+        `${actionLabel} is not yet migrated to Supabase in Phase 1 (order-list migration).`
+      );
+    }
   };
 
   const triggerOrderStatusEmailIfNeeded = async (
@@ -531,6 +578,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const markBriefReviewed = async (orderId: string, reviewNotes?: string) => {
+    assertFirebaseWriteMode('Marking brief reviewed');
     const order = getOrderOrThrow(orderId);
     if (order.status === 'Completed') {
       throw new Error('Completed orders cannot be modified.');
@@ -588,6 +636,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const sendPaymentRequest = async (orderId: string, params: SendPaymentRequestParams) => {
+    assertFirebaseWriteMode('Sending payment requests');
     const order = getOrderOrThrow(orderId);
     const check = validatePaymentRequestInput({
       amount: params.amount,
@@ -743,6 +792,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       relockAfterSave?: boolean;
     }
   ) => {
+    assertFirebaseWriteMode('Updating delivery and revision terms');
     const order = getOrderOrThrow(orderId);
     const lockCheck = canEditDeliveryAndRevisions(order);
     if (lockCheck.allowed === false) {
@@ -802,6 +852,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const setDeliveryRevisionsUnlocked = async (orderId: string, unlocked: boolean) => {
+    assertFirebaseWriteMode('Unlocking delivery and revision fields');
     const order = getOrderOrThrow(orderId);
     if (order.status === 'Completed') {
       throw new Error('Completed orders are locked and cannot be modified.');
@@ -836,6 +887,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const verifyPaymentManually = async (orderId: string, paymentReference?: string) => {
+    assertFirebaseWriteMode('Manual payment verification');
     const order = getOrderOrThrow(orderId);
     const check = validatePaymentVerification(order);
     if (check.valid === false) {
@@ -927,6 +979,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updatePaymentStatus = async (orderId: string, paymentStatus: PaymentStatus) => {
+    assertFirebaseWriteMode('Updating payment status');
     const order = getOrderOrThrow(orderId);
     if (order.status === 'Completed') {
       throw new Error('Completed orders are locked and cannot be modified.');
@@ -964,6 +1017,13 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const transitionCheck = validateStatusTransition(order.status, status, order.paymentStatus);
     if (transitionCheck.valid === false) {
       throw new Error(transitionCheck.error);
+    }
+
+    if (isSupabaseOrdersEnabled()) {
+      const targetSupabaseStatus = status === 'In Progress' ? 'Order In Progress' : status;
+      await adminSetBriefStatus(orderId, targetSupabaseStatus, note);
+      await refreshSupabaseOrders();
+      return;
     }
 
     const apiOutcome = await callPrivilegedOrderApi(
@@ -1051,6 +1111,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     options: UploadDeliverablesOptions = {},
     onProgress?: (fileIndex: number, percent: number) => void
   ): Promise<DeliverableFile[]> => {
+    assertFirebaseWriteMode('Uploading deliverables');
     const order = getOrderOrThrow(orderId);
     if (!files || files.length === 0) {
       throw new Error('Select at least one file to upload.');
@@ -1202,6 +1263,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     file: File,
     onProgress?: (percent: number) => void
   ): Promise<DeliverableFile> => {
+    assertFirebaseWriteMode('Replacing deliverables');
     const order = getOrderOrThrow(orderId);
     const uploadCheck = validateDeliverableUpload(order);
     if (uploadCheck.valid === false) {
@@ -1302,6 +1364,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     file: File,
     onProgress?: (percent: number) => void
   ): Promise<{ url: string; storagePath: string }> => {
+    assertFirebaseWriteMode('Replacing watermarked proofs');
     const order = getOrderOrThrow(orderId);
     if (order.status === 'Completed') {
       throw new Error('Completed orders are locked and cannot be modified.');
@@ -1367,6 +1430,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     orderId: string,
     params: SaveDeliverablesAndProofParams
   ): Promise<{ statusChangedToReview: boolean }> => {
+    assertFirebaseWriteMode('Saving deliverables and proofs');
     const order = getOrderOrThrow(orderId);
     const check = validateDeliverablesAndProofInput({
       order,
@@ -1613,6 +1677,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const resubmitRevision = async (orderId: string, resolutionNotes?: string) => {
+    assertFirebaseWriteMode('Resubmitting revisions');
     const order = getOrderOrThrow(orderId);
     const check = validateRevisionResubmit(order);
     if (check.valid === false) {
@@ -1691,6 +1756,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const clientAcceptDelivery = async (orderId: string, clientFeedback?: string) => {
+    assertFirebaseWriteMode('Accepting delivery');
     const order = getOrderOrThrow(orderId);
     if (order.status === 'Completed' || order.acceptedAt) {
       throw new Error('This brief has already been accepted and completed.');
@@ -1746,6 +1812,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const clientRequestRevision = async (orderId: string, feedback: string) => {
+    assertFirebaseWriteMode('Requesting revision');
     const order = getOrderOrThrow(orderId);
     const check = validateRevisionRequestInput({
       feedback,
@@ -1813,6 +1880,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const removeDeliverable = async (orderId: string, deliverableId: string) => {
+    assertFirebaseWriteMode('Removing deliverables');
     const order = getOrderOrThrow(orderId);
     const target = (order.deliverables || []).find((d) => d.id === deliverableId);
     if (!target) return;
@@ -1875,6 +1943,20 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     internalAdminNotes?: string
   ) => {
     const order = getOrderOrThrow(orderId);
+
+    if (isSupabaseOrdersEnabled()) {
+      if (briefInstructions !== undefined) {
+        throw new Error(
+          'Editing client brief instructions is not yet migrated to Supabase in Phase 1.'
+        );
+      }
+      if (internalAdminNotes !== undefined) {
+        await adminSetBriefStatus(orderId, 'notes-only', internalAdminNotes);
+        await refreshSupabaseOrders();
+      }
+      return;
+    }
+
     const now = new Date().toISOString();
     const targetCol = resolveOrderCollection(orderId);
     const isBrief = targetCol === 'briefs';
@@ -1930,6 +2012,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       briefInstructions?: string;
     }
   ) => {
+    assertFirebaseWriteMode('Updating brief specifications');
     const order = getOrderOrThrow(orderId);
     if (order.status === 'Completed') {
       throw new Error('Completed orders cannot be modified.');
@@ -2048,6 +2131,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const createOrder = async (orderData: Partial<Order>): Promise<string> => {
+    assertFirebaseWriteMode('Creating orders');
     const ordersPath = 'briefs';
     try {
       const now = new Date().toISOString();
@@ -2083,6 +2167,9 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     orderId: string,
     result: { emailSent: boolean; emailSentAt?: string; emailDeliveryError?: string }
   ) => {
+    if (isSupabaseOrdersEnabled()) {
+      return;
+    }
     const now = new Date().toISOString();
     const payload: Record<string, unknown> = {
       emailSent: result.emailSent,
@@ -2104,6 +2191,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteOrder = async (orderId: string) => {
+    assertFirebaseWriteMode('Deleting orders');
     const targetCol = resolveOrderCollection(orderId);
     const docPath = `${targetCol}/${orderId}`;
     try {
