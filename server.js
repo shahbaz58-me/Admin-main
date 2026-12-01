@@ -161,6 +161,30 @@ function validatePaymentVerification(order) {
 function isPaymentCleared(paymentStatus) {
   return paymentStatus === "Paid" || paymentStatus === "Waived";
 }
+function validateRevisionResubmit(order) {
+  if (order.status === "Completed") {
+    return { valid: false, error: "Order is already completed and locked by the client." };
+  }
+  if (!isPaymentCleared(order.paymentStatus)) {
+    return {
+      valid: false,
+      error: "Payment must be verified (Paid) or Waived before resubmitting deliverables."
+    };
+  }
+  if (order.status !== "In Revision") {
+    return {
+      valid: false,
+      error: "Only orders currently In Revision can be resubmitted."
+    };
+  }
+  if (!order.deliverables || order.deliverables.length === 0) {
+    return {
+      valid: false,
+      error: "Upload at least one revised deliverable file before marking Revision Completed / Resubmit."
+    };
+  }
+  return { valid: true };
+}
 function appendActivityEvent(existingHistory, entry) {
   const list = Array.isArray(existingHistory) ? [...existingHistory] : [];
   if (entry.eventKey && list.some((e) => e.eventKey === entry.eventKey)) {
@@ -369,6 +393,37 @@ function validateDeliverablesAndProofInput(input) {
     ...hasDirectFinalFilesUrl ? { finalFilesUrl: cleanDirectFinalFilesUrl } : {}
   };
 }
+function validateRevisionRequestInput(input) {
+  if (input.orderStatus === "Completed") {
+    return {
+      valid: false,
+      error: "Order has already been accepted and completed. No further revisions can be requested."
+    };
+  }
+  const clean = (input.feedback || "").trim();
+  if (!clean || clean.length < 5) {
+    return {
+      valid: false,
+      error: "Please provide detailed revision notes (minimum 5 characters)."
+    };
+  }
+  if (clean.length > 2e3) {
+    return {
+      valid: false,
+      error: "Revision notes must be 2,000 characters or fewer."
+    };
+  }
+  if (input.numberOfRevisions !== void 0 && input.numberOfRevisions !== null) {
+    const used = input.revisionHistory?.length || 0;
+    if (used >= input.numberOfRevisions) {
+      return {
+        valid: false,
+        error: `All included revisions have been used (${used}/${input.numberOfRevisions}). Contact studio to add revisions.`
+      };
+    }
+  }
+  return { valid: true, feedback: clean };
+}
 function validateReviewNote(note) {
   const clean = typeof note === "string" ? note.trim() : "";
   if (clean.length > 2e3) {
@@ -377,9 +432,89 @@ function validateReviewNote(note) {
   return { valid: true, value: clean };
 }
 
+// functions/src/syncMappers.ts
+function cleanString(value, maxLength) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  return maxLength ? trimmed.slice(0, maxLength) : trimmed;
+}
+function parseSyncTimestamp(value, fallback) {
+  if (value && typeof value === "object" && "toDate" in value && typeof value.toDate === "function") {
+    return value.toDate().toISOString();
+  }
+  if (value && typeof value === "object") {
+    const record = value;
+    const seconds = typeof record._seconds === "number" ? record._seconds : typeof record.seconds === "number" ? record.seconds : null;
+    if (seconds !== null && Number.isFinite(seconds)) {
+      return new Date(seconds * 1e3).toISOString();
+    }
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const ms = value < 1e12 ? value * 1e3 : value;
+    return new Date(ms).toISOString();
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = new Date(value);
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toISOString();
+    }
+    return value.trim();
+  }
+  return fallback;
+}
+function buildDeliverableSummaries(rawDeliverables) {
+  if (!Array.isArray(rawDeliverables)) return [];
+  const summaries = [];
+  for (let i = 0; i < rawDeliverables.length; i++) {
+    const item = rawDeliverables[i];
+    if (!item || typeof item !== "object") continue;
+    const d = item;
+    const summary = {
+      id: cleanString(d.id, 128) || `deliv_${i + 1}`,
+      name: cleanString(d.name, 128) || `deliverable_${i + 1}`,
+      version: typeof d.version === "number" && Number.isFinite(d.version) ? d.version : 1,
+      fileType: cleanString(d.fileType, 64) || "Print-Ready File",
+      fileSize: cleanString(d.fileSize, 32) || "",
+      uploadedAt: parseSyncTimestamp(d.uploadedAt, (/* @__PURE__ */ new Date()).toISOString())
+    };
+    const notes = cleanString(d.notes, 500);
+    if (notes) {
+      summary.notes = notes;
+    }
+    summaries.push(summary);
+  }
+  return summaries;
+}
+function sanitizeActivityHistoryForClient(rawHistory) {
+  if (!Array.isArray(rawHistory)) return [];
+  return rawHistory.filter((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const record = entry;
+    const action = typeof record.action === "string" ? record.action : "";
+    const eventKey = typeof record.eventKey === "string" ? record.eventKey : "";
+    if (action === "Internal Notes Updated" || eventKey.startsWith("internal_")) {
+      return false;
+    }
+    return true;
+  }).map((entry) => {
+    const record = entry;
+    if (record.actorRole === "client") {
+      return entry;
+    }
+    const { actorEmail: _stripAdminEmail, ...rest } = record;
+    if (typeof rest.details === "string") {
+      rest.details = rest.details.replace(
+        /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g,
+        "Studio Admin"
+      );
+    }
+    return rest;
+  });
+}
+
 // functions/src/statusEmailNotifier.ts
 var DEFAULT_PORTAL_URL = "https://pressreadyart.com";
-function cleanString(value, maxLength) {
+function cleanString2(value, maxLength) {
   if (typeof value !== "string") return "";
   const trimmed = value.trim();
   return maxLength ? trimmed.slice(0, maxLength) : trimmed;
@@ -425,22 +560,22 @@ function resolveSafeHttpsUrl(rawUrl, fallback = DEFAULT_PORTAL_URL) {
 }
 function buildStatusNotificationEmail(params) {
   const rawEmail = params.orderData.clientEmail ?? params.orderData.email;
-  const to = cleanString(rawEmail, 128).toLowerCase();
+  const to = cleanString2(rawEmail, 128).toLowerCase();
   if (!isValidRecipientEmail(to)) {
     return null;
   }
-  const rawFrom = cleanString(params.fromEmail, 128).toLowerCase();
+  const rawFrom = cleanString2(params.fromEmail, 128).toLowerCase();
   const from = isValidRecipientEmail(rawFrom) ? rawFrom : "no-reply@pressreadyart.com";
-  const orderNumber = cleanString(params.orderData.orderNumber || params.orderData.briefNumber, 32) || `PRA-${params.orderId.substring(0, 4).toUpperCase()}`;
-  const clientName = cleanString(
+  const orderNumber = cleanString2(params.orderData.orderNumber || params.orderData.briefNumber, 32) || `PRA-${params.orderId.substring(0, 4).toUpperCase()}`;
+  const clientName = cleanString2(
     params.orderData.clientName || params.orderData.name || params.orderData.fullName,
     100
   ) || "Client";
-  const designName = cleanString(
+  const designName = cleanString2(
     params.orderData.designName || params.orderData.artworkTitle || params.orderData.projectTitle || params.orderData.title,
     128
   ) || "Artwork Project";
-  const paymentStatus = cleanString(params.orderData.paymentStatus, 32);
+  const paymentStatus = cleanString2(params.orderData.paymentStatus, 32);
   const paymentCleared = paymentStatus === "Paid" || paymentStatus === "Waived";
   const deliverableCount = paymentCleared && Array.isArray(params.orderData.deliverables) ? params.orderData.deliverables.length : 0;
   const safePortalUrl = resolveSafeHttpsUrl(params.portalUrl, DEFAULT_PORTAL_URL);
@@ -653,7 +788,7 @@ function getDefaultAdminDb() {
 function isIamOrCredentialsError(err) {
   const code = err?.code;
   const msg = err instanceof Error ? err.message : String(err);
-  return code === 7 || code === 16 || code === "permission-denied" || msg.includes("PERMISSION_DENIED") || msg.includes("Could not load the default credentials") || msg.includes("Could not refresh access token") || msg.includes("iam.serviceAccounts.signBlob");
+  return code === 7 || code === 16 || code === "permission-denied" || msg.includes("PERMISSION_DENIED") || msg.includes("UNAUTHENTICATED") || msg.includes("does not have permission") || msg.includes("Could not load the default credentials") || msg.includes("Could not refresh access token") || msg.includes("Unable to detect a Project Id") || msg.includes("iam.serviceAccounts.signBlob");
 }
 async function defaultIsFirestoreAdmin(uid, email) {
   try {
@@ -803,6 +938,35 @@ async function loadOrderDocument(adminDb, orderId) {
 }
 function isValidOrderIdParam(orderId) {
   return /^[a-zA-Z0-9_\-]{1,128}$/.test(orderId);
+}
+function isCallerOrderOwner(claims, orderData) {
+  const clientEmail = typeof orderData.clientEmail === "string" ? orderData.clientEmail.trim().toLowerCase() : typeof orderData.email === "string" ? orderData.email.trim().toLowerCase() : "";
+  const clientUid = typeof orderData.clientUid === "string" ? orderData.clientUid.trim() : typeof orderData.userId === "string" ? orderData.userId.trim() : typeof orderData.uid === "string" ? orderData.uid.trim() : "";
+  return Boolean(claims.email && clientEmail && claims.email === clientEmail) || Boolean(claims.uid && clientUid && claims.uid === clientUid);
+}
+function stripDeliverablesForClient(deliverables) {
+  return deliverables.map((item) => {
+    const { storagePath: _sp, uploadedBy: _ub, ...rest } = item;
+    return {
+      ...rest,
+      uploadedBy: "Press Ready Studio"
+    };
+  });
+}
+async function mirrorPrivateAdminOrderFields(adminDb, orderId, sourceData, fields, now) {
+  const clientEmail = typeof sourceData.clientEmail === "string" ? sourceData.clientEmail.trim().toLowerCase() : typeof sourceData.email === "string" ? sourceData.email.trim().toLowerCase() : "";
+  await adminDb.collection("orders").doc(orderId).set(
+    {
+      ...fields,
+      orderNumber: String(sourceData.orderNumber || sourceData.briefNumber || orderId),
+      clientEmail,
+      clientName: String(sourceData.clientName || sourceData.name || "Client"),
+      designName: String(sourceData.designName || sourceData.artworkTitle || "Artwork Brief"),
+      updatedAt: now,
+      lastSyncedBy: "admin_panel"
+    },
+    { merge: true }
+  );
 }
 async function writeServerAdminNotification(adminDb, params) {
   const safeId = params.docId.replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 128);
@@ -1016,6 +1180,7 @@ function createApiApp(deps = {}) {
           timestamp: now
         }
       );
+      const isBrief = found.collectionName === "briefs";
       const updatePayload = {
         quoteAmount: Math.round(amount * 100) / 100,
         amount: Math.round(amount * 100) / 100,
@@ -1026,7 +1191,7 @@ function createApiApp(deps = {}) {
         paymentInstructions: cleanInstructions,
         paymentStatus: "Pending Payment",
         paymentRequestedAt: now,
-        paymentRequestedBy: admin.email || "Admin",
+        paymentRequestedBy: isBrief ? "Press Ready Studio" : admin.email || "Admin",
         status: "Payment Pending",
         clientNotification: {
           type: "payment_pending",
@@ -1034,7 +1199,7 @@ function createApiApp(deps = {}) {
           message: `Price set to ${formattedAmount}. Status moved to Payment Pending.`,
           createdAt: now
         },
-        activityHistory: updatedHistory,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: "admin_panel"
       };
@@ -1049,7 +1214,7 @@ function createApiApp(deps = {}) {
         updatePayload.reviewNotes = cleanReviewNotes;
         updatePayload.clientReviewUpdate = cleanReviewNotes;
         updatePayload.reviewRecordedAt = now;
-        updatePayload.reviewRecordedBy = admin.email || "Admin";
+        updatePayload.reviewRecordedBy = isBrief ? "Press Ready Studio" : admin.email || "Admin";
       }
       await found.ref.update(updatePayload);
       await writeServerAdminNotification(adminDb, {
@@ -1116,22 +1281,21 @@ function createApiApp(deps = {}) {
       const formattedAmount = formatCurrency(quoteAmount, currency);
       const orderNumber = String(existingData.orderNumber || existingData.briefNumber || orderId);
       const now = (/* @__PURE__ */ new Date()).toISOString();
+      const isBrief = found.collectionName === "briefs";
       const updatedHistory = appendActivityEvent(
         existingData.activityHistory,
         {
           eventKey: `payment_verified_${orderId}`,
           action: "Payment Manually Verified",
-          details: `Admin ${admin.email || "Studio Admin"} verified ${formattedAmount} received${cleanRef ? ` (Ref: ${cleanRef})` : ""}. Order moved to In Progress and Delivery & Revisions locked.`,
+          details: isBrief ? `Studio Admin verified ${formattedAmount} received. Order moved to In Progress and Delivery & Revisions locked.` : `Admin ${admin.email || "Studio Admin"} verified ${formattedAmount} received${cleanRef ? ` (Ref: ${cleanRef})` : ""}. Order moved to In Progress and Delivery & Revisions locked.`,
           actorRole: "admin",
           actorEmail: admin.email,
           timestamp: now
         }
       );
-      await found.ref.update({
+      const verifyUpdatePayload = {
         paymentStatus: "Paid",
         paymentVerifiedAt: now,
-        paymentVerifiedBy: admin.email || "Admin",
-        paymentReference: cleanRef,
         deliveryRevisionsUnlocked: false,
         status: "In Progress",
         clientNotification: {
@@ -1140,10 +1304,30 @@ function createApiApp(deps = {}) {
           message: `Payment of ${formattedAmount} confirmed. Artwork production is now In Progress.`,
           createdAt: now
         },
-        activityHistory: updatedHistory,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: "admin_panel"
-      });
+      };
+      if (!isBrief) {
+        verifyUpdatePayload.paymentVerifiedBy = admin.email || "Admin";
+        verifyUpdatePayload.paymentReference = cleanRef;
+      }
+      await found.ref.update(verifyUpdatePayload);
+      if (isBrief) {
+        await mirrorPrivateAdminOrderFields(
+          adminDb,
+          orderId,
+          existingData,
+          {
+            paymentStatus: "Paid",
+            paymentVerifiedAt: now,
+            paymentVerifiedBy: admin.email || "Admin",
+            paymentReference: cleanRef,
+            status: "In Progress"
+          },
+          now
+        );
+      }
       await writeServerAdminNotification(adminDb, {
         docId: `payment_made_${orderId}_payment_verified`,
         type: "payment_made",
@@ -1190,15 +1374,31 @@ function createApiApp(deps = {}) {
         return;
       }
       const existingData = found.data;
+      const isBrief = found.collectionName === "briefs";
+      const privateSnap = isBrief ? await adminDb.collection("orders").doc(orderId).get() : null;
+      const privateData = privateSnap && privateSnap.exists ? privateSnap.data?.() || {} : null;
       const currentStatus = normalizeOrderStatus(existingData.status);
       const currentPaymentStatus = typeof existingData.paymentStatus === "string" ? existingData.paymentStatus : "Unquoted";
-      const existingDeliverables = Array.isArray(existingData.deliverables) ? existingData.deliverables : [];
+      const briefDeliverables = Array.isArray(existingData.deliverables) ? existingData.deliverables : [];
+      const privateDeliverables = privateData && Array.isArray(privateData.deliverables) ? privateData.deliverables : [];
+      const existingDeliverables = privateDeliverables.length > 0 ? appendDeliverablesUnique(privateDeliverables, briefDeliverables) : briefDeliverables;
       const raw = req.body && typeof req.body === "object" ? req.body : {};
       const watermarkedProofUrl = typeof raw.watermarkedProofUrl === "string" ? raw.watermarkedProofUrl : typeof existingData.watermarkedProofUrl === "string" ? existingData.watermarkedProofUrl : "";
       const proofUrl = typeof raw.proofUrl === "string" ? raw.proofUrl : typeof existingData.proofUrl === "string" ? existingData.proofUrl : void 0;
-      const finalFilesUrl = typeof raw.finalFilesUrl === "string" ? raw.finalFilesUrl : typeof existingData.finalFilesUrl === "string" ? existingData.finalFilesUrl : void 0;
-      const finalPrintReadyUrls = Array.isArray(raw.finalPrintReadyUrls) ? raw.finalPrintReadyUrls : Array.isArray(existingData.finalPrintReadyUrls) ? existingData.finalPrintReadyUrls : [];
+      const finalFilesUrl = typeof raw.finalFilesUrl === "string" ? raw.finalFilesUrl : typeof existingData.finalFilesUrl === "string" ? existingData.finalFilesUrl : privateData && typeof privateData.finalFilesUrl === "string" ? privateData.finalFilesUrl : void 0;
+      const finalPrintReadyUrls = Array.isArray(raw.finalPrintReadyUrls) ? raw.finalPrintReadyUrls : Array.isArray(existingData.finalPrintReadyUrls) && existingData.finalPrintReadyUrls.length > 0 ? existingData.finalPrintReadyUrls : privateData && Array.isArray(privateData.finalPrintReadyUrls) ? privateData.finalPrintReadyUrls : [];
       const setReadyForReview = raw.setReadyForReview !== false;
+      if (setReadyForReview && (currentStatus === "In Revision" || String(existingData.status) === "Revision Requested") && !Array.isArray(raw.deliverables) && !Array.isArray(raw.finalPrintReadyUrls) && !raw.watermarkedProofUrl && !raw.proofUrl) {
+        const resubmitCheck = validateRevisionResubmit({
+          status: currentStatus,
+          paymentStatus: currentPaymentStatus,
+          deliverables: existingDeliverables
+        });
+        if (resubmitCheck.valid === false) {
+          res.status(400).json({ success: false, error: resubmitCheck.error });
+          return;
+        }
+      }
       const check = validateDeliverablesAndProofInput({
         order: {
           status: currentStatus,
@@ -1244,9 +1444,14 @@ function createApiApp(deps = {}) {
       }
       const mergedDeliverables = extraDeliverables.length > 0 ? appendDeliverablesUnique(mergedFromIncoming, extraDeliverables) : mergedFromIncoming;
       const nextStatus = setReadyForReview ? "Delivered" : currentStatus;
+      const downloadUnlocked = paymentCleared && (nextStatus === "Completed" || Boolean(existingData.acceptedAt));
       const resolutionNotes = typeof raw.resolutionNotes === "string" ? raw.resolutionNotes.trim().slice(0, 500) : void 0;
       const existingRevisions = Array.isArray(existingData.revisionHistory) ? existingData.revisionHistory : [];
-      const nextRevisions = setReadyForReview && currentStatus === "In Revision" ? resolveOpenRevisions(existingRevisions, admin.email || "Admin", resolutionNotes) : existingRevisions;
+      const nextRevisions = setReadyForReview && currentStatus === "In Revision" ? resolveOpenRevisions(
+        existingRevisions,
+        isBrief ? "Studio Admin" : admin.email || "Admin",
+        resolutionNotes
+      ) : existingRevisions;
       const orderNumber = String(existingData.orderNumber || existingData.briefNumber || orderId);
       const updatedHistory = appendActivityEvent(
         existingData.activityHistory,
@@ -1259,25 +1464,29 @@ function createApiApp(deps = {}) {
         }
       );
       const updatePayload = {
-        deliverables: mergedDeliverables,
-        finalPrintReadyUrls: paymentCleared ? check.finalPrintReadyUrls : [],
+        deliverableSummaries: buildDeliverableSummaries(mergedDeliverables),
+        deliverables: isBrief ? downloadUnlocked ? stripDeliverablesForClient(mergedDeliverables) : [] : mergedDeliverables,
+        finalPrintReadyUrls: !isBrief || downloadUnlocked ? paymentCleared ? check.finalPrintReadyUrls : [] : [],
+        downloadUnlocked,
         revisionHistory: nextRevisions,
         status: nextStatus,
-        activityHistory: updatedHistory,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: "admin_panel"
       };
       if (check.watermarkedProofUrl) {
         updatePayload.watermarkedProofUrl = check.watermarkedProofUrl;
       }
-      if (typeof raw.watermarkedProofStoragePath === "string" && raw.watermarkedProofStoragePath.trim()) {
+      if (!isBrief && typeof raw.watermarkedProofStoragePath === "string" && raw.watermarkedProofStoragePath.trim()) {
         updatePayload.watermarkedProofStoragePath = raw.watermarkedProofStoragePath.trim();
       }
       if (check.proofUrl !== void 0) {
         updatePayload.proofUrl = check.proofUrl;
       }
       if (check.finalFilesUrl !== void 0 && paymentCleared) {
-        updatePayload.finalFilesUrl = check.finalFilesUrl;
+        if (!isBrief || downloadUnlocked) {
+          updatePayload.finalFilesUrl = check.finalFilesUrl;
+        }
       }
       if (setReadyForReview) {
         updatePayload.proofReadyAt = now;
@@ -1289,6 +1498,20 @@ function createApiApp(deps = {}) {
         };
       }
       await found.ref.update(updatePayload);
+      if (isBrief) {
+        const privateDeliverFields = {
+          deliverables: mergedDeliverables,
+          finalPrintReadyUrls: paymentCleared ? check.finalPrintReadyUrls : [],
+          status: nextStatus
+        };
+        if (typeof raw.watermarkedProofStoragePath === "string" && raw.watermarkedProofStoragePath.trim()) {
+          privateDeliverFields.watermarkedProofStoragePath = raw.watermarkedProofStoragePath.trim();
+        }
+        if (check.finalFilesUrl !== void 0 && paymentCleared) {
+          privateDeliverFields.finalFilesUrl = check.finalFilesUrl;
+        }
+        await mirrorPrivateAdminOrderFields(adminDb, orderId, existingData, privateDeliverFields, now);
+      }
       res.status(200).json({
         success: true,
         orderId,
@@ -1332,6 +1555,7 @@ function createApiApp(deps = {}) {
         return;
       }
       const existingData = found.data;
+      const isBrief = found.collectionName === "briefs";
       const currentStatus = normalizeOrderStatus(existingData.status);
       const currentPaymentStatus = typeof existingData.paymentStatus === "string" ? existingData.paymentStatus : "Unquoted";
       const check = validateStatusTransition(currentStatus, targetStatus, currentPaymentStatus);
@@ -1345,7 +1569,7 @@ function createApiApp(deps = {}) {
         existingData.activityHistory,
         {
           action: `Status Changed to ${targetStatus}`,
-          details: `Order moved from ${currentStatus} to ${targetStatus}.${note ? ` Note: ${note}` : ""}`,
+          details: isBrief ? `Order moved from ${currentStatus} to ${targetStatus}.` : `Order moved from ${currentStatus} to ${targetStatus}.${note ? ` Note: ${note}` : ""}`,
           actorRole: "admin",
           actorEmail: admin.email,
           timestamp: now
@@ -1353,14 +1577,23 @@ function createApiApp(deps = {}) {
       );
       const updatePayload = {
         status: targetStatus,
-        activityHistory: updatedHistory,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: "admin_panel"
       };
-      if (note !== void 0) {
+      if (!isBrief && note !== void 0) {
         updatePayload.internalAdminNotes = note;
       }
       await found.ref.update(updatePayload);
+      if (isBrief && note !== void 0) {
+        await mirrorPrivateAdminOrderFields(
+          adminDb,
+          orderId,
+          existingData,
+          { internalAdminNotes: note, status: targetStatus },
+          now
+        );
+      }
       res.status(200).json({
         success: true,
         orderId,
@@ -1382,6 +1615,252 @@ function createApiApp(deps = {}) {
       });
     }
   });
+  app.post(["/api/orders/:orderId/accept", "/api/briefs/:orderId/accept"], async (req, res) => {
+    const claims = await verifyBearerTokenClaims(req, res, deps);
+    if (!claims) return;
+    const { orderId } = req.params;
+    if (!isValidOrderIdParam(orderId)) {
+      res.status(400).json({ success: false, error: "Invalid orderId." });
+      return;
+    }
+    const adminDb = deps.adminDb || getDefaultAdminDb();
+    try {
+      const callerIsAdmin = await isAuthorizedAdmin(claims, deps);
+      const found = await loadOrderDocument(adminDb, orderId);
+      if (!found) {
+        res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
+        return;
+      }
+      const existingData = found.data;
+      if (!callerIsAdmin && !isCallerOrderOwner(claims, existingData)) {
+        res.status(403).json({
+          success: false,
+          error: "Forbidden: you do not have access to accept this order."
+        });
+        return;
+      }
+      const currentStatus = normalizeOrderStatus(existingData.status);
+      const hasAcceptedAt = typeof existingData.acceptedAt === "string" ? existingData.acceptedAt.trim() !== "" : Boolean(existingData.acceptedAt);
+      if (currentStatus === "Completed" || hasAcceptedAt) {
+        res.status(409).json({
+          success: false,
+          error: "This order has already been accepted and completed."
+        });
+        return;
+      }
+      const currentPaymentStatus = typeof existingData.paymentStatus === "string" ? existingData.paymentStatus : "Unquoted";
+      if (!isPaymentCleared(currentPaymentStatus)) {
+        res.status(403).json({
+          success: false,
+          error: "Payment must be Paid or Waived before accepting final delivery."
+        });
+        return;
+      }
+      if (currentStatus !== "Delivered" && currentStatus !== "In Revision") {
+        res.status(400).json({
+          success: false,
+          error: "Order must be Delivered before accepting final deliverables."
+        });
+        return;
+      }
+      const raw = req.body && typeof req.body === "object" ? req.body : {};
+      const cleanFeedback = typeof raw.feedback === "string" ? raw.feedback.trim().slice(0, 1e3) : "";
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const isBrief = found.collectionName === "briefs";
+      const orderNumber = String(existingData.orderNumber || existingData.briefNumber || orderId);
+      const clientName = String(existingData.clientName || existingData.name || "Client");
+      const designName = String(existingData.designName || existingData.artworkTitle || "Artwork");
+      const updatedHistory = appendActivityEvent(
+        existingData.activityHistory,
+        {
+          eventKey: `delivery_accepted_${orderId}_${now}`,
+          action: "Delivery Accepted by Client",
+          details: cleanFeedback ? `Client accepted final artwork deliverables: "${cleanFeedback}". Final unwatermarked downloads unlocked.` : "Client accepted final artwork deliverables. Final unwatermarked downloads unlocked.",
+          actorRole: "client",
+          actorEmail: claims.email,
+          timestamp: now
+        }
+      );
+      const updatePayload = {
+        status: "Completed",
+        acceptedAt: now,
+        downloadUnlocked: true,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        updatedAt: now,
+        lastSyncedBy: callerIsAdmin ? "admin_panel" : "client_action"
+      };
+      if (cleanFeedback) {
+        updatePayload.clientAcceptanceNotes = cleanFeedback;
+      }
+      if (isBrief) {
+        const privateSnap = await adminDb.collection("orders").doc(orderId).get();
+        const privateData = privateSnap.exists ? privateSnap.data?.() || {} : null;
+        const privateDeliverables = privateData && Array.isArray(privateData.deliverables) ? privateData.deliverables : Array.isArray(existingData.deliverables) ? existingData.deliverables : [];
+        if (privateDeliverables.length > 0) {
+          updatePayload.deliverableSummaries = buildDeliverableSummaries(privateDeliverables);
+          updatePayload.deliverables = stripDeliverablesForClient(privateDeliverables);
+        }
+        const unlockedUrls = privateData && Array.isArray(privateData.finalPrintReadyUrls) ? privateData.finalPrintReadyUrls : Array.isArray(existingData.finalPrintReadyUrls) ? existingData.finalPrintReadyUrls : void 0;
+        if (unlockedUrls) {
+          updatePayload.finalPrintReadyUrls = unlockedUrls;
+        }
+        const unlockedFinalUrl = privateData && typeof privateData.finalFilesUrl === "string" && privateData.finalFilesUrl ? privateData.finalFilesUrl : typeof existingData.finalFilesUrl === "string" && existingData.finalFilesUrl ? existingData.finalFilesUrl : void 0;
+        if (unlockedFinalUrl) {
+          updatePayload.finalFilesUrl = unlockedFinalUrl;
+        }
+      }
+      await found.ref.update(updatePayload);
+      if (isBrief) {
+        await mirrorPrivateAdminOrderFields(
+          adminDb,
+          orderId,
+          existingData,
+          {
+            status: "Completed",
+            acceptedAt: now,
+            ...cleanFeedback ? { clientAcceptanceNotes: cleanFeedback } : {}
+          },
+          now
+        );
+      }
+      await writeServerAdminNotification(adminDb, {
+        docId: `order_completed_${orderId}_accepted`,
+        type: "order_completed",
+        title: `Delivery Accepted: ${orderNumber}`,
+        message: `${clientName} accepted final deliverables for "${designName}". Order completed & print-ready downloads unlocked!`,
+        orderId,
+        orderNumber
+      });
+      res.status(200).json({
+        success: true,
+        orderId,
+        status: "Completed",
+        acceptedAt: now,
+        downloadUnlocked: true
+      });
+    } catch (err) {
+      if (isIamOrCredentialsError(err)) {
+        res.status(503).json({
+          success: false,
+          code: "SERVER_IAM_NOT_CONFIGURED",
+          error: "Server runtime lacks Cloud Datastore IAM permissions for delivery acceptance."
+        });
+        return;
+      }
+      res.status(500).json({
+        success: false,
+        error: err instanceof Error ? err.message : "Failed to accept delivery."
+      });
+    }
+  });
+  app.post(
+    ["/api/orders/:orderId/request-revision", "/api/briefs/:orderId/request-revision"],
+    async (req, res) => {
+      const claims = await verifyBearerTokenClaims(req, res, deps);
+      if (!claims) return;
+      const { orderId } = req.params;
+      if (!isValidOrderIdParam(orderId)) {
+        res.status(400).json({ success: false, error: "Invalid orderId." });
+        return;
+      }
+      const adminDb = deps.adminDb || getDefaultAdminDb();
+      try {
+        const callerIsAdmin = await isAuthorizedAdmin(claims, deps);
+        const found = await loadOrderDocument(adminDb, orderId);
+        if (!found) {
+          res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
+          return;
+        }
+        const existingData = found.data;
+        if (!callerIsAdmin && !isCallerOrderOwner(claims, existingData)) {
+          res.status(403).json({
+            success: false,
+            error: "Forbidden: you do not have access to request a revision on this order."
+          });
+          return;
+        }
+        const raw = req.body && typeof req.body === "object" ? req.body : {};
+        const currentStatus = normalizeOrderStatus(existingData.status);
+        const existingRevisions = Array.isArray(existingData.revisionHistory) ? existingData.revisionHistory : [];
+        const numberOfRevisions = typeof existingData.numberOfRevisions === "number" ? existingData.numberOfRevisions : void 0;
+        const check = validateRevisionRequestInput({
+          feedback: typeof raw.feedback === "string" ? raw.feedback : "",
+          numberOfRevisions,
+          revisionHistory: existingRevisions,
+          orderStatus: currentStatus
+        });
+        if (check.valid === false) {
+          res.status(400).json({ success: false, error: check.error });
+          return;
+        }
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        const isBrief = found.collectionName === "briefs";
+        const roundNumber = existingRevisions.length + 1;
+        const orderNumber = String(existingData.orderNumber || existingData.briefNumber || orderId);
+        const clientName = String(existingData.clientName || existingData.name || "Client");
+        const newEntry = {
+          id: `rev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          round: roundNumber,
+          feedback: check.feedback,
+          requestedAt: now,
+          requestedBy: claims.email || "Client",
+          status: "open"
+        };
+        const nextRevisionHistory = [...existingRevisions, newEntry];
+        const updatedHistory = appendActivityEvent(
+          existingData.activityHistory,
+          {
+            eventKey: `revision_requested_${orderId}_r${roundNumber}`,
+            action: `Revision Round #${roundNumber} Requested`,
+            details: `Client requested artwork changes: "${check.feedback.slice(0, 200)}"`,
+            actorRole: "client",
+            actorEmail: claims.email,
+            timestamp: now
+          }
+        );
+        const updatePayload = {
+          status: "In Revision",
+          revisionNotes: check.feedback,
+          revisionRequestedAt: now,
+          revisionHistory: nextRevisionHistory,
+          downloadUnlocked: false,
+          ...isBrief ? { deliverables: [], finalPrintReadyUrls: [] } : {},
+          activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+          updatedAt: now,
+          lastSyncedBy: callerIsAdmin ? "admin_panel" : "client_action"
+        };
+        await found.ref.update(updatePayload);
+        await writeServerAdminNotification(adminDb, {
+          docId: `revision_requested_${orderId}_r${roundNumber}`,
+          type: "revision_requested",
+          title: `Revision Requested: ${orderNumber}`,
+          message: `${clientName} requested round #${roundNumber}: "${check.feedback.slice(0, 80)}"`,
+          orderId,
+          orderNumber
+        });
+        res.status(200).json({
+          success: true,
+          orderId,
+          status: "In Revision",
+          round: roundNumber,
+          revisionRequestedAt: now
+        });
+      } catch (err) {
+        if (isIamOrCredentialsError(err)) {
+          res.status(503).json({
+            success: false,
+            code: "SERVER_IAM_NOT_CONFIGURED",
+            error: "Server runtime lacks Cloud Datastore IAM permissions for revision request."
+          });
+          return;
+        }
+        res.status(500).json({
+          success: false,
+          error: err instanceof Error ? err.message : "Failed to request revision."
+        });
+      }
+    }
+  );
   app.get(
     [
       "/api/orders/:orderId/deliverables/:deliverableId/download",
@@ -1429,7 +1908,20 @@ function createApiApp(deps = {}) {
           return;
         }
         const deliverables = Array.isArray(orderData.deliverables) ? orderData.deliverables : [];
-        const target = deliverables.find((item) => item && item.id === deliverableId);
+        let target = deliverables.find((item) => item && item.id === deliverableId);
+        if ((!target || !target.storagePath) && found.collectionName === "briefs") {
+          const privateSnap = await adminDb.collection("orders").doc(orderId).get();
+          if (privateSnap.exists) {
+            const privateData = privateSnap.data?.() || {};
+            const privateDeliverables = Array.isArray(privateData.deliverables) ? privateData.deliverables : [];
+            const privateTarget = privateDeliverables.find(
+              (item) => item && item.id === deliverableId
+            );
+            if (privateTarget) {
+              target = privateTarget;
+            }
+          }
+        }
         if (!target) {
           res.status(404).json({ success: false, error: `Deliverable ${deliverableId} not found.` });
           return;
@@ -1437,7 +1929,8 @@ function createApiApp(deps = {}) {
         const storagePath = typeof target.storagePath === "string" ? target.storagePath.trim() : "";
         const fallbackUrl = typeof target.url === "string" ? target.url.trim() : "";
         const fileName = typeof target.name === "string" ? target.name : "deliverable";
-        if (isValidOrderStoragePath(storagePath)) {
+        const belongsToOrderStorage = storagePath.startsWith(`orders/${orderId}/`) || storagePath.startsWith(`briefs/${orderId}/`);
+        if (isValidOrderStoragePath(storagePath) && belongsToOrderStorage) {
           try {
             const signFn = deps.getSignedDownloadUrl || resolveDefaultSignedDownloadUrl;
             const signedUrl = await signFn(storagePath);
@@ -1621,6 +2114,26 @@ function createApiApp(deps = {}) {
         error: err instanceof Error ? err.message : "Unexpected status email dispatch error."
       });
     }
+  });
+  app.use("/api", (req, res) => {
+    res.status(404).json({
+      success: false,
+      error: `API endpoint not found: ${req.method} ${req.originalUrl}`
+    });
+  });
+  app.use((err, req, res, next) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    if (req.originalUrl.startsWith("/api")) {
+      const status = typeof err?.status === "number" ? err.status : 500;
+      res.status(status).json({
+        success: false,
+        error: err instanceof Error ? err.message : "Unexpected API error."
+      });
+      return;
+    }
+    return next(err);
   });
   return app;
 }

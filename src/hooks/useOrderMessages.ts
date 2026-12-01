@@ -13,6 +13,13 @@ import { Message } from '../types';
 import { useAuth } from '../context/AuthContext';
 
 export interface MappedOrderMessage extends Message {
+  senderUid?: string;
+  role?: 'admin' | 'client';
+  text?: string;
+  files?: { name: string; url: string; size?: string; storagePath?: string }[];
+  timestamp?: string;
+  sentAt?: string;
+  read?: boolean;
   _sourceCollection?: 'briefs' | 'orders';
   _sourceParentId?: string;
 }
@@ -119,7 +126,8 @@ export function mapFirestoreDocToMessage(
       : null;
 
   const senderRole = normalizeSenderRole(data);
-  const senderId =
+  const senderUid =
+    (typeof data.senderUid === 'string' && data.senderUid.trim()) ||
     (typeof data.senderId === 'string' && data.senderId.trim()) ||
     (typeof data.uid === 'string' && data.uid.trim()) ||
     (typeof data.userId === 'string' && data.userId.trim()) ||
@@ -127,6 +135,7 @@ export function mapFirestoreDocToMessage(
     (typeof rawSenderObj?.uid === 'string' && rawSenderObj.uid.trim()) ||
     (typeof rawSenderObj?.id === 'string' && rawSenderObj.id.trim()) ||
     '';
+  const senderId = senderUid;
 
   const senderName =
     (typeof data.senderName === 'string' && data.senderName.trim()) ||
@@ -148,26 +157,50 @@ export function mapFirestoreDocToMessage(
       : undefined;
 
   const content = extractMessageContent(data);
+  const text = content;
   const attachments = normalizeAttachments(data.attachments ?? data.files);
+  const files = attachments;
   const createdAt = parseIsoTimestamp(
     data.createdAt ?? data.timestamp ?? data.sentAt ?? data.created_at
   );
+  const timestamp = createdAt;
+  const sentAt = createdAt;
+
+  const hasGenericRead = data.read === true || data.isRead === true;
+  const readByAdmin =
+    typeof data.readByAdmin === 'boolean'
+      ? data.readByAdmin
+      : senderRole === 'admin'
+      ? true
+      : hasGenericRead;
+  const readByClient =
+    typeof data.readByClient === 'boolean'
+      ? data.readByClient
+      : senderRole === 'client'
+      ? true
+      : hasGenericRead;
+  const read = senderRole === 'admin' ? readByClient : readByAdmin;
 
   return {
     id: docSnap.id,
     orderId,
     senderId,
+    senderUid,
     senderName,
     senderRole,
+    role: senderRole,
     senderEmail,
     ...(clientEmail ? { clientEmail } : {}),
     content,
+    text,
     attachments,
-    readByAdmin:
-      typeof data.readByAdmin === 'boolean' ? data.readByAdmin : senderRole === 'admin',
-    readByClient:
-      typeof data.readByClient === 'boolean' ? data.readByClient : senderRole === 'client',
+    files,
+    readByAdmin,
+    readByClient,
+    read,
     createdAt,
+    timestamp,
+    sentAt,
     ...(sourceMeta
       ? { _sourceCollection: sourceMeta.collection, _sourceParentId: sourceMeta.parentId }
       : {}),
@@ -187,18 +220,28 @@ export function buildAdminMessagePayload(params: {
   const normalizedSenderEmail = params.senderEmail
     ? normalizeEmail(params.senderEmail).slice(0, 128)
     : '';
+  const trimmedContent = params.content.trim().slice(0, 2000);
+  const normalizedAttachments = params.attachments ?? [];
+  const nowIso = (params.now || new Date().toISOString()).slice(0, 64);
 
   return {
     senderId: params.senderId,
+    senderUid: params.senderId,
     senderName: (params.senderName || 'Press Ready Studio Admin').slice(0, 100),
     senderRole: 'admin' as const,
+    role: 'admin' as const,
     senderEmail: normalizedSenderEmail,
     ...(normalizedClientEmail ? { clientEmail: normalizedClientEmail } : {}),
-    content: params.content.trim().slice(0, 2000),
-    attachments: params.attachments ?? [],
+    content: trimmedContent,
+    text: trimmedContent,
+    attachments: normalizedAttachments,
+    files: normalizedAttachments,
     readByAdmin: true,
     readByClient: false,
-    createdAt: (params.now || new Date().toISOString()).slice(0, 64),
+    read: false,
+    createdAt: nowIso,
+    timestamp: nowIso,
+    sentAt: nowIso,
     lastSyncedBy: 'admin_panel' as const,
   };
 }
@@ -335,11 +378,17 @@ export function useOrderMessages(
 
       try {
         await addDoc(collection(db, messagesPath), payload);
+        const cleanSourceBriefId =
+          typeof sourceBriefId === 'string' && sourceBriefId.trim() ? sourceBriefId.trim() : null;
+        if (parentCollection === 'orders' && cleanSourceBriefId) {
+          const secondaryPath = `briefs/${cleanSourceBriefId}/messages`;
+          await addDoc(collection(db, secondaryPath), payload).catch(() => {});
+        }
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, messagesPath);
       }
     },
-    [orderId, parentCollection, clientEmail, user?.uid, user?.displayName, user?.email]
+    [orderId, parentCollection, sourceBriefId, clientEmail, user?.uid, user?.displayName, user?.email]
   );
 
   const markAllAsRead = useCallback(async () => {

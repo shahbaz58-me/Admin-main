@@ -598,12 +598,31 @@ export function buildDeliverableSummaries(
 
 export function sanitizeActivityHistoryForClient(rawHistory: unknown): unknown[] {
   if (!Array.isArray(rawHistory)) return [];
-  return rawHistory.map((entry) => {
-    if (!entry || typeof entry !== "object") return entry;
-    const record = entry as Record<string, unknown>;
-    const { actorEmail: _stripAdminEmail, ...rest } = record;
-    return record.actorRole === "client" ? entry : rest;
-  });
+  return rawHistory
+    .filter((entry) => {
+      if (!entry || typeof entry !== "object") return false;
+      const record = entry as Record<string, unknown>;
+      const action = typeof record.action === "string" ? record.action : "";
+      const eventKey = typeof record.eventKey === "string" ? record.eventKey : "";
+      if (action === "Internal Notes Updated" || eventKey.startsWith("internal_")) {
+        return false;
+      }
+      return true;
+    })
+    .map((entry) => {
+      const record = entry as Record<string, unknown>;
+      if (record.actorRole === "client") {
+        return entry;
+      }
+      const { actorEmail: _stripAdminEmail, ...rest } = record;
+      if (typeof rest.details === "string") {
+        rest.details = rest.details.replace(
+          /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g,
+          "Studio Admin"
+        );
+      }
+      return rest;
+    });
 }
 
 export function buildNewClientBriefFromAdminOrder(
@@ -878,37 +897,65 @@ export function normalizeSyncedMessage(
     msgData.content ?? msgData.text ?? msgData.message ?? msgData.body,
     2000
   );
+  const rawRole =
+    cleanString(msgData.senderRole ?? msgData.role ?? msgData.senderType, 32).toLowerCase();
   const senderRole =
-    msgData.senderRole === "admin" || msgData.senderRole === "client"
-      ? msgData.senderRole
+    rawRole === "admin" || rawRole === "client"
+      ? rawRole
       : syncedBy === "admin_sync"
       ? "admin"
       : "client";
-  const senderId = cleanString(msgData.senderId || msgData.uid || msgData.userId, 128);
+  const senderId = cleanString(
+    msgData.senderUid || msgData.senderId || msgData.uid || msgData.userId,
+    128
+  );
   const senderName =
     cleanString(msgData.senderName || msgData.name, 100) ||
     (senderRole === "admin" ? "Press Ready Studio Admin" : "Client");
   const senderEmail = cleanString(msgData.senderEmail || msgData.email, 128).toLowerCase();
-  const attachments = Array.isArray(msgData.attachments) ? msgData.attachments : [];
-  const createdAt = parseSyncTimestamp(msgData.createdAt ?? msgData.timestamp, nowIso);
+  const clientEmail = cleanString(msgData.clientEmail, 128).toLowerCase();
+  const attachments = Array.isArray(msgData.attachments)
+    ? msgData.attachments
+    : Array.isArray(msgData.files)
+    ? msgData.files
+    : [];
+  const createdAt = parseSyncTimestamp(
+    msgData.createdAt ?? msgData.timestamp ?? msgData.sentAt,
+    nowIso
+  );
+  const hasGenericRead = msgData.read === true || msgData.isRead === true;
+  const readByAdmin =
+    typeof msgData.readByAdmin === "boolean"
+      ? msgData.readByAdmin
+      : senderRole === "admin"
+      ? true
+      : hasGenericRead;
+  const readByClient =
+    typeof msgData.readByClient === "boolean"
+      ? msgData.readByClient
+      : senderRole === "client"
+      ? true
+      : hasGenericRead;
 
   const normalized: Record<string, unknown> = {
     orderId,
     senderId,
+    senderUid: senderId,
     senderName,
     senderRole,
+    role: senderRole,
     senderEmail,
+    ...(clientEmail ? { clientEmail } : {}),
     content,
+    text: content,
     attachments,
-    readByAdmin:
-      typeof msgData.readByAdmin === "boolean"
-        ? msgData.readByAdmin
-        : senderRole === "admin",
-    readByClient:
-      typeof msgData.readByClient === "boolean"
-        ? msgData.readByClient
-        : senderRole === "client",
+    files: attachments,
+    readByAdmin,
+    readByClient,
+    read: senderRole === "admin" ? readByClient : readByAdmin,
     createdAt,
+    timestamp: createdAt,
+    sentAt: createdAt,
     lastSyncedBy: syncedBy,
     _syncToken: syncToken,
   };

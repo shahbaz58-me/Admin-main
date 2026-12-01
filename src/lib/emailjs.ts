@@ -1,6 +1,7 @@
 import emailjs from '@emailjs/browser';
 import { Order } from '../types';
 import { isPaymentCleared, isValidEmail, isValidHttpsUrl } from './validation';
+import { parseApiResponse } from './apiHelper';
 
 export type EmailNotificationStage = 'Ready for Review' | 'Complete';
 
@@ -253,33 +254,44 @@ export async function sendOrderStatusEmailNotification(params: {
           portalUrl: cfg.portalUrl,
         }),
       });
-      const json = (await resp.json().catch(() => ({}))) as {
-        success?: boolean;
-        provider?: 'emailjs' | 'sendgrid' | 'mailgun';
-        sentAt?: string;
-        error?: string;
-      };
-      if (resp.ok && json.success) {
-        return {
-          sent: true,
-          provider: json.provider || 'emailjs',
-          stage,
-          sentAt: json.sentAt || new Date().toISOString(),
-        };
-      }
       if (resp.status === 503) {
+        const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+        const rawText = await resp.text();
+        const isHtml =
+          contentType.includes('text/html') ||
+          rawText.trim().toLowerCase().startsWith('<!doctype') ||
+          /<html[\s>]/i.test(rawText);
+        if (isHtml) {
+          throw new Error(
+            'API operation failed: Received HTML response from /api/orders/notify-status (HTTP 503). Expected JSON.'
+          );
+        }
+        let json503: { error?: string } = {};
+        try {
+          json503 = JSON.parse(rawText) as { error?: string };
+        } catch {
+          throw new Error(
+            'API operation failed: Malformed JSON response received from /api/orders/notify-status (HTTP 503).'
+          );
+        }
         return {
           sent: false,
           skipped: true,
           stage,
-          reason: json.error || 'Email notification provider not configured.',
+          reason: json503.error || 'Email notification provider not configured.',
         };
       }
+      const json = await parseApiResponse<{
+        success?: boolean;
+        provider?: 'emailjs' | 'sendgrid' | 'mailgun';
+        sentAt?: string;
+        error?: string;
+      }>(resp, '/api/orders/notify-status', { allowIamUnavailable: false });
       return {
-        sent: false,
-        skipped: false,
+        sent: true,
+        provider: json.provider || 'emailjs',
         stage,
-        error: json.error || `Status notification request failed (${resp.status}).`,
+        sentAt: json.sentAt || new Date().toISOString(),
       };
     } catch (err) {
       return {

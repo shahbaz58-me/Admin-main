@@ -188,11 +188,15 @@ service cloud.firestore {
           ) ||
           (
             'attachments' in incoming() && incoming().attachments is list && incoming().attachments.size() > 0 && incoming().attachments.size() <= 10
+          ) ||
+          (
+            'files' in incoming() && incoming().files is list && incoming().files.size() > 0 && incoming().files.size() <= 10
           )
         ) &&
         (!('senderEmail' in incoming()) || (incoming().senderEmail is string && incoming().senderEmail.size() <= 128)) &&
         (!('clientEmail' in incoming()) || (incoming().clientEmail is string && incoming().clientEmail.size() <= 128)) &&
-        (!('attachments' in incoming()) || (incoming().attachments is list && incoming().attachments.size() <= 10))
+        (!('attachments' in incoming()) || (incoming().attachments is list && incoming().attachments.size() <= 10)) &&
+        (!('files' in incoming()) || (incoming().files is list && incoming().files.size() <= 10))
       );
     }
 
@@ -316,8 +320,10 @@ service cloud.firestore {
           isClientBriefOwner(incoming()) &&
           isValidOrderStatus(incoming().status) &&
           incoming().status in ['Under Review', 'Brief Submitted'] &&
-          isValidPaymentStatus(incoming().paymentStatus) &&
-          incoming().paymentStatus in ['Unquoted', 'Pending Payment'] &&
+          (
+            !('paymentStatus' in incoming()) ||
+            (isValidPaymentStatus(incoming().paymentStatus) && incoming().paymentStatus in ['Unquoted', 'Pending Payment'])
+          ) &&
           (!('quoteAmount' in incoming()) || incoming().quoteAmount == 0) &&
           (!('amount' in incoming()) || incoming().amount == 0) &&
           (!('paymentLink' in incoming()) || incoming().paymentLink == '') &&
@@ -349,17 +355,49 @@ service cloud.firestore {
           (
             (
               // Client confirms external payment submitted (pending admin verification)
-              incoming().diff(existing()).affectedKeys().hasOnly(['clientPaymentConfirmedAt', 'clientPaymentClaimed', 'updatedAt', 'notes', 'clientNotes'])
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'clientPaymentConfirmedAt',
+                'clientPaymentClaimed',
+                'clientPaymentReference',
+                'paymentClaimedAt',
+                'paymentConfirmationSubmittedAt',
+                'updatedAt',
+                'notes',
+                'clientNotes',
+                'lastSyncedBy'
+              ])
             ) || (
               // Client requests revision
               isValidOrderStatus(incoming().status) &&
               incoming().status in ['Revision Requested', 'In Revision'] &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'clientReviewUpdate', 'reviewNotes', 'revisionRequests', 'revisionsRemaining', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status',
+                'clientReviewUpdate',
+                'reviewNotes',
+                'revisionNotes',
+                'revisionRequestedAt',
+                'revisionHistory',
+                'revisionRequests',
+                'revisionsRemaining',
+                'activityHistory',
+                'updatedAt',
+                'lastSyncedBy'
+              ])
             ) || (
-              // Client accepts final deliverable
+              // Client accepts final deliverable (requires cleared payment)
+              existing().paymentStatus in ['Paid', 'Waived'] &&
               isValidOrderStatus(incoming().status) &&
               incoming().status in ['Completed', 'Order Completed'] &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedAt', 'clientAcceptanceNotes', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status',
+                'acceptedAt',
+                'clientAcceptanceNotes',
+                'clientFeedback',
+                'downloadUnlocked',
+                'activityHistory',
+                'updatedAt',
+                'lastSyncedBy'
+              ])
             )
           )
         )
@@ -393,8 +431,14 @@ service cloud.firestore {
           ) || (
             isSignedIn() &&
             isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data) &&
-            incoming().senderRole == 'client' &&
-            incoming().senderId == request.auth.uid &&
+            (
+              ('senderRole' in incoming() && incoming().senderRole == 'client') ||
+              ('role' in incoming() && incoming().role == 'client')
+            ) &&
+            (
+              ('senderId' in incoming() && incoming().senderId == request.auth.uid) ||
+              ('senderUid' in incoming() && incoming().senderUid == request.auth.uid)
+            ) &&
             isValidMessageInput()
           )
         );
@@ -402,13 +446,15 @@ service cloud.firestore {
         allow update: if isValidId(briefId) && isValidId(messageId) && (
           (
             isAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['readByAdmin']) &&
-            incoming().readByAdmin is bool
+            incoming().diff(existing()).affectedKeys().hasOnly(['readByAdmin', 'read']) &&
+            (!('readByAdmin' in incoming().diff(existing()).affectedKeys()) || incoming().readByAdmin is bool) &&
+            (!('read' in incoming().diff(existing()).affectedKeys()) || incoming().read is bool)
           ) || (
             isSignedIn() &&
             isClientBriefOwner(get(/databases/$(database)/documents/briefs/$(briefId)).data) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['readByClient']) &&
-            incoming().readByClient is bool
+            incoming().diff(existing()).affectedKeys().hasOnly(['readByClient', 'read']) &&
+            (!('readByClient' in incoming().diff(existing()).affectedKeys()) || incoming().readByClient is bool) &&
+            (!('read' in incoming().diff(existing()).affectedKeys()) || incoming().read is bool)
           )
         );
 

@@ -57,6 +57,8 @@ import {
   validateStatusTransition,
 } from '../lib/validation';
 import { buildNewBriefFirestorePayload, mapFirestoreDocToOrder } from '../lib/orderMapper';
+import { parseApiResponse } from '../lib/apiHelper';
+import { buildDeliverableSummaries, sanitizeActivityHistoryForClient } from '../../functions/src/syncMappers';
 import { useAuth } from './AuthContext';
 import { useNotifications } from './NotificationContext';
 
@@ -192,21 +194,52 @@ async function callPrivilegedOrderApi(
     return { handled: false, reason: 'network' };
   }
 
-  const parsed = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const rawText = await response.text().catch(() => '');
+  const isHtml =
+    contentType.includes('text/html') ||
+    rawText.trim().toLowerCase().startsWith('<!doctype') ||
+    rawText.trim().toLowerCase().startsWith('<html') ||
+    /<html[\s>]/i.test(rawText);
 
-  if (response.status === 503 && parsed.code === 'SERVER_IAM_NOT_CONFIGURED') {
+  if (isHtml || response.status === 404) {
+    return { handled: false, reason: 'network' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { handled: false, reason: 'network' };
+  }
+
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { handled: false, reason: 'network' };
+  }
+
+  const record = parsed as Record<string, unknown>;
+
+  if (response.status === 503 && record.code === 'SERVER_IAM_NOT_CONFIGURED') {
     return { handled: false, reason: 'iam_unavailable' };
   }
 
   if (!response.ok) {
-    const errMsg =
-      typeof parsed.error === 'string' && parsed.error
-        ? parsed.error
-        : `Server request failed (${response.status}).`;
-    throw new Error(errMsg);
+    const errorMsg =
+      typeof record.error === 'string' && record.error.trim()
+        ? record.error.trim()
+        : `Server request failed with HTTP ${response.status}.`;
+    throw new Error(errorMsg);
   }
 
-  return { handled: true, data: parsed };
+  if (record.success !== true) {
+    const errorMsg =
+      typeof record.error === 'string' && record.error.trim()
+        ? record.error.trim()
+        : `API operation failed: Unconfirmed success response from ${endpoint}.`;
+    throw new Error(errorMsg);
+  }
+
+  return { handled: true, data: record };
 }
 
 export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -263,9 +296,29 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         mergedMap.set(id, ord);
         nextCollectionMap.set(id, 'orders');
       });
-      // Canonical shared /briefs collection takes priority
+      // Canonical shared /briefs collection takes priority, while preserving private admin-only fields stored on /orders
       briefsMap.forEach((brf, id) => {
-        mergedMap.set(id, brf);
+        const privateAdminOrder = legacyOrdersMap.get(id);
+        const mergedBrief: Order = privateAdminOrder
+          ? {
+              ...brf,
+              internalAdminNotes: privateAdminOrder.internalAdminNotes || brf.internalAdminNotes,
+              paymentVerifiedBy: privateAdminOrder.paymentVerifiedBy || brf.paymentVerifiedBy,
+              paymentReference: privateAdminOrder.paymentReference || brf.paymentReference,
+              watermarkedProofStoragePath:
+                privateAdminOrder.watermarkedProofStoragePath || brf.watermarkedProofStoragePath,
+              deliverables:
+                brf.deliverables && brf.deliverables.length > 0
+                  ? brf.deliverables
+                  : privateAdminOrder.deliverables || [],
+              finalPrintReadyUrls:
+                brf.finalPrintReadyUrls && brf.finalPrintReadyUrls.length > 0
+                  ? brf.finalPrintReadyUrls
+                  : privateAdminOrder.finalPrintReadyUrls || [],
+              finalFilesUrl: brf.finalFilesUrl || privateAdminOrder.finalFilesUrl,
+            }
+          : brf;
+        mergedMap.set(id, mergedBrief);
         nextCollectionMap.set(id, 'briefs');
       });
 
@@ -501,9 +554,11 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
+    const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
     const payload: Record<string, unknown> = {
       status: order.status,
-      activityHistory: updatedHistory,
+      activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
       updatedAt: now,
       lastSyncedBy: 'admin_panel',
     };
@@ -511,10 +566,9 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       payload.reviewNotes = cleanNotes;
       payload.clientReviewUpdate = cleanNotes;
       payload.reviewRecordedAt = now;
-      payload.reviewRecordedBy = adminEmail || 'Admin';
+      payload.reviewRecordedBy = isBrief ? 'Press Ready Studio' : (adminEmail || 'Admin');
     }
 
-    const targetCol = resolveOrderCollection(orderId);
     try {
       await updateDoc(doc(db, targetCol, orderId), payload);
 
@@ -626,6 +680,8 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
+    const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
     const payload: Record<string, unknown> = {
       quoteAmount: Number(params.amount),
       amount: Number(params.amount),
@@ -636,7 +692,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       paymentInstructions: cleanInstructions,
       paymentStatus: 'Pending Payment',
       paymentRequestedAt: now,
-      paymentRequestedBy: adminEmail || 'Admin',
+      paymentRequestedBy: isBrief ? 'Press Ready Studio' : (adminEmail || 'Admin'),
       status: 'Payment Pending',
       clientNotification: {
         type: 'payment_pending',
@@ -644,7 +700,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         message: `Price set to ${formattedAmount}. Status moved to Payment Pending.`,
         createdAt: now,
       },
-      activityHistory: updatedHistory,
+      activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
       updatedAt: now,
       lastSyncedBy: 'admin_panel',
     };
@@ -660,10 +716,9 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       payload.reviewNotes = cleanReviewNotes;
       payload.clientReviewUpdate = cleanReviewNotes;
       payload.reviewRecordedAt = now;
-      payload.reviewRecordedBy = adminEmail || 'Admin';
+      payload.reviewRecordedBy = isBrief ? 'Press Ready Studio' : (adminEmail || 'Admin');
     }
 
-    const targetCol = resolveOrderCollection(orderId);
     try {
       await updateDoc(doc(db, targetCol, orderId), payload);
 
@@ -721,8 +776,10 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
+    const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
     const payload: Record<string, unknown> = {
-      activityHistory: updatedHistory,
+      activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
       updatedAt: now,
       lastSyncedBy: 'admin_panel',
     };
@@ -737,7 +794,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       payload.deliveryRevisionsUnlocked = false;
     }
 
-    const targetCol = resolveOrderCollection(orderId);
     try {
       await updateDoc(doc(db, targetCol, orderId), payload);
     } catch (err) {
@@ -766,10 +822,11 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
     try {
       await updateDoc(doc(db, targetCol, orderId), {
         deliveryRevisionsUnlocked: unlocked,
-        activityHistory: updatedHistory,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
       });
@@ -810,24 +867,51 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
+    const payload: Record<string, unknown> = {
+      paymentStatus: 'Paid',
+      paymentVerifiedAt: now,
+      deliveryRevisionsUnlocked: false,
+      status: 'In Progress',
+      clientNotification: {
+        type: 'payment_verified',
+        title: `Payment verified for ${order.orderNumber}`,
+        message: `Payment of ${formattedAmount} confirmed. Artwork production is now In Progress.`,
+        createdAt: now,
+      },
+      activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+      updatedAt: now,
+      lastSyncedBy: 'admin_panel',
+    };
+
+    if (!isBrief) {
+      payload.paymentVerifiedBy = adminEmail || 'Admin';
+      payload.paymentReference = cleanRef;
+    }
+
     try {
-      await updateDoc(doc(db, targetCol, orderId), {
-        paymentStatus: 'Paid',
-        paymentVerifiedAt: now,
-        paymentVerifiedBy: adminEmail || 'Admin',
-        paymentReference: cleanRef,
-        deliveryRevisionsUnlocked: false,
-        status: 'In Progress',
-        clientNotification: {
-          type: 'payment_verified',
-          title: `Payment verified for ${order.orderNumber}`,
-          message: `Payment of ${formattedAmount} confirmed. Artwork production is now In Progress.`,
-          createdAt: now,
-        },
-        activityHistory: updatedHistory,
-        updatedAt: now,
-        lastSyncedBy: 'admin_panel',
-      });
+      await updateDoc(doc(db, targetCol, orderId), payload);
+
+      if (isBrief && (adminEmail || cleanRef)) {
+        // Persist internal verification metadata into the private admin-only collection without leaking to client
+        await setDoc(
+          doc(db, 'orders', orderId),
+          {
+            paymentStatus: 'Paid',
+            paymentVerifiedAt: now,
+            paymentVerifiedBy: adminEmail || 'Admin',
+            paymentReference: cleanRef,
+            status: 'In Progress',
+            orderNumber: order.orderNumber,
+            clientEmail: order.clientEmail,
+            clientName: order.clientName,
+            designName: order.designName,
+            updatedAt: now,
+            lastSyncedBy: 'admin_panel',
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
 
       await createNotification(
         'payment_made',
@@ -862,10 +946,11 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
     try {
       await updateDoc(doc(db, targetCol, orderId), {
         paymentStatus,
-        activityHistory: updatedHistory,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
       });
@@ -905,9 +990,12 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const targetEmailStage = shouldSendStatusEmail(order.status, status);
     const clientEmailJsActive = isClientEmailJsConfigured();
+    const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
+
     const payload: Record<string, unknown> = {
       status,
-      activityHistory: updatedHistory,
+      activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
       updatedAt: now,
       lastSyncedBy: 'admin_panel',
       ...(targetEmailStage && clientEmailJsActive
@@ -917,13 +1005,30 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
         : {}),
     };
-    if (note !== undefined) {
+    if (!isBrief && note !== undefined) {
       payload.internalAdminNotes = note;
     }
 
-    const targetCol = resolveOrderCollection(orderId);
     try {
       await updateDoc(doc(db, targetCol, orderId), payload);
+
+      if (isBrief && note !== undefined) {
+        // Persist internal admin note in private /orders collection without leaking to client
+        await setDoc(
+          doc(db, 'orders', orderId),
+          {
+            internalAdminNotes: note,
+            status,
+            orderNumber: order.orderNumber,
+            clientEmail: order.clientEmail,
+            clientName: order.clientName,
+            designName: order.designName,
+            updatedAt: now,
+            lastSyncedBy: 'admin_panel',
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
 
       await createNotification(
         'status_change',
@@ -993,14 +1098,21 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isPaymentCleared(order.paymentStatus) &&
       (order.status === 'In Progress' || shouldResubmit);
 
+    const isBrief = targetCol === 'briefs';
     const nextStatus: OrderStatus = shouldDeliver ? 'Delivered' : order.status;
+    const downloadUnlocked =
+      isPaymentCleared(order.paymentStatus) && (nextStatus === 'Completed' || Boolean(order.acceptedAt));
     const nextRevisionHistory = shouldResubmit
-      ? resolveOpenRevisions(order.revisionHistory, adminEmail || 'Admin', options.notes)
+      ? resolveOpenRevisions(
+          order.revisionHistory,
+          isBrief ? 'Studio Admin' : adminEmail || 'Admin',
+          options.notes
+        )
       : order.revisionHistory;
 
     const updatedHistory = appendActivityEvent(order.activityHistory, {
       action: shouldResubmit ? 'Revision Completed & Resubmitted' : 'Deliverables Uploaded',
-      details: `Uploaded ${uploadedDeliverables.length} file(s) to Firebase Storage (${uploadedDeliverables
+      details: `Uploaded ${uploadedDeliverables.length} file(s) (${uploadedDeliverables
         .map((f) => f.name)
         .join(', ')}).${nextStatus !== order.status ? ` Status updated to ${nextStatus}.` : ''}`,
       actorRole: 'admin',
@@ -1010,12 +1122,18 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const deliverableEmailStage = shouldSendStatusEmail(order.status, nextStatus);
     const clientEmailJsActive = isClientEmailJsConfigured();
+    const sanitizedForBrief = mergedDeliverables.map(({ storagePath: _sp, uploadedBy: _ub, ...rest }) => ({
+      ...rest,
+      uploadedBy: 'Press Ready Studio',
+    }));
     try {
       await updateDoc(doc(db, targetCol, orderId), {
-        deliverables: mergedDeliverables,
+        deliverableSummaries: buildDeliverableSummaries(mergedDeliverables),
+        deliverables: isBrief ? (downloadUnlocked ? sanitizedForBrief : []) : mergedDeliverables,
+        downloadUnlocked,
         revisionHistory: nextRevisionHistory,
         status: nextStatus,
-        activityHistory: updatedHistory,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
         ...(shouldDeliver
@@ -1037,6 +1155,23 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             }
           : {}),
       });
+
+      if (isBrief) {
+        await setDoc(
+          doc(db, 'orders', orderId),
+          {
+            deliverables: mergedDeliverables,
+            status: nextStatus,
+            orderNumber: order.orderNumber,
+            clientEmail: order.clientEmail,
+            clientName: order.clientName,
+            designName: order.designName,
+            updatedAt: now,
+            lastSyncedBy: 'admin_panel',
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
 
       await createNotification(
         'status_change',
@@ -1079,6 +1214,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
     const result = await uploadOrderFile(orderId, 'deliverables', file, onProgress, targetCol);
     const now = new Date().toISOString();
 
@@ -1102,6 +1238,10 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       u === existing.url ? result.url : u
     );
 
+    const downloadUnlocked =
+      isPaymentCleared(order.paymentStatus) &&
+      (order.status === 'Completed' || Boolean(order.acceptedAt));
+
     const updatedHistory = appendActivityEvent(order.activityHistory, {
       action: 'Deliverable Replaced',
       details: `Replaced "${existing.name}" (v${existing.version}) with "${replacement.name}" (v${replacement.version}).`,
@@ -1110,15 +1250,42 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
+    const sanitizedForBrief = nextDeliverables.map(({ storagePath: _sp, uploadedBy: _ub, ...rest }) => ({
+      ...rest,
+      uploadedBy: 'Press Ready Studio',
+    }));
+
     try {
       await updateDoc(doc(db, targetCol, orderId), {
-        deliverables: nextDeliverables,
-        finalPrintReadyUrls: nextFinalUrls,
-        ...(order.finalFilesUrl === existing.url ? { finalFilesUrl: result.url } : {}),
-        activityHistory: updatedHistory,
+        deliverableSummaries: buildDeliverableSummaries(nextDeliverables),
+        deliverables: isBrief ? (downloadUnlocked ? sanitizedForBrief : []) : nextDeliverables,
+        finalPrintReadyUrls: isBrief ? (downloadUnlocked ? nextFinalUrls : []) : nextFinalUrls,
+        downloadUnlocked,
+        ...(order.finalFilesUrl === existing.url && (!isBrief || downloadUnlocked)
+          ? { finalFilesUrl: result.url }
+          : {}),
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
       });
+
+      if (isBrief) {
+        await setDoc(
+          doc(db, 'orders', orderId),
+          {
+            deliverables: nextDeliverables,
+            finalPrintReadyUrls: nextFinalUrls,
+            ...(order.finalFilesUrl === existing.url ? { finalFilesUrl: result.url } : {}),
+            orderNumber: order.orderNumber,
+            clientEmail: order.clientEmail,
+            clientName: order.clientName,
+            designName: order.designName,
+            updatedAt: now,
+            lastSyncedBy: 'admin_panel',
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
 
       if (isValidOrderStoragePath(existing.storagePath)) {
         await deleteOrderStorageFile(existing.storagePath).catch(() => {});
@@ -1141,6 +1308,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
     const previousStoragePath = order.watermarkedProofStoragePath;
     const result = await uploadOrderFile(orderId, 'proofs', file, onProgress, targetCol);
     const now = new Date().toISOString();
@@ -1156,12 +1324,30 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     try {
       await updateDoc(doc(db, targetCol, orderId), {
         watermarkedProofUrl: result.url,
-        watermarkedProofStoragePath: result.storagePath,
+        ...(!isBrief ? { watermarkedProofStoragePath: result.storagePath } : {}),
         proofUrl: result.url,
-        activityHistory: updatedHistory,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
       });
+
+      if (isBrief) {
+        await setDoc(
+          doc(db, 'orders', orderId),
+          {
+            watermarkedProofUrl: result.url,
+            watermarkedProofStoragePath: result.storagePath,
+            proofUrl: result.url,
+            orderNumber: order.orderNumber,
+            clientEmail: order.clientEmail,
+            clientName: order.clientName,
+            designName: order.designName,
+            updatedAt: now,
+            lastSyncedBy: 'admin_panel',
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
 
       if (
         previousStoragePath &&
@@ -1310,6 +1496,20 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const emailStage = shouldSendStatusEmail(order.status, nextStatus);
     const clientEmailJsActive = isClientEmailJsConfigured();
+    const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
+    const downloadUnlocked = paymentCleared && (nextStatus === 'Completed' || Boolean(order.acceptedAt));
+    const deliverableSummaries = buildDeliverableSummaries(mergedDeliverables);
+    const safeActivityHistory = isBrief
+      ? sanitizeActivityHistoryForClient(updatedHistory)
+      : updatedHistory;
+
+    const sanitizedDeliverablesForBrief = mergedDeliverables.map(
+      ({ storagePath: _sp, uploadedBy: _ub, ...rest }) => ({
+        ...rest,
+        uploadedBy: 'Press Ready Studio',
+      })
+    );
 
     const payload: Record<string, unknown> = {
       ...(params.proofUrl !== undefined
@@ -1318,21 +1518,19 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ...(params.finalFilesUrl !== undefined
         ? {
             finalFilesUrl:
-              paymentCleared && cleanDirectFinalFilesUrl
+              (!isBrief || downloadUnlocked) && cleanDirectFinalFilesUrl
                 ? cleanDirectFinalFilesUrl
                 : deleteField(),
           }
         : {}),
       watermarkedProofUrl: check.watermarkedProofUrl || deleteField(),
-      watermarkedProofStoragePath:
-        check.watermarkedProofUrl && params.watermarkedProofStoragePath?.trim()
-          ? params.watermarkedProofStoragePath.trim()
-          : deleteField(),
-      finalPrintReadyUrls: paymentCleared ? check.finalPrintReadyUrls : [],
-      deliverables: mergedDeliverables,
+      deliverableSummaries,
+      deliverables: isBrief ? (downloadUnlocked ? sanitizedDeliverablesForBrief : []) : mergedDeliverables,
+      finalPrintReadyUrls: !isBrief || downloadUnlocked ? check.finalPrintReadyUrls : [],
+      downloadUnlocked,
       revisionHistory: nextRevisionHistory,
       status: nextStatus,
-      activityHistory: updatedHistory,
+      activityHistory: safeActivityHistory,
       updatedAt: now,
       lastSyncedBy: 'admin_panel',
       ...(shouldSetReview
@@ -1356,9 +1554,33 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         : {}),
     };
 
-    const targetCol = resolveOrderCollection(orderId);
+    if (!isBrief && check.watermarkedProofUrl && params.watermarkedProofStoragePath?.trim()) {
+      payload.watermarkedProofStoragePath = params.watermarkedProofStoragePath.trim();
+    }
+
     try {
       await updateDoc(doc(db, targetCol, orderId), payload);
+
+      if (isBrief) {
+        // Persist full deliverables and storagePath into private /orders collection without exposing to client
+        await setDoc(
+          doc(db, 'orders', orderId),
+          {
+            deliverables: mergedDeliverables,
+            ...(params.watermarkedProofStoragePath?.trim()
+              ? { watermarkedProofStoragePath: params.watermarkedProofStoragePath.trim() }
+              : {}),
+            status: nextStatus,
+            orderNumber: order.orderNumber,
+            clientEmail: order.clientEmail,
+            clientName: order.clientName,
+            designName: order.designName,
+            updatedAt: now,
+            lastSyncedBy: 'admin_panel',
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
 
       if (shouldSetReview) {
         await createNotification(
@@ -1411,14 +1633,16 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const now = new Date().toISOString();
+    const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
     const updatedRevisions = resolveOpenRevisions(
       order.revisionHistory,
-      adminEmail || 'Admin',
+      isBrief ? 'Studio Admin' : adminEmail || 'Admin',
       resolutionNotes
     );
     const updatedHistory = appendActivityEvent(order.activityHistory, {
       action: 'Revision Completed / Resubmit',
-      details: `Admin ${adminEmail || 'Studio Admin'} resubmitted deliverables for client review.${
+      details: `${isBrief ? 'Studio Admin' : `Admin ${adminEmail || 'Studio Admin'}`} resubmitted deliverables for client review.${
         resolutionNotes ? ` Notes: ${resolutionNotes}` : ''
       }`,
       actorRole: 'admin',
@@ -1428,7 +1652,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const resubmitEmailStage = shouldSendStatusEmail(order.status, 'Delivered');
     const clientEmailJsActive = isClientEmailJsConfigured();
-    const targetCol = resolveOrderCollection(orderId);
     try {
       await updateDoc(doc(db, targetCol, orderId), {
         status: 'Delivered',
@@ -1441,7 +1664,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           createdAt: now,
         },
         revisionHistory: updatedRevisions,
-        activityHistory: updatedHistory,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
         ...(resubmitEmailStage && clientEmailJsActive
@@ -1476,8 +1699,16 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error('Payment must be Paid or Waived before marking client delivery accepted.');
     }
 
-    const now = new Date().toISOString();
     const cleanFeedback = (clientFeedback || '').trim().slice(0, 1000);
+    const apiOutcome = await callPrivilegedOrderApi(
+      `/api/briefs/${encodeURIComponent(orderId)}/accept`,
+      { feedback: cleanFeedback }
+    );
+    if (apiOutcome.handled) {
+      return;
+    }
+
+    const now = new Date().toISOString();
     const updatedHistory = appendActivityEvent(order.activityHistory, {
       eventKey: `delivery_accepted_${orderId}_${now}`,
       action: 'Delivery Accepted by Client',
@@ -1490,12 +1721,13 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
     try {
       await updateDoc(doc(db, targetCol, orderId), {
         status: 'Completed',
         acceptedAt: now,
         clientAcceptanceNotes: cleanFeedback || deleteField(),
-        activityHistory: updatedHistory,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: 'client_action',
       });
@@ -1525,6 +1757,14 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error(check.error);
     }
 
+    const apiOutcome = await callPrivilegedOrderApi(
+      `/api/briefs/${encodeURIComponent(orderId)}/request-revision`,
+      { feedback: check.feedback }
+    );
+    if (apiOutcome.handled) {
+      return;
+    }
+
     const now = new Date().toISOString();
     const roundNumber = (order.revisionHistory?.length || 0) + 1;
     const newEntry: RevisionHistoryEntry = {
@@ -1547,13 +1787,14 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
     try {
       await updateDoc(doc(db, targetCol, orderId), {
         status: 'In Revision',
         revisionNotes: check.feedback,
         revisionRequestedAt: now,
         revisionHistory: nextRevisionHistory,
-        activityHistory: updatedHistory,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: 'client_action',
       });
@@ -1587,16 +1828,42 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
+    const downloadUnlocked =
+      isPaymentCleared(order.paymentStatus) &&
+      (order.status === 'Completed' || Boolean(order.acceptedAt));
+    const sanitizedForBrief = updated.map(({ storagePath: _sp, uploadedBy: _ub, ...rest }) => ({
+      ...rest,
+      uploadedBy: 'Press Ready Studio',
+    }));
     try {
       if (target.storagePath) {
         await deleteOrderStorageFile(target.storagePath);
       }
       await updateDoc(doc(db, targetCol, orderId), {
-        deliverables: updated,
-        activityHistory: updatedHistory,
+        deliverableSummaries: buildDeliverableSummaries(updated),
+        deliverables: isBrief ? (downloadUnlocked ? sanitizedForBrief : []) : updated,
+        downloadUnlocked,
+        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
       });
+
+      if (isBrief) {
+        await setDoc(
+          doc(db, 'orders', orderId),
+          {
+            deliverables: updated,
+            orderNumber: order.orderNumber,
+            clientEmail: order.clientEmail,
+            clientName: order.clientName,
+            designName: order.designName,
+            updatedAt: now,
+            lastSyncedBy: 'admin_panel',
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
     }
@@ -1609,27 +1876,44 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   ) => {
     const order = getOrderOrThrow(orderId);
     const now = new Date().toISOString();
-    const payload: Record<string, unknown> = {
-      updatedAt: now,
-      lastSyncedBy: 'admin_panel',
-    };
-    if (briefInstructions !== undefined) payload.briefInstructions = briefInstructions;
-    if (internalAdminNotes !== undefined) payload.internalAdminNotes = internalAdminNotes;
-
-    const updatedHistory = appendActivityEvent(order.activityHistory, {
-      action: 'Internal Notes Updated',
-      details: `Studio admin updated order notes.`,
-      actorRole: 'admin',
-      actorEmail: adminEmail || undefined,
-      timestamp: now,
-    });
-    payload.activityHistory = updatedHistory;
-
     const targetCol = resolveOrderCollection(orderId);
-    try {
-      await updateDoc(doc(db, targetCol, orderId), payload);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
+    const isBrief = targetCol === 'briefs';
+
+    // 1. Client-facing briefInstructions
+    if (briefInstructions !== undefined) {
+      const briefPayload: Record<string, unknown> = {
+        briefInstructions,
+        updatedAt: now,
+        lastSyncedBy: 'admin_panel',
+      };
+      try {
+        await updateDoc(doc(db, targetCol, orderId), briefPayload);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
+      }
+    }
+
+    // 2. Sensitive internalAdminNotes: NEVER write to client-accessible /briefs collection!
+    if (internalAdminNotes !== undefined) {
+      try {
+        await setDoc(
+          doc(db, 'orders', orderId),
+          {
+            internalAdminNotes,
+            status: order.status,
+            paymentStatus: order.paymentStatus,
+            orderNumber: order.orderNumber,
+            clientEmail: order.clientEmail,
+            clientName: order.clientName,
+            designName: order.designName,
+            updatedAt: now,
+            lastSyncedBy: 'admin_panel',
+          },
+          { merge: true }
+        );
+      } catch (err) {
+        console.warn('Could not persist internal admin notes to /orders:', err);
+      }
     }
   };
 
@@ -1752,6 +2036,10 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (specs.briefInstructions !== undefined) payload.briefInstructions = specs.briefInstructions.trim().slice(0, 4000);
 
     const targetCol = resolveOrderCollection(orderId);
+    const isBrief = targetCol === 'briefs';
+    if (isBrief) {
+      payload.activityHistory = sanitizeActivityHistoryForClient(updatedHistory);
+    }
     try {
       await updateDoc(doc(db, targetCol, orderId), payload);
     } catch (err) {

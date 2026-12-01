@@ -10,6 +10,7 @@ import {
   validateNumberOfRevisions,
   validateQuoteAmount,
 } from '../lib/validation';
+import { parseApiResponse } from '../lib/apiHelper';
 
 interface NewOrderModalProps {
   onClose: () => void;
@@ -87,14 +88,11 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
           status: resolvedStatus,
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as {
+      const data = await parseApiResponse<{
         success?: boolean;
         error?: string;
         sentAt?: string;
-      };
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Email provider dispatch failed.');
-      }
+      }>(res, '/api/briefs/send-invitation', { allowIamUnavailable: false });
       await recordEmailDispatchStatus(orderId, {
         emailSent: true,
         emailSentAt: data.sentAt || new Date().toISOString(),

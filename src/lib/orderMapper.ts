@@ -438,7 +438,6 @@ export function buildNewBriefFirestorePayload({
     action: 'Brief Submitted',
     details: `Order ${orderNumber} created for ${clientName}.`,
     actorRole: 'admin',
-    actorEmail: adminEmail || undefined,
     timestamp: now,
   });
 
@@ -481,7 +480,7 @@ export function buildNewBriefFirestorePayload({
     paymentUrl: cleanPaymentLink,
     paymentInstructions: orderData.paymentInstructions || '',
     paymentStatus: initialPaymentStatus,
-    deliverables: orderData.deliverables || [],
+    deliverables: [],
     deliverableSummaries: [],
     finalPrintReadyUrls: [],
     downloadUnlocked: false,
@@ -491,7 +490,6 @@ export function buildNewBriefFirestorePayload({
     revisionNotes: orderData.revisionNotes || '',
     revisionHistory: [],
     activityHistory: initialHistory,
-    internalAdminNotes: orderData.internalAdminNotes || '',
     createdAt: now,
     submittedAt: now,
     updatedAt: now,
@@ -501,7 +499,7 @@ export function buildNewBriefFirestorePayload({
   if (initialPaymentStatus === 'Pending Payment') {
     const formattedAmount = formatCurrency(quoteCheck.value, currency);
     documentData.paymentRequestedAt = now;
-    documentData.paymentRequestedBy = adminEmail || 'Admin';
+    documentData.paymentRequestedBy = 'Press Ready Studio';
     documentData.clientNotification = {
       type: 'payment_pending',
       title: `Quote ready for ${orderNumber}`,

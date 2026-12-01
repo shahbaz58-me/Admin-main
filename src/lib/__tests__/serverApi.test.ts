@@ -313,6 +313,7 @@ describe('Express Privileged Order API Authorization & Workflow', () => {
     expect(store.briefs.brief_shared_1.paymentUrl).toBe('https://pay.example.com/inv_8001');
 
     // 3. Admin payment verification via /api/briefs/:orderId/verify-payment
+    // Sensitive verification fields must NEVER be written to client-accessible /briefs; stored in private /orders
     const verifyResp = await fetch(`${baseUrl}/api/briefs/brief_shared_1/verify-payment`, {
       method: 'POST',
       headers: { Authorization: 'Bearer admin-token', 'Content-Type': 'application/json' },
@@ -321,13 +322,31 @@ describe('Express Privileged Order API Authorization & Workflow', () => {
     expect(verifyResp.status).toBe(200);
     expect(store.briefs.brief_shared_1.paymentStatus).toBe('Paid');
     expect(store.briefs.brief_shared_1.status).toBe('In Progress');
+    expect(store.briefs.brief_shared_1.paymentVerifiedBy).toBeUndefined();
+    expect(store.briefs.brief_shared_1.paymentReference).toBeUndefined();
+    expect(store.orders.brief_shared_1.paymentVerifiedBy).toBe(PRIMARY_ADMIN_EMAIL);
+    expect(store.orders.brief_shared_1.paymentReference).toBe('CONF-8001');
+
+    // Internal status note must also stay in private /orders and never appear on /briefs
+    const statusResp = await fetch(`${baseUrl}/api/briefs/brief_shared_1/status`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'In Progress', note: 'CONFIDENTIAL INTERNAL COST NOTE' }),
+    });
+    expect(statusResp.status).toBe(200);
+    expect(store.briefs.brief_shared_1.internalAdminNotes).toBeUndefined();
+    expect(JSON.stringify(store.briefs.brief_shared_1.activityHistory)).not.toContain('CONFIDENTIAL INTERNAL COST NOTE');
+    expect(JSON.stringify(store.briefs.brief_shared_1.activityHistory)).not.toContain(PRIMARY_ADMIN_EMAIL);
+    expect(store.orders.brief_shared_1.internalAdminNotes).toBe('CONFIDENTIAL INTERNAL COST NOTE');
 
     // 4. Admin deliver via /api/briefs/:orderId/deliver
+    // Pre-acceptance: raw unwatermarked deliverables & watermarkedProofStoragePath are withheld from /briefs
     const deliverResp = await fetch(`${baseUrl}/api/briefs/brief_shared_1/deliver`, {
       method: 'POST',
       headers: { Authorization: 'Bearer admin-token', 'Content-Type': 'application/json' },
       body: JSON.stringify({
         watermarkedProofUrl: 'https://storage.googleapis.com/round-benefit-5zp2g.firebasestorage.app/briefs/brief_shared_1/proofs/proof_wm.png',
+        watermarkedProofStoragePath: 'briefs/brief_shared_1/proofs/proof_wm.png',
         finalPrintReadyUrls: [
           'https://storage.googleapis.com/round-benefit-5zp2g.firebasestorage.app/briefs/brief_shared_1/deliverables/shared_logo_final.pdf',
         ],
@@ -336,6 +355,13 @@ describe('Express Privileged Order API Authorization & Workflow', () => {
     });
     expect(deliverResp.status).toBe(200);
     expect(store.briefs.brief_shared_1.status).toBe('Delivered');
+    expect(store.briefs.brief_shared_1.downloadUnlocked).toBe(false);
+    expect(store.briefs.brief_shared_1.deliverables).toEqual([]);
+    expect(store.briefs.brief_shared_1.finalPrintReadyUrls).toEqual([]);
+    expect(store.briefs.brief_shared_1.watermarkedProofStoragePath).toBeUndefined();
+    expect((store.briefs.brief_shared_1.deliverableSummaries as unknown[]).length).toBe(2);
+    expect(store.orders.brief_shared_1.watermarkedProofStoragePath).toBe('briefs/brief_shared_1/proofs/proof_wm.png');
+    expect((store.orders.brief_shared_1.deliverables as unknown[]).length).toBe(2);
 
     // 5. Download locked before client acceptance
     const downloadLocked = await fetch(
@@ -344,10 +370,37 @@ describe('Express Privileged Order API Authorization & Workflow', () => {
     );
     expect(downloadLocked.status).toBe(403);
 
-    // 6. Client accepts delivery -> download unlocks with signed URL
-    store.briefs.brief_shared_1.status = 'Completed';
-    store.briefs.brief_shared_1.acceptedAt = new Date().toISOString();
+    // 6. Unauthorized stranger cannot accept delivery; owning client CAN via /api/briefs/:orderId/accept
+    const strangerAccept = await fetch(`${baseUrl}/api/briefs/brief_shared_1/accept`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer stranger-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feedback: 'Unauthorized' }),
+    });
+    expect(strangerAccept.status).toBe(403);
 
+    const clientAccept = await fetch(`${baseUrl}/api/briefs/brief_shared_1/accept`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feedback: 'Approved for press!' }),
+    });
+    expect(clientAccept.status).toBe(200);
+    expect(store.briefs.brief_shared_1.status).toBe('Completed');
+    expect(store.briefs.brief_shared_1.downloadUnlocked).toBe(true);
+    // Even after unlock, private storagePath stays hidden from /briefs while server /download reads /orders
+    const unlockedBriefDeliverables = store.briefs.brief_shared_1.deliverables as Array<Record<string, unknown>>;
+    expect(unlockedBriefDeliverables).toHaveLength(2);
+    expect(unlockedBriefDeliverables[0].storagePath).toBeUndefined();
+    expect(unlockedBriefDeliverables[1].storagePath).toBeUndefined();
+
+    // Duplicate acceptance is rejected (409)
+    const duplicateAccept = await fetch(`${baseUrl}/api/briefs/brief_shared_1/accept`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(duplicateAccept.status).toBe(409);
+
+    // 7. Owning client downloads via /download -> signed URL minted from private /orders storagePath
     const downloadUnlocked = await fetch(
       `${baseUrl}/api/briefs/brief_shared_1/deliverables/deliv_shared_1/download`,
       { headers: { Authorization: 'Bearer client-token' } }
@@ -357,4 +410,119 @@ describe('Express Privileged Order API Authorization & Workflow', () => {
     expect(body.accessMethod).toBe('signed_url');
     expect(body.downloadUrl).toContain('signed.example.com');
   });
+
+  it('validates and authorizes client revision requests and admin revision resubmission', async () => {
+    const { store, firestore } = createMockFirestore({
+      briefs: {
+        brief_rev_1: {
+          orderNumber: 'PRA-9001',
+          clientName: 'Rev Client',
+          clientEmail: 'client@example.com',
+          designName: 'Sleeve Crest',
+          status: 'Delivered',
+          paymentStatus: 'Paid',
+          numberOfRevisions: 1,
+          revisionHistory: [],
+          watermarkedProofUrl: 'https://storage.googleapis.com/round-benefit-5zp2g.firebasestorage.app/briefs/brief_rev_1/proofs/v1.png',
+          deliverables: [],
+          activityHistory: [],
+        },
+      },
+      orders: {
+        brief_rev_1: {
+          deliverables: [
+            {
+              id: 'deliv_rev_1',
+              name: 'sleeve_crest.ai',
+              url: 'https://storage.googleapis.com/round-benefit-5zp2g.firebasestorage.app/briefs/brief_rev_1/deliverables/sleeve_crest.ai',
+              storagePath: 'briefs/brief_rev_1/deliverables/sleeve_crest.ai',
+              version: 1,
+              fileType: 'Vector AI',
+              fileSize: '2.0 MB',
+              uploadedAt: '2026-05-01T10:00:00.000Z',
+            },
+          ],
+        },
+      },
+    });
+
+    const { server, baseUrl } = await startTestServer(firestore, tokens);
+    activeServers.push(server);
+
+    // Stranger cannot request revision
+    const strangerRev = await fetch(`${baseUrl}/api/briefs/brief_rev_1/request-revision`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer stranger-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feedback: 'Change sleeve ink to white.' }),
+    });
+    expect(strangerRev.status).toBe(403);
+
+    // Too-short feedback fails validation
+    const shortRev = await fetch(`${baseUrl}/api/briefs/brief_rev_1/request-revision`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feedback: 'no' }),
+    });
+    expect(shortRev.status).toBe(400);
+
+    // Valid client revision request succeeds
+    const okRev = await fetch(`${baseUrl}/api/briefs/brief_rev_1/request-revision`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feedback: 'Please change sleeve ink to Pantone Warm Red.' }),
+    });
+    expect(okRev.status).toBe(200);
+    expect(store.briefs.brief_rev_1.status).toBe('In Revision');
+    expect((store.briefs.brief_rev_1.revisionHistory as unknown[]).length).toBe(1);
+
+    // Admin resubmits revision -> Delivered, open revision resolved
+    const resubmitResp = await fetch(`${baseUrl}/api/briefs/brief_rev_1/deliver`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        setReadyForReview: true,
+        resolutionNotes: 'Updated sleeve ink to Pantone Warm Red.',
+      }),
+    });
+    expect(resubmitResp.status).toBe(200);
+    expect(store.briefs.brief_rev_1.status).toBe('Delivered');
+    const revs = store.briefs.brief_rev_1.revisionHistory as Array<Record<string, unknown>>;
+    expect(revs[0].status).toBe('resolved');
+
+    // Second revision request is rejected because 1 allowed revision was exhausted
+    const exhaustedRev = await fetch(`${baseUrl}/api/briefs/brief_rev_1/request-revision`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feedback: 'Actually make it navy blue instead.' }),
+    });
+    expect(exhaustedRev.status).toBe(400);
+  });
+
+  it('always returns JSON instead of HTML for unmatched /api routes and malformed JSON bodies', async () => {
+    const { firestore } = createMockFirestore();
+    const { server, baseUrl } = await startTestServer(firestore, tokens);
+    activeServers.push(server);
+
+    const notFoundResp = await fetch(`${baseUrl}/api/orders/does-not-exist/unknown-action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(notFoundResp.status).toBe(404);
+    expect(notFoundResp.headers.get('content-type')).toContain('application/json');
+    const notFoundJson = (await notFoundResp.json()) as { success: boolean; error: string };
+    expect(notFoundJson.success).toBe(false);
+    expect(notFoundJson.error).toContain('API endpoint not found');
+
+    const badJsonResp = await fetch(`${baseUrl}/api/orders/ord_1/quote-update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid-json',
+    });
+    expect(badJsonResp.status).toBe(400);
+    expect(badJsonResp.headers.get('content-type')).toContain('application/json');
+    const badJsonBody = (await badJsonResp.json()) as { success: boolean; error: string };
+    expect(badJsonBody.success).toBe(false);
+  });
 });
+

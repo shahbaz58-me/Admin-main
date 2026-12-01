@@ -11,9 +11,10 @@ import {
   isValidOrderStoragePath,
 } from '../validation';
 import { buildNewBriefFirestorePayload, mapFirestoreDocToOrder } from '../orderMapper';
-import { extractClientBriefFields } from '../../../functions/src/syncMappers';
+import { extractClientBriefFields, normalizeSyncedMessage, sanitizeActivityHistoryForClient } from '../../../functions/src/syncMappers';
 import { buildAdminMessagePayload, mapFirestoreDocToMessage } from '../../hooks/useOrderMessages';
 import { shouldSendStatusEmail } from '../emailjs';
+import { parseApiResponse } from '../apiHelper';
 import { Order } from '../../types';
 
 describe('Press Ready Art Admin Workflow & Security Validation', () => {
@@ -271,7 +272,7 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
     expect(shouldSendStatusEmail('Under Review', 'Payment Pending')).toBeNull();
   });
 
-  it('deserializes chat message snapshots using text, content, message, body, and timestamp variants', () => {
+  it('deserializes and normalizes chat message snapshots across senderUid, text, files, timestamps, and read receipts', () => {
     const textOnlyMsg = mapFirestoreDocToMessage(
       {
         id: 'm_text',
@@ -280,6 +281,8 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
           uid: 'client_uid_1',
           name: 'Jane Doe',
           role: 'client',
+          files: [{ name: 'sleeve.png', url: 'https://example.com/sleeve.png' }],
+          read: true,
           timestamp: { seconds: 1735689600, nanoseconds: 0 },
         }),
       },
@@ -287,11 +290,20 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
       { collection: 'briefs', parentId: 'brief_123' }
     );
     expect(textOnlyMsg.content).toBe('Please check the sleeve print dimensions.');
+    expect(textOnlyMsg.text).toBe('Please check the sleeve print dimensions.');
     expect(textOnlyMsg.senderId).toBe('client_uid_1');
+    expect(textOnlyMsg.senderUid).toBe('client_uid_1');
     expect(textOnlyMsg.senderName).toBe('Jane Doe');
     expect(textOnlyMsg.senderRole).toBe('client');
-    expect(textOnlyMsg.readByAdmin).toBe(false);
+    expect(textOnlyMsg.role).toBe('client');
+    expect(textOnlyMsg.attachments).toHaveLength(1);
+    expect(textOnlyMsg.files).toHaveLength(1);
+    expect(textOnlyMsg.readByAdmin).toBe(true);
+    expect(textOnlyMsg.readByClient).toBe(true);
+    expect(textOnlyMsg.read).toBe(true);
     expect(textOnlyMsg.createdAt).toBe('2025-01-01T00:00:00.000Z');
+    expect(textOnlyMsg.timestamp).toBe('2025-01-01T00:00:00.000Z');
+    expect(textOnlyMsg.sentAt).toBe('2025-01-01T00:00:00.000Z');
     expect(textOnlyMsg._sourceCollection).toBe('briefs');
 
     const adminContentMsg = mapFirestoreDocToMessage(
@@ -308,10 +320,16 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
       'brief_123'
     );
     expect(adminContentMsg.content).toBe('Separations uploaded for review.');
+    expect(adminContentMsg.text).toBe('Separations uploaded for review.');
     expect(adminContentMsg.senderRole).toBe('admin');
+    expect(adminContentMsg.role).toBe('admin');
+    expect(adminContentMsg.senderUid).toBe('admin_1');
     expect(adminContentMsg.readByAdmin).toBe(true);
+    expect(adminContentMsg.readByClient).toBe(false);
+    expect(adminContentMsg.read).toBe(false);
     expect(adminContentMsg.createdAt).toBe('2026-02-01T12:00:00.000Z');
     expect(adminContentMsg.attachments).toHaveLength(1);
+    expect(adminContentMsg.files).toHaveLength(1);
 
     const nestedMsg = mapFirestoreDocToMessage(
       {
@@ -329,9 +347,35 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
     expect(nestedMsg.senderName).toBe('Studio Rep');
     expect(nestedMsg.senderEmail).toBe('rep@studio.com');
     expect(nestedMsg.createdAt).toBe('2026-03-01T08:30:00.000Z');
+    expect(nestedMsg.sentAt).toBe('2026-03-01T08:30:00.000Z');
+
+    const syncedMsg = normalizeSyncedMessage(
+      {
+        senderUid: 'client_99',
+        role: 'client',
+        text: 'Looking great',
+        files: [{ name: 'ref.pdf', url: 'https://example.com/ref.pdf' }],
+        read: false,
+        sentAt: '2026-04-01T09:00:00.000Z',
+      },
+      'brief_123',
+      'client_sync'
+    );
+    expect(syncedMsg).not.toBeNull();
+    expect(syncedMsg!.senderUid).toBe('client_99');
+    expect(syncedMsg!.senderId).toBe('client_99');
+    expect(syncedMsg!.senderRole).toBe('client');
+    expect(syncedMsg!.role).toBe('client');
+    expect(syncedMsg!.content).toBe('Looking great');
+    expect(syncedMsg!.text).toBe('Looking great');
+    expect(syncedMsg!.attachments).toHaveLength(1);
+    expect(syncedMsg!.files).toHaveLength(1);
+    expect(syncedMsg!.readByClient).toBe(true);
+    expect(syncedMsg!.readByAdmin).toBe(false);
+    expect(syncedMsg!.read).toBe(false);
   });
 
-  it('builds + New Brief /briefs payload with lowercase email, matching clientUid, client-website aliases, and accurate payment/review status', () => {
+  it('builds + New Brief /briefs payload with lowercase email, matching clientUid, client-website aliases, and no private admin leakage', () => {
     const fixedNow = '2026-06-01T14:30:00.000Z';
 
     // Case 1: Quoted fee with no link yet -> Payment Pending + Pending Payment + all client aliases
@@ -342,6 +386,7 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
         clientEmail: '  Alex.Rivera@BrandStudio.COM  ',
         designName: '  Vintage Varsity Crest  ',
         briefInstructions: '  6-color simulated process on black fleece.  ',
+        internalAdminNotes: 'PRIVATE ADMIN MARGIN NOTE',
         numberOfItems: 2,
         artworkComplexity: 'Premium',
         turnaroundUrgency: 'Standard (24-48h)',
@@ -397,6 +442,10 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
     expect(doc.updatedAt).toBe(fixedNow);
     expect(doc.downloadUnlocked).toBe(false);
     expect(doc.deliverableSummaries).toEqual([]);
+    expect(doc.internalAdminNotes).toBeUndefined();
+    expect(doc.deliverables).toEqual([]);
+    expect(doc.paymentRequestedBy).toBe('Press Ready Studio');
+    expect(JSON.stringify(doc.activityHistory)).not.toContain('txrespect6@gmail.com');
 
     // Round-trip through Admin mapper and Client Brief extractor
     const adminMapped = mapFirestoreDocToOrder({ id: 'brief_new_1', data: () => doc });
@@ -441,7 +490,7 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
     expect(unquotedResult.documentData.paymentRequestedAt).toBeUndefined();
   });
 
-  it('includes trimmed lowercase clientEmail in admin chat message documents for direct subcollection security rules', () => {
+  it('includes normalized fields and trimmed lowercase clientEmail in admin chat message documents', () => {
     const fixedNow = '2026-11-29T10:30:00.000Z';
     const payload = buildAdminMessagePayload({
       senderId: 'admin_uid_1',
@@ -449,17 +498,26 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
       senderEmail: '  TxRespect6@GMAIL.com ',
       clientEmail: '  Client.Buyer@ExampleShop.COM ',
       content: '  Proof is ready for your review!  ',
+      attachments: [{ name: 'proof.png', url: 'https://example.com/proof.png' }],
       now: fixedNow,
     });
 
     expect(payload.clientEmail).toBe('client.buyer@exampleshop.com');
     expect(payload.senderEmail).toBe('txrespect6@gmail.com');
     expect(payload.senderRole).toBe('admin');
+    expect(payload.role).toBe('admin');
     expect(payload.senderId).toBe('admin_uid_1');
+    expect(payload.senderUid).toBe('admin_uid_1');
     expect(payload.content).toBe('Proof is ready for your review!');
+    expect(payload.text).toBe('Proof is ready for your review!');
+    expect(payload.attachments).toHaveLength(1);
+    expect(payload.files).toHaveLength(1);
     expect(payload.readByAdmin).toBe(true);
     expect(payload.readByClient).toBe(false);
+    expect(payload.read).toBe(false);
     expect(payload.createdAt).toBe(fixedNow);
+    expect(payload.timestamp).toBe(fixedNow);
+    expect(payload.sentAt).toBe(fixedNow);
 
     const mapped = mapFirestoreDocToMessage(
       { id: 'msg_1', data: () => payload as unknown as Record<string, unknown> },
@@ -467,5 +525,89 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
     );
     expect(mapped.clientEmail).toBe('client.buyer@exampleshop.com');
     expect(mapped.senderRole).toBe('admin');
+    expect(mapped.senderUid).toBe('admin_uid_1');
+    expect(mapped.text).toBe('Proof is ready for your review!');
+  });
+
+  it('sanitizes internal activity logs and strips admin emails before publishing to /briefs', () => {
+    const sanitized = sanitizeActivityHistoryForClient([
+      {
+        id: '1',
+        eventKey: 'internal_notes_1',
+        action: 'Internal Notes Updated',
+        details: 'Secret margin is 60%',
+        actorRole: 'admin',
+        actorEmail: 'txrespect6@gmail.com',
+        timestamp: '2026-06-01T10:00:00.000Z',
+      },
+      {
+        id: '2',
+        action: 'Payment Manually Verified',
+        details: 'Admin txrespect6@gmail.com verified $120 received.',
+        actorRole: 'admin',
+        actorEmail: 'txrespect6@gmail.com',
+        timestamp: '2026-06-01T11:00:00.000Z',
+      },
+      {
+        id: '3',
+        action: 'Brief Submitted',
+        details: 'Submitted by buyer@shop.com',
+        actorRole: 'client',
+        actorEmail: 'buyer@shop.com',
+        timestamp: '2026-06-01T09:00:00.000Z',
+      },
+    ]) as Array<Record<string, unknown>>;
+
+    expect(sanitized).toHaveLength(2);
+    expect(sanitized[0].action).toBe('Payment Manually Verified');
+    expect(sanitized[0].actorEmail).toBeUndefined();
+    expect(sanitized[0].details).toBe('Admin Studio Admin verified $120 received.');
+    expect(sanitized[1].actorEmail).toBe('buyer@shop.com');
+  });
+
+  it('fails visibly in parseApiResponse when receiving HTML, malformed JSON, non-object JSON, or unconfirmed success', async () => {
+    const htmlResp = new Response('<!DOCTYPE html><html><body>SPA</body></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    });
+    await expect(parseApiResponse(htmlResp, '/api/test')).rejects.toThrow(/Received HTML response/);
+
+    const malformedResp = new Response('{not valid json', {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+    await expect(parseApiResponse(malformedResp, '/api/test')).rejects.toThrow(/Malformed JSON/);
+
+    const arrayResp = new Response('[1,2,3]', {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+    await expect(parseApiResponse(arrayResp, '/api/test')).rejects.toThrow(/Expected a JSON object/);
+
+    const unconfirmedResp = new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+    await expect(parseApiResponse(unconfirmedResp, '/api/test')).rejects.toThrow(
+      /Unconfirmed success response/
+    );
+
+    const failedResp = new Response(JSON.stringify({ success: false, error: 'Blocked by policy' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+    await expect(parseApiResponse(failedResp, '/api/test')).rejects.toThrow('Blocked by policy');
+
+    const iam503Resp = new Response(
+      JSON.stringify({ success: false, code: 'SERVER_IAM_NOT_CONFIGURED' }),
+      { status: 503, headers: { 'content-type': 'application/json' } }
+    );
+    await expect(
+      parseApiResponse(iam503Resp.clone(), '/api/test', { allowIamUnavailable: true })
+    ).resolves.toMatchObject({ code: 'SERVER_IAM_NOT_CONFIGURED' });
+    await expect(
+      parseApiResponse(iam503Resp, '/api/test', { allowIamUnavailable: false })
+    ).rejects.toThrow(/HTTP 503/);
   });
 });
+

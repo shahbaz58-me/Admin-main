@@ -156,15 +156,22 @@ export interface Message {
   id: string;
   orderId: string;
   senderId: string;
+  senderUid?: string;
   senderName: string;
   senderRole: 'admin' | 'client';
+  role?: 'admin' | 'client';
   senderEmail: string;
   clientEmail?: string;
   content: string;
+  text?: string;
   attachments?: { name: string; url: string; size?: string; storagePath?: string }[];
+  files?: { name: string; url: string; size?: string; storagePath?: string }[];
   readByAdmin: boolean;
   readByClient: boolean;
+  read?: boolean;
   createdAt: string;
+  timestamp?: string;
+  sentAt?: string;
 }
 
 export interface NotificationItem {
