@@ -31,23 +31,18 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<{
-    uid: string;
-    email: string | null;
-    emailVerified: boolean;
-    displayName?: string;
-    photoURL?: string;
-  } | null>(null);
+  const [user, setUser] = useState<AuthContextType['user']>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [isAdmin, setIsAdmin] = useState<boolean>(false);
   const [adminRole, setAdminRole] = useState<'superadmin' | 'admin' | 'designer' | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const verifyAdminSession = async (sessionUser: any) => {
-    if (!sessionUser || !sessionUser.email) {
+    if (!sessionUser?.email || !supabase) {
       setUser(null);
       setIsAdmin(false);
       setAdminRole(null);
+      setAuthError(!supabase ? 'Supabase client not initialized.' : null);
       setLoading(false);
       return;
     }
@@ -57,38 +52,32 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser({
       uid: sessionUser.id,
       email: sessionUser.email,
-      emailVerified: true,
+      emailVerified: Boolean(sessionUser.email_confirmed_at),
       displayName: meta.full_name || meta.name || sessionUser.email.split('@')[0],
       photoURL: meta.avatar_url || meta.picture || '',
     });
     setAuthError(null);
 
-    if (!supabase) {
-      setAuthError('Supabase client not initialized.');
-      setLoading(false);
-      return;
-    }
-
     try {
-      // 1. Check database-side is_admin() function
-      const { data: isAdminRpc, error: rpcError } = await supabase.rpc('is_admin');
-      if (!rpcError && isAdminRpc === true) {
-        setIsAdmin(true);
-        setAdminRole('superadmin');
-        setLoading(false);
-        return;
-      }
-
-      // 2. Check public.admins table directly by email or user id
+      // admins uses user_id (not id) in the established project schema.
       const { data: adminRecord, error: adminError } = await supabase
         .from('admins' as any)
-        .select('*')
-        .or(`id.eq.${sessionUser.id},email.eq.${normalizedUserEmail}`)
+        .select('user_id,email,role')
+        .or(`user_id.eq.${sessionUser.id},email.eq.${normalizedUserEmail}`)
         .maybeSingle();
 
       if (!adminError && adminRecord) {
         setIsAdmin(true);
         setAdminRole((adminRecord as any).role || 'admin');
+        setLoading(false);
+        return;
+      }
+
+      // Fallback to the database authorization function; do not assume superadmin role.
+      const { data: isAdminRpc, error: rpcError } = await supabase.rpc('is_admin');
+      if (!rpcError && isAdminRpc === true) {
+        setIsAdmin(true);
+        setAdminRole('admin');
       } else {
         setIsAdmin(false);
         setAdminRole(null);
@@ -112,8 +101,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     let mounted = true;
-
-    // Get initial session
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (!mounted) return;
       if (session?.user) {
@@ -126,7 +113,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     });
 
-    // Listen to auth state changes
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, session) => {
@@ -138,6 +124,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUser(null);
         setIsAdmin(false);
         setAdminRole(null);
+        setAuthError(null);
         setLoading(false);
       }
     });
@@ -158,9 +145,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
-        options: {
-          redirectTo: window.location.origin,
-        },
+        options: { redirectTo: window.location.origin },
       });
       if (error) throw error;
     } catch (err: unknown) {
@@ -177,6 +162,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(null);
       setIsAdmin(false);
       setAdminRole(null);
+      setAuthError(null);
     } catch (err: unknown) {
       console.error('Sign out failed:', err);
     }
