@@ -1,4 +1,5 @@
-import { Order, OrderStatus, PaymentStatus } from '../types';
+import { Order, OrderStatus, PaymentStatus, ReferenceFile } from '../types';
+import type { AdminBriefRow } from './supabaseWorkflow';
 import {
   appendActivityEvent,
   formatCurrency,
@@ -9,6 +10,7 @@ import {
   normalizeArtworkComplexity,
   normalizeCurrency,
   normalizeOrderStatus,
+  normalizePaymentStatus,
   parseNumberOfItems,
   validateBriefSpecsInput,
   validateNumberOfRevisions,
@@ -51,6 +53,318 @@ export function parseIsoTimestamp(value: unknown, fallback?: string): string {
   return fallback || new Date().toISOString();
 }
 
+export function mapReferenceFiles(
+  rawFilesInput: unknown
+): ReferenceFile[] {
+  if (!Array.isArray(rawFilesInput)) return [];
+
+  return rawFilesInput
+    .map((item: unknown, idx: number): ReferenceFile | null => {
+      if (typeof item === 'string' && item.trim()) {
+        const url = item.trim();
+        const tail = url.split('?')[0].split('/').pop() || `reference_${idx + 1}`;
+        return {
+          id: `ref_${idx + 1}`,
+          name: decodeURIComponent(tail).slice(0, 128) || `reference_${idx + 1}`,
+          url,
+          fileType: 'Reference File',
+          fileSize: '',
+        };
+      }
+      if (item && typeof item === 'object') {
+        const f = item as Record<string, unknown>;
+        const url =
+          typeof f.url === 'string'
+            ? f.url
+            : typeof f.downloadUrl === 'string'
+            ? f.downloadUrl
+            : typeof f.fileUrl === 'string'
+            ? f.fileUrl
+            : '';
+        const storagePath =
+          typeof f.storagePath === 'string' && f.storagePath.trim()
+            ? f.storagePath.trim()
+            : typeof f.storage_path === 'string' && f.storage_path.trim()
+            ? f.storage_path.trim()
+            : undefined;
+        if (!url.trim() && !storagePath) return null;
+        const name =
+          typeof f.name === 'string'
+            ? f.name
+            : typeof f.fileName === 'string'
+            ? f.fileName
+            : typeof f.title === 'string'
+            ? f.title
+            : `reference_${idx + 1}`;
+        return {
+          id: typeof f.id === 'string' && f.id.trim() ? f.id : `ref_${idx + 1}`,
+          name,
+          url: url.trim(),
+          ...(storagePath ? { storagePath } : {}),
+          fileType:
+            typeof f.fileType === 'string'
+              ? f.fileType
+              : typeof f.contentType === 'string'
+              ? f.contentType
+              : 'Reference File',
+          fileSize: typeof f.fileSize === 'string' ? f.fileSize : '',
+        };
+      }
+      return null;
+    })
+    .filter((f): f is ReferenceFile => f !== null);
+}
+
+function readFirstNonEmptyString(
+  record: Record<string, unknown>,
+  keys: string[]
+): string {
+  for (const key of keys) {
+    const val = record[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
+function readOptionalFiniteNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+export function mapSupabaseBriefToOrder(row: AdminBriefRow): Order {
+  const briefData =
+    row.brief_data && typeof row.brief_data === 'object' && !Array.isArray(row.brief_data)
+      ? (row.brief_data as Record<string, unknown>)
+      : {};
+
+  const createdAt = parseIsoTimestamp(row.created_at ?? briefData.createdAt);
+  const updatedAt = parseIsoTimestamp(row.updated_at ?? briefData.updatedAt, createdAt);
+
+  const rawFilesInput = Array.isArray(briefData.referenceFiles)
+    ? briefData.referenceFiles
+    : Array.isArray(briefData.files)
+    ? briefData.files
+    : Array.isArray(briefData.attachments)
+    ? briefData.attachments
+    : Array.isArray(briefData.reference_files)
+    ? briefData.reference_files
+    : [];
+  const referenceFiles = mapReferenceFiles(rawFilesInput);
+
+  const clientAcceptanceNotes =
+    readFirstNonEmptyString(briefData, [
+      'clientAcceptanceNotes',
+      'clientFeedback',
+      'client_acceptance_notes',
+      'client_feedback',
+    ]) || undefined;
+
+  const clientPaymentConfirmedAtRaw =
+    briefData.clientPaymentConfirmedAt ??
+    briefData.paymentClaimedAt ??
+    briefData.client_payment_confirmed_at;
+
+  const proofReadyAtRaw = briefData.proofReadyAt ?? briefData.proof_ready_at;
+  const reviewRecordedAtRaw = briefData.reviewRecordedAt ?? briefData.review_recorded_at;
+  const revisionRequestedAtRaw =
+    briefData.revisionRequestedAt ?? briefData.revision_requested_at;
+  const paymentRequestedAtRaw =
+    briefData.paymentRequestedAt ?? briefData.payment_requested_at;
+
+  const quoteAmount =
+    readOptionalFiniteNumber(row.quote_amount) ??
+    readOptionalFiniteNumber(briefData.quoteAmount) ??
+    readOptionalFiniteNumber(briefData.amount) ??
+    0;
+
+  const numberOfRevisions =
+    readOptionalFiniteNumber(row.number_of_revisions) ??
+    readOptionalFiniteNumber(briefData.numberOfRevisions) ??
+    readOptionalFiniteNumber(briefData.revisionsIncluded);
+
+  const finalPrintReadyUrls = Array.isArray(briefData.finalPrintReadyUrls)
+    ? briefData.finalPrintReadyUrls.filter(
+        (u: unknown): u is string => typeof u === 'string' && Boolean(u.trim())
+      )
+    : undefined;
+
+  const reviewNotes =
+    readFirstNonEmptyString(briefData, ['reviewNotes', 'clientReviewUpdate', 'review_notes']) || '';
+
+  return {
+    id: row.id,
+    orderNumber:
+      row.order_number?.trim() ||
+      readFirstNonEmptyString(briefData, ['orderNumber', 'briefNumber', 'order_number']) ||
+      `PRA-${row.id.substring(0, 4).toUpperCase()}`,
+    clientName:
+      row.client_name?.trim() ||
+      readFirstNonEmptyString(briefData, ['clientName', 'name', 'client_name']) ||
+      'Anonymous Client',
+    clientEmail:
+      row.client_email?.trim() ||
+      readFirstNonEmptyString(briefData, ['clientEmail', 'email', 'client_email']) ||
+      '',
+    clientCompany: readFirstNonEmptyString(briefData, [
+      'clientCompany',
+      'company',
+      'client_company',
+    ]),
+    clientPhone: readFirstNonEmptyString(briefData, ['clientPhone', 'phone', 'client_phone']),
+    designName:
+      readFirstNonEmptyString(briefData, [
+        'designName',
+        'artworkTitle',
+        'projectTitle',
+        'title',
+        'design_name',
+      ]) || 'Untitled Artwork',
+    serviceType: readFirstNonEmptyString(briefData, ['serviceType', 'service', 'service_type']),
+    printMethod: readFirstNonEmptyString(briefData, ['printMethod', 'method', 'print_method']),
+    dimensions: readFirstNonEmptyString(briefData, ['dimensions', 'size']),
+    colorRequirements: readFirstNonEmptyString(briefData, [
+      'colorRequirements',
+      'colors',
+      'color_requirements',
+    ]),
+    garmentType: readFirstNonEmptyString(briefData, [
+      'garmentType',
+      'garment',
+      'substrate',
+      'garment_type',
+    ]),
+    turnaroundUrgency:
+      row.delivery_time?.trim() ||
+      readFirstNonEmptyString(briefData, [
+        'turnaroundUrgency',
+        'turnaround',
+        'deliveryTime',
+        'delivery_time',
+      ]) ||
+      '',
+    numberOfItems: parseNumberOfItems(
+      briefData.numberOfItems ??
+        briefData.itemCount ??
+        briefData.itemsCount ??
+        briefData.number_of_items
+    ),
+    artworkComplexity: normalizeArtworkComplexity(
+      briefData.artworkComplexity ??
+        briefData.complexityLevel ??
+        briefData.complexity ??
+        briefData.artwork_complexity
+    ),
+    numberOfRevisions,
+    deliveryRevisionsUnlocked:
+      typeof briefData.deliveryRevisionsUnlocked === 'boolean'
+        ? briefData.deliveryRevisionsUnlocked
+        : false,
+    sourceBriefId:
+      readFirstNonEmptyString(briefData, ['sourceBriefId', 'source_brief_id']) || row.id,
+    clientUid:
+      row.client_id?.trim() ||
+      readFirstNonEmptyString(briefData, ['clientUid', 'userId', 'client_id']) ||
+      undefined,
+    briefInstructions: readFirstNonEmptyString(briefData, [
+      'briefInstructions',
+      'instructions',
+      'description',
+      'notes',
+      'brief_instructions',
+    ]),
+    emailSent: typeof briefData.emailSent === 'boolean' ? briefData.emailSent : undefined,
+    emailSentAt: briefData.emailSentAt ? parseIsoTimestamp(briefData.emailSentAt, '') : undefined,
+    emailDeliveryError:
+      readFirstNonEmptyString(briefData, ['emailDeliveryError']) || undefined,
+    lastStatusEmailStage:
+      readFirstNonEmptyString(briefData, ['lastStatusEmailStage']) || undefined,
+    lastStatusEmailProvider:
+      readFirstNonEmptyString(briefData, ['lastStatusEmailProvider']) || undefined,
+    lastStatusEmailSentAt: briefData.lastStatusEmailSentAt
+      ? parseIsoTimestamp(briefData.lastStatusEmailSentAt, '')
+      : undefined,
+    lastStatusEmailError:
+      readFirstNonEmptyString(briefData, ['lastStatusEmailError']) || undefined,
+    referenceFiles,
+    status: normalizeOrderStatus(row.status),
+    quoteAmount,
+    currency: normalizeCurrency(row.currency),
+    quoteBreakdown: readFirstNonEmptyString(briefData, ['quoteBreakdown', 'quote_breakdown']),
+    paymentLink:
+      row.payment_link?.trim() ||
+      readFirstNonEmptyString(briefData, ['paymentLink', 'paymentUrl', 'payment_link']) ||
+      '',
+    paymentInstructions:
+      row.payment_instructions?.trim() ||
+      readFirstNonEmptyString(briefData, ['paymentInstructions', 'payment_instructions']) ||
+      '',
+    paymentStatus: normalizePaymentStatus(row.payment_status),
+    paymentRequestedAt: paymentRequestedAtRaw
+      ? parseIsoTimestamp(paymentRequestedAtRaw, '')
+      : undefined,
+    paymentRequestedBy:
+      readFirstNonEmptyString(briefData, ['paymentRequestedBy', 'payment_requested_by']) ||
+      undefined,
+    paymentVerifiedAt: row.payment_verified_at
+      ? parseIsoTimestamp(row.payment_verified_at, '')
+      : undefined,
+    paymentVerifiedBy: row.payment_verified_by?.trim() || undefined,
+    paymentReference:
+      readFirstNonEmptyString(briefData, ['paymentReference', 'payment_reference']) || undefined,
+    clientPaymentConfirmedAt: clientPaymentConfirmedAtRaw
+      ? parseIsoTimestamp(clientPaymentConfirmedAtRaw, '')
+      : undefined,
+    clientPaymentReference: row.client_payment_reference?.trim() || undefined,
+    deliverables: Array.isArray(briefData.deliverables) ? briefData.deliverables : [],
+    deliverableSummaries: Array.isArray(briefData.deliverableSummaries)
+      ? briefData.deliverableSummaries
+      : undefined,
+    proofUrl: readFirstNonEmptyString(briefData, ['proofUrl', 'proof_url']) || undefined,
+    finalFilesUrl:
+      readFirstNonEmptyString(briefData, ['finalFilesUrl', 'final_files_url']) || undefined,
+    watermarkedProofUrl:
+      readFirstNonEmptyString(briefData, ['watermarkedProofUrl', 'watermarked_proof_url']) ||
+      undefined,
+    watermarkedProofStoragePath:
+      readFirstNonEmptyString(briefData, [
+        'watermarkedProofStoragePath',
+        'watermarked_proof_storage_path',
+      ]) || undefined,
+    finalPrintReadyUrls,
+    proofReadyAt: proofReadyAtRaw ? parseIsoTimestamp(proofReadyAtRaw, '') : undefined,
+    reviewNotes,
+    clientReviewUpdate: reviewNotes,
+    reviewRecordedAt: reviewRecordedAtRaw
+      ? parseIsoTimestamp(reviewRecordedAtRaw, '')
+      : undefined,
+    reviewRecordedBy:
+      readFirstNonEmptyString(briefData, ['reviewRecordedBy', 'review_recorded_by']) || undefined,
+    revisionNotes:
+      row.revision_note?.trim() ||
+      readFirstNonEmptyString(briefData, ['revisionNotes', 'revision_note']) ||
+      '',
+    revisionRequestedAt: revisionRequestedAtRaw
+      ? parseIsoTimestamp(revisionRequestedAtRaw, '')
+      : undefined,
+    revisionHistory: Array.isArray(briefData.revisionHistory) ? briefData.revisionHistory : [],
+    activityHistory: Array.isArray(briefData.activityHistory) ? briefData.activityHistory : [],
+    acceptedAt: row.accepted_at ? parseIsoTimestamp(row.accepted_at, '') : undefined,
+    clientAcceptanceNotes,
+    clientFeedback: clientAcceptanceNotes,
+    internalAdminNotes:
+      row.admin_notes ??
+      readFirstNonEmptyString(briefData, ['internalAdminNotes', 'admin_notes']),
+    createdAt,
+    updatedAt,
+  };
+}
+
 export function mapFirestoreDocToOrder(docSnap: {
   id: string;
   data: () => Record<string, unknown>;
@@ -66,56 +380,7 @@ export function mapFirestoreDocToOrder(docSnap: {
     : Array.isArray(data.attachments)
     ? data.attachments
     : [];
-  const rawFiles = rawFilesInput
-    .map((item: unknown, idx: number) => {
-      if (typeof item === 'string' && item.trim()) {
-        const url = item.trim();
-        const tail = url.split('?')[0].split('/').pop() || `reference_${idx + 1}`;
-        return {
-          id: `ref_${idx + 1}`,
-          name: decodeURIComponent(tail).slice(0, 128) || `reference_${idx + 1}`,
-          url,
-          fileType: 'Reference File',
-          fileSize: '',
-          uploadedAt: createdAt,
-        };
-      }
-      if (item && typeof item === 'object') {
-        const f = item as Record<string, unknown>;
-        const url =
-          typeof f.url === 'string'
-            ? f.url
-            : typeof f.downloadUrl === 'string'
-            ? f.downloadUrl
-            : typeof f.fileUrl === 'string'
-            ? f.fileUrl
-            : '';
-        if (!url.trim()) return null;
-        const name =
-          typeof f.name === 'string'
-            ? f.name
-            : typeof f.fileName === 'string'
-            ? f.fileName
-            : typeof f.title === 'string'
-            ? f.title
-            : `reference_${idx + 1}`;
-        return {
-          id: typeof f.id === 'string' && f.id.trim() ? f.id : `ref_${idx + 1}`,
-          name,
-          url: url.trim(),
-          fileType:
-            typeof f.fileType === 'string'
-              ? f.fileType
-              : typeof f.contentType === 'string'
-              ? f.contentType
-              : 'Reference File',
-          fileSize: typeof f.fileSize === 'string' ? f.fileSize : '',
-          uploadedAt: f.uploadedAt ? parseIsoTimestamp(f.uploadedAt, createdAt) : createdAt,
-        };
-      }
-      return null;
-    })
-    .filter((f): f is NonNullable<typeof f> => f !== null);
+  const rawFiles = mapReferenceFiles(rawFilesInput);
 
   const clientAcceptanceNotes =
     typeof data.clientAcceptanceNotes === 'string' && data.clientAcceptanceNotes.trim()
