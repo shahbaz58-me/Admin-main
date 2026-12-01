@@ -16,6 +16,16 @@ export async function adminSetBriefStatus(id: string, status: string, adminNotes
   if (error) throw error;
   return data;
 }
+export async function adminSendPaymentRequest(input: { briefId: string; amount: number; currency: string; paymentLink: string; paymentInstructions: string; quoteBreakdown: string; reviewNotes: string; deliveryTime: string | null; numberOfRevisions: number | null }) {
+  const { data, error } = await requireSupabase().rpc('admin_send_payment_request', {
+    p_brief_id: input.briefId, p_amount: input.amount, p_currency: input.currency,
+    p_payment_link: input.paymentLink, p_payment_instructions: input.paymentInstructions,
+    p_quote_breakdown: input.quoteBreakdown, p_review_notes: input.reviewNotes,
+    p_delivery_time: input.deliveryTime, p_number_of_revisions: input.numberOfRevisions
+  });
+  if (error) throw error;
+  return data;
+}
 export async function adminVerifyPaymentProof(proofId: string, decision: 'approved' | 'rejected') {
   const { data, error } = await requireSupabase().rpc('admin_review_payment_proof', { p_proof_id: proofId, p_decision: decision });
   if (error) throw error;
