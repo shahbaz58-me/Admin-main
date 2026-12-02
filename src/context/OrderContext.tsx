@@ -922,6 +922,23 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
 
+    const databasePaymentStatus: Record<PaymentStatus, string> = {
+      Unquoted: 'unpaid',
+      'Quote Sent': 'pending',
+      'Pending Payment': 'pending',
+      Paid: 'verified',
+      Waived: 'waived',
+      Refunded: 'refunded',
+    };
+    const canonicalStatus = databasePaymentStatus[paymentStatus];
+    if (!canonicalStatus) {
+      throw new Error('Unsupported payment status.');
+    }
+    if (order.status !== 'Under Review' && order.status !== 'Payment Pending'
+        && (canonicalStatus === 'unpaid' || canonicalStatus === 'pending' || canonicalStatus === 'rejected' || canonicalStatus === 'refunded')) {
+      throw new Error('Payment cannot be downgraded after production has started.');
+    }
+
     const now = new Date().toISOString();
     const updatedHistory = appendActivityEvent(order.activityHistory, {
       action: 'Payment Status Updated',
@@ -932,7 +949,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     await updateSupabaseBrief(orderId, {
-      columns: { payment_status: paymentStatus },
+      columns: { payment_status: canonicalStatus },
       briefDataPatch: {
         paymentStatus,
         activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
