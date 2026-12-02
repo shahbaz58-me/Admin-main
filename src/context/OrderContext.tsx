@@ -3,8 +3,9 @@ import { requireSupabase, supabase } from '../lib/supabase';
 import type { Json, TablesUpdate } from '../lib/supabase.types';
 import {
   STORAGE_BUCKET_DELIVERABLES,
+  createPrivateDownloadUrl,
   removePrivateFile,
-  uploadOrderStorageFile,
+  uploadOrderStorageObject,
 } from '../lib/supabaseStorage';
 import {
   isClientEmailJsConfigured,
@@ -50,7 +51,7 @@ import {
   mapSupabaseBriefRowsToOrders,
   subscribeSupabaseOrderList,
 } from '../lib/supabaseOrderList';
-import { adminListBriefs, adminSetBriefStatus } from '../lib/supabaseWorkflow';
+import { adminListBriefs, adminPublishDelivery, adminSetBriefStatus } from '../lib/supabaseWorkflow';
 import { buildDeliverableSummaries, sanitizeActivityHistoryForClient } from '../lib/syncMappers';
 import { useAuth } from './AuthContext';
 import { useNotifications } from './NotificationContext';
@@ -948,55 +949,15 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error(transitionCheck.error);
     }
 
-    if (status === 'In Progress') {
-      try {
-        await adminSetBriefStatus(orderId, 'Order In Progress', note);
-        await refreshSupabaseOrders();
-        await createNotification(
-          'status_change',
-          `Order ${order.orderNumber} updated to ${status}`,
-          `Status changed from ${order.status} to ${status}.`,
-          orderId,
-          order.orderNumber,
-          `status_${status}_${new Date().toISOString()}`
-        );
-        return;
-      } catch {
-        // Fallback to direct brief update if admin_start_order RPC preconditions differ
-      }
-    }
+    // Route every status transition through the database workflow RPC.
+    // The database maps UI labels to canonical brief statuses and enforces
+    // payment verification and client acceptance independently of the UI.
+    const rpcStatus =
+      status === 'Under Review' ? 'Brief Reviewed' : status;
+    await adminSetBriefStatus(orderId, rpcStatus, note);
+    await refreshSupabaseOrders();
 
     const now = new Date().toISOString();
-    const updatedHistory = appendActivityEvent(order.activityHistory, {
-      action: `Status Changed to ${status}`,
-      details: `Order moved from ${order.status} to ${status}.${note ? ` Note: ${note}` : ''}`,
-      actorRole: 'admin',
-      actorEmail: adminEmail || undefined,
-      timestamp: now,
-    });
-
-    const targetEmailStage = shouldSendStatusEmail(order.status, status);
-    const clientEmailJsActive = isClientEmailJsConfigured();
-
-    await updateSupabaseBrief(orderId, {
-      columns: {
-        status,
-        ...(note !== undefined ? { admin_notes: note } : {}),
-      },
-      briefDataPatch: {
-        status,
-        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
-        updatedAt: now,
-        lastSyncedBy: 'admin_panel',
-        ...(targetEmailStage && clientEmailJsActive
-          ? {
-              statusEmailHandledBy: 'admin_panel',
-              lastStatusEmailStage: targetEmailStage,
-            }
-          : {}),
-      },
-    });
-
     await createNotification(
       'status_change',
       `Order ${order.orderNumber} updated to ${status}`,
@@ -1023,47 +984,66 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (uploadCheck.valid === false) {
       throw new Error(uploadCheck.error);
     }
+    if (!isPaymentCleared(order.paymentStatus)) {
+      throw new Error('Payment must be verified or waived before publishing deliverables.');
+    }
 
-    const baseVersion = options.version || (order.deliverables?.length || 0) + 1;
+    const shouldResubmit = Boolean(options.resubmitRevision) && order.status === 'In Revision';
+    const publishForReview =
+      options.markAsDelivered !== false &&
+      (order.status === 'In Progress' || order.status === 'Delivered' || shouldResubmit);
     const uploadedDeliverables: DeliverableFile[] = [];
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
-      const result = await uploadOrderStorageFile(
+      const uploaded = await uploadOrderStorageObject(
         orderId,
         'deliverables',
         file,
-        (pct) => {
-          if (onProgress) onProgress(i, pct);
-        },
+        (pct) => onProgress?.(i, pct),
         STORAGE_BUCKET_DELIVERABLES
       );
 
-      uploadedDeliverables.push({
-        id: `deliv_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+      const published = await adminPublishDelivery({
+        briefId: orderId,
         name: file.name,
-        url: result.url,
-        storagePath: result.storagePath,
-        version: baseVersion,
-        fileType: options.fileTypeLabel || file.type || 'Production File',
-        fileSize: formatFileSize(result.sizeBytes),
-        uploadedAt: new Date().toISOString(),
+        storagePath: uploaded.storagePath,
+        contentType: file.type || 'application/octet-stream',
+        sizeBytes: uploaded.sizeBytes,
+        isPreview: false,
+        notes: (options.notes || '').trim() || null,
+        idempotencyKey: `admin-upload:${orderId}:${uploaded.storagePath}`,
+        publishForReview,
+      }) as {
+        id: string;
+        name: string;
+        storage_path: string;
+        content_type: string;
+        size_bytes: number;
+        version: number;
+        created_at: string;
+        notes: string | null;
+      };
+
+      uploadedDeliverables.push({
+        id: published.id,
+        name: published.name,
+        // Never persist a bearer signed URL in brief_data. The Client Panel
+        // requests a fresh, short-lived URL only after the server-side gates pass.
+        url: '',
+        storagePath: published.storage_path,
+        version: published.version,
+        fileType: options.fileTypeLabel || published.content_type || 'Production File',
+        fileSize: formatFileSize(published.size_bytes),
+        uploadedAt: published.created_at || new Date().toISOString(),
         uploadedBy: adminEmail || 'Admin',
-        notes: (options.notes || '').trim(),
+        notes: published.notes || (options.notes || '').trim(),
       });
     }
 
     const now = new Date().toISOString();
     const mergedDeliverables = appendDeliverablesUnique(order.deliverables, uploadedDeliverables);
-    const shouldResubmit = Boolean(options.resubmitRevision) && order.status === 'In Revision';
-    const shouldDeliver =
-      options.markAsDelivered !== false &&
-      isPaymentCleared(order.paymentStatus) &&
-      (order.status === 'In Progress' || shouldResubmit);
-
-    const nextStatus: OrderStatus = shouldDeliver ? 'Delivered' : order.status;
-    const downloadUnlocked =
-      isPaymentCleared(order.paymentStatus) && (nextStatus === 'Completed' || Boolean(order.acceptedAt));
+    const nextStatus: OrderStatus = publishForReview ? 'Delivered' : order.status;
     const nextRevisionHistory = shouldResubmit
       ? resolveOpenRevisions(order.revisionHistory, 'Studio Admin', options.notes)
       : order.revisionHistory;
@@ -1072,7 +1052,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       action: shouldResubmit ? 'Revision Completed & Resubmitted' : 'Deliverables Uploaded',
       details: `Uploaded ${uploadedDeliverables.length} file(s) (${uploadedDeliverables
         .map((f) => f.name)
-        .join(', ')}).${nextStatus !== order.status ? ` Status updated to ${nextStatus}.` : ''}`,
+        .join(', ')}).${publishForReview ? ' Status updated to Ready for Review.' : ' Files saved as draft.'}`,
       actorRole: 'admin',
       actorEmail: adminEmail || undefined,
       timestamp: now,
@@ -1082,24 +1062,22 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const clientEmailJsActive = isClientEmailJsConfigured();
 
     await updateSupabaseBrief(orderId, {
-      columns: { status: nextStatus },
       briefDataPatch: {
         deliverableSummaries: buildDeliverableSummaries(mergedDeliverables),
         deliverables: mergedDeliverables,
-        downloadUnlocked,
+        downloadUnlocked: false,
         revisionHistory: nextRevisionHistory,
         status: nextStatus,
         activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
-        ...(shouldDeliver
+        ...(publishForReview
           ? {
               proofReadyAt: now,
               clientNotification: {
                 type: 'order_delivered',
-                title: `Proof ready for review: ${order.orderNumber}`,
-                message:
-                  'Your watermarked delivery preview is ready. Review and accept delivery or request a revision.',
+                title: `Print-ready delivery ready for review: ${order.orderNumber}`,
+                message: 'Your delivery is ready. Review the available preview and accept the final files or request a revision.',
                 createdAt: now,
               },
             }
@@ -1115,21 +1093,24 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     await createNotification(
       'status_change',
-      shouldResubmit
-        ? `Revision resubmitted for ${order.orderNumber}`
-        : `Deliverable uploaded for ${order.orderNumber}`,
-      `${uploadedDeliverables.length} file(s) ready for client review.`,
+      publishForReview
+        ? `Deliverables ready for review: ${order.orderNumber}`
+        : `Draft deliverables uploaded: ${order.orderNumber}`,
+      `${uploadedDeliverables.length} file(s) uploaded to private storage.`,
       orderId,
       order.orderNumber,
       `deliv_${now}`
     );
 
-    await triggerOrderStatusEmailIfNeeded(
-      { ...order, deliverables: mergedDeliverables },
-      order.status,
-      nextStatus
-    ).catch(() => {});
+    if (publishForReview) {
+      await triggerOrderStatusEmailIfNeeded(
+        { ...order, deliverables: mergedDeliverables },
+        order.status,
+        nextStatus
+      ).catch(() => {});
+    }
 
+    await refreshSupabaseOrders();
     return uploadedDeliverables;
   };
 
@@ -1144,45 +1125,59 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (uploadCheck.valid === false) {
       throw new Error(uploadCheck.error);
     }
-
-    const existing = (order.deliverables || []).find((d) => d.id === deliverableId);
-    if (!existing) {
-      throw new Error('Deliverable entry not found.');
+    if (!isPaymentCleared(order.paymentStatus)) {
+      throw new Error('Payment must be verified or waived before replacing deliverables.');
     }
 
-    const result = await uploadOrderStorageFile(
+    const existing = (order.deliverables || []).find((d) => d.id === deliverableId);
+    if (!existing) throw new Error('Deliverable entry not found.');
+
+    const uploaded = await uploadOrderStorageObject(
       orderId,
       'deliverables',
       file,
       onProgress,
       STORAGE_BUCKET_DELIVERABLES
     );
-    const now = new Date().toISOString();
-
-    const replacement: DeliverableFile = {
-      ...existing,
+    const publishForReview = order.status === 'Delivered' || order.status === 'In Revision';
+    const published = await adminPublishDelivery({
+      briefId: orderId,
       name: file.name,
-      url: result.url,
-      storagePath: result.storagePath,
-      version: (existing.version || 1) + 1,
-      fileType: inferDeliverableFileType(file.name) || file.type || existing.fileType,
-      fileSize: formatFileSize(result.sizeBytes),
-      uploadedAt: now,
-      uploadedBy: adminEmail || 'Admin',
+      storagePath: uploaded.storagePath,
+      contentType: file.type || 'application/octet-stream',
+      sizeBytes: uploaded.sizeBytes,
+      isPreview: false,
+      notes: 'Replacement deliverable',
+      idempotencyKey: `admin-replace:${orderId}:${uploaded.storagePath}`,
+      publishForReview,
+    }) as {
+      id: string;
+      name: string;
+      storage_path: string;
+      content_type: string;
+      size_bytes: number;
+      version: number;
+      created_at: string;
+      notes: string | null;
     };
 
-    const nextDeliverables = (order.deliverables || []).map((d) =>
-      d.id === deliverableId ? replacement : d
-    );
-
-    const nextFinalUrls = (order.finalPrintReadyUrls || []).map((u) =>
-      u === existing.url ? result.url : u
-    );
-
-    const downloadUnlocked =
-      isPaymentCleared(order.paymentStatus) &&
-      (order.status === 'Completed' || Boolean(order.acceptedAt));
-
+    const now = new Date().toISOString();
+    const replacement: DeliverableFile = {
+      id: published.id,
+      name: published.name,
+      url: '',
+      storagePath: published.storage_path,
+      version: published.version,
+      fileType: inferDeliverableFileType(file.name) || published.content_type || file.type || existing.fileType,
+      fileSize: formatFileSize(published.size_bytes),
+      uploadedAt: published.created_at || now,
+      uploadedBy: adminEmail || 'Admin',
+      notes: published.notes || '',
+    };
+    const nextDeliverables = [
+      ...(order.deliverables || []).filter((d) => d.id !== deliverableId),
+      replacement,
+    ];
     const updatedHistory = appendActivityEvent(order.activityHistory, {
       action: 'Deliverable Replaced',
       details: `Replaced "${existing.name}" (v${existing.version}) with "${replacement.name}" (v${replacement.version}).`,
@@ -1195,19 +1190,27 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       briefDataPatch: {
         deliverableSummaries: buildDeliverableSummaries(nextDeliverables),
         deliverables: nextDeliverables,
-        finalPrintReadyUrls: nextFinalUrls,
-        downloadUnlocked,
-        ...(order.finalFilesUrl === existing.url ? { finalFilesUrl: result.url } : {}),
+        downloadUnlocked: false,
         activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
       },
     });
 
-    if (isValidOrderStoragePath(existing.storagePath)) {
-      await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, existing.storagePath!).catch(() => {});
+    // Remove the replaced metadata/object only after the new record is committed.
+    if (existing.storagePath) {
+      const { error: deleteError } = await requireSupabase()
+        .from('deliverables')
+        .delete()
+        .eq('brief_id', orderId)
+        .eq('storage_path', existing.storagePath);
+      if (deleteError) throw deleteError;
+      if (isValidOrderStoragePath(existing.storagePath)) {
+        await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, existing.storagePath);
+      }
     }
 
+    await refreshSupabaseOrders();
     return replacement;
   };
 
@@ -1220,19 +1223,37 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (order.status === 'Completed') {
       throw new Error('Completed orders are locked and cannot be modified.');
     }
+    if (!isPaymentCleared(order.paymentStatus)) {
+      throw new Error('Payment must be verified or waived before publishing a proof preview.');
+    }
 
-    const previousStoragePath = order.watermarkedProofStoragePath;
-    const result = await uploadOrderStorageFile(
+    const uploaded = await uploadOrderStorageObject(
       orderId,
       'proofs',
       file,
       onProgress,
       STORAGE_BUCKET_DELIVERABLES
     );
-    const now = new Date().toISOString();
+    const published = await adminPublishDelivery({
+      briefId: orderId,
+      name: file.name,
+      storagePath: uploaded.storagePath,
+      contentType: file.type || 'image/png',
+      sizeBytes: uploaded.sizeBytes,
+      isPreview: true,
+      notes: 'Watermarked proof preview',
+      idempotencyKey: `admin-preview:${orderId}:${uploaded.storagePath}`,
+      publishForReview: true,
+    }) as { id: string; storage_path: string; created_at: string };
 
+    const now = new Date().toISOString();
+    const shortLivedPreviewUrl = await createPrivateDownloadUrl(
+      STORAGE_BUCKET_DELIVERABLES,
+      published.storage_path,
+      300
+    );
     const updatedHistory = appendActivityEvent(order.activityHistory, {
-      action: 'Watermarked Proof Replaced',
+      action: 'Watermarked Proof Uploaded',
       details: `Uploaded updated watermarked proof "${file.name}".`,
       actorRole: 'admin',
       actorEmail: adminEmail || undefined,
@@ -1241,24 +1262,16 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     await updateSupabaseBrief(orderId, {
       briefDataPatch: {
-        watermarkedProofUrl: result.url,
-        watermarkedProofStoragePath: result.storagePath,
-        proofUrl: result.url,
+        watermarkedProofUrl: shortLivedPreviewUrl,
+        watermarkedProofStoragePath: published.storage_path,
+        proofUrl: shortLivedPreviewUrl,
         activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
       },
     });
-
-    if (
-      previousStoragePath &&
-      previousStoragePath !== result.storagePath &&
-      isValidOrderStoragePath(previousStoragePath)
-    ) {
-      await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, previousStoragePath).catch(() => {});
-    }
-
-    return { url: result.url, storagePath: result.storagePath };
+    await refreshSupabaseOrders();
+    return { url: shortLivedPreviewUrl, storagePath: published.storage_path };
   };
 
   const saveDeliverablesAndProof = async (
@@ -1705,24 +1718,29 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
-    const downloadUnlocked =
-      isPaymentCleared(order.paymentStatus) &&
-      (order.status === 'Completed' || Boolean(order.acceptedAt));
-
-    if (target.storagePath && isValidOrderStoragePath(target.storagePath)) {
-      await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, target.storagePath).catch(() => {});
+    if (target.storagePath) {
+      const { error: deleteError } = await requireSupabase()
+        .from('deliverables')
+        .delete()
+        .eq('brief_id', orderId)
+        .eq('storage_path', target.storagePath);
+      if (deleteError) throw deleteError;
+      if (isValidOrderStoragePath(target.storagePath)) {
+        await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, target.storagePath);
+      }
     }
 
     await updateSupabaseBrief(orderId, {
       briefDataPatch: {
         deliverableSummaries: buildDeliverableSummaries(updated),
         deliverables: updated,
-        downloadUnlocked,
+        downloadUnlocked: false,
         activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
       },
     });
+    await refreshSupabaseOrders();
   };
 
   const updateOrderNotes = async (
