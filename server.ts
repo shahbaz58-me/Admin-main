@@ -16,6 +16,7 @@ import {
   isValidOrderStoragePath,
   normalizeCurrency,
   normalizeOrderStatus,
+  normalizePaymentStatus,
   resolveOpenRevisions,
   validateDeliverablesAndProofInput,
   validateDeliveryTime,
@@ -175,11 +176,11 @@ function mapBriefRowToServerRecord(row: Record<string, unknown>): ServerBriefRec
       typeof row.client_email === 'string' ? row.client_email.trim().toLowerCase() : '',
     designName,
     status: normalizeOrderStatus(row.status ?? briefData.status),
-    paymentStatus: (typeof row.payment_status === 'string' && row.payment_status
-      ? row.payment_status
-      : typeof briefData.paymentStatus === 'string' && briefData.paymentStatus
-      ? briefData.paymentStatus
-      : 'Unquoted') as PaymentStatus,
+    paymentStatus: normalizePaymentStatus(
+      typeof row.payment_status === 'string' && row.payment_status
+        ? row.payment_status
+        : briefData.paymentStatus
+    ),
     quoteAmount: Number(row.quote_amount ?? briefData.quoteAmount ?? 0),
     currency: normalizeCurrency(row.currency ?? briefData.currency),
     deliveryTime:
