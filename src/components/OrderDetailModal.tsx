@@ -51,7 +51,7 @@ import {
   STORAGE_BUCKET_BRIEF_REFERENCES,
   STORAGE_BUCKET_DELIVERABLES,
   getAuthorizedOrderFileUrl,
-  uploadOrderStorageFile,
+  uploadOrderStorageObject,
 } from '../lib/supabaseStorage';
 import { useAuth } from '../context/AuthContext';
 import { useOrders } from '../context/OrderContext';
@@ -521,10 +521,12 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
       showError(uploadCheck.error);
       return;
     }
-
-    const hasExistingDeliverables = (order.deliverables?.length || 0) > 0;
-    if (queuedFiles.length === 0 && queuedLinks.length === 0 && !hasExistingDeliverables) {
-      showError('Please upload or attach at least one project file before delivering.');
+    if (queuedLinks.length > 0) {
+      showError('For secure client delivery, upload the actual file instead of adding an external URL. External links cannot be protected by payment and acceptance checks.');
+      return;
+    }
+    if (queuedFiles.length === 0) {
+      showError('Please upload at least one private print-ready file before delivering.');
       return;
     }
 
@@ -534,114 +536,86 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
     try {
       const now = new Date().toISOString();
-      const nextVersion =
-        (order.deliverables?.reduce((max, d) => Math.max(max, d.version || 0), 0) || 0) + 1;
       const cleanMessage = deliveryMessage.trim();
-
       type BatchItem = {
-        url: string;
+        file: File;
         name: string;
-        storagePath?: string;
+        storagePath: string;
+        sizeBytes: number;
+        contentType: string;
         fileType: string;
         fileSize: string;
         isImage: boolean;
       };
-
       const batchItems: BatchItem[] = [];
-      const finalFileMetaByUrl: Record<
-        string,
-        { name: string; storagePath?: string; fileSize?: string; fileType?: string }
-      > = {};
 
       for (let i = 0; i < queuedFiles.length; i++) {
         const file = queuedFiles[i];
-        const uploaded = await uploadOrderStorageFile(
+        const uploaded = await uploadOrderStorageObject(
           order.id,
           'deliverables',
           file,
-          (pct) => {
-            setDeliveryUploadProgress((prev) => ({ ...prev, [i]: pct }));
-          },
+          (pct) => setDeliveryUploadProgress((prev) => ({ ...prev, [i]: pct })),
           STORAGE_BUCKET_DELIVERABLES
         );
         const fileType = inferDeliverableFileType(file.name);
-        const fileSize = formatFileSize(uploaded.sizeBytes);
         batchItems.push({
-          url: uploaded.url,
+          file,
           name: file.name,
           storagePath: uploaded.storagePath,
+          sizeBytes: uploaded.sizeBytes,
+          contentType: file.type || 'application/octet-stream',
           fileType,
-          fileSize,
+          fileSize: formatFileSize(uploaded.sizeBytes),
           isImage: isImageFile(file.name, file.type),
         });
-        finalFileMetaByUrl[uploaded.url] = {
-          name: file.name,
-          storagePath: uploaded.storagePath,
-          fileSize,
-          fileType,
+      }
+
+      // Keep the existing convenience of using the first uploaded image as a
+      // watermarked-review preview, but store it in the dedicated proofs path.
+      const firstImage = batchItems.find((item) => item.isImage);
+      let previewUpload:
+        | { storagePath: string; sizeBytes: number; contentType: string }
+        | undefined;
+      if (firstImage) {
+        const uploadedPreview = await uploadOrderStorageObject(
+          order.id,
+          'proofs',
+          firstImage.file,
+          undefined,
+          STORAGE_BUCKET_DELIVERABLES
+        );
+        previewUpload = {
+          storagePath: uploadedPreview.storagePath,
+          sizeBytes: uploadedPreview.sizeBytes,
+          contentType: firstImage.contentType,
         };
       }
 
-      for (let i = 0; i < queuedLinks.length; i++) {
-        const url = queuedLinks[i];
-        const name = inferDeliverableFileNameFromUrl(url, `deliverable_${i + 1}`);
-        const fileType = inferDeliverableFileType(name || url);
-        batchItems.push({
-          url,
-          name,
-          fileType,
-          fileSize: 'External HTTPS URL',
-          isImage: isImageFile(name, fileType),
-        });
-        finalFileMetaByUrl[url] = {
-          name,
-          fileSize: 'External HTTPS URL',
-          fileType,
-        };
-      }
-
-      const newDeliverables: DeliverableFile[] = batchItems.map((item, idx) => ({
-        id: `deliv_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+      const newDeliverables: DeliverableFile[] = batchItems.map((item) => ({
+        id: `pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         name: item.name,
-        url: item.url,
-        ...(item.storagePath ? { storagePath: item.storagePath } : {}),
-        version: nextVersion,
+        url: '',
+        storagePath: item.storagePath,
+        version: 1,
         fileType: item.fileType,
         fileSize: item.fileSize,
         uploadedAt: now,
         uploadedBy: adminEmail || 'Admin',
-        ...(cleanMessage ? { notes: cleanMessage } : {}),
-      }));
-
-      // Automatically treat the 1st uploaded/attached image as the client's preview image (proofUrl)
-      const firstImage = batchItems.find((item) => item.isImage);
-      const nextProofUrl = firstImage
-        ? firstImage.url
-        : order.proofUrl || order.watermarkedProofUrl || '';
-      const nextProofStoragePath = firstImage
-        ? firstImage.storagePath || ''
-        : order.watermarkedProofStoragePath || '';
-
-      // Store all uploaded/attached files in finalPrintReadyUrls / finalFilesUrl / deliverables
-      const allBatchUrls = batchItems.map((item) => item.url);
-      const mergedFinalPrintReadyUrls = parseUrlListInput([
-        ...(order.finalPrintReadyUrls || []),
-        ...allBatchUrls,
-      ]);
-      const primaryFinalFileUrl =
-        batchItems.find((item) => !item.isImage)?.url ||
-        batchItems[0]?.url ||
-        order.finalFilesUrl ||
-        mergedFinalPrintReadyUrls[0] ||
-        '';
+        notes: cleanMessage || undefined,
+        sizeBytes: item.sizeBytes,
+        contentType: item.contentType,
+      } as DeliverableFile));
 
       await saveDeliverablesAndProof(order.id, {
-        watermarkedProofUrl: nextProofUrl,
-        watermarkedProofStoragePath: nextProofStoragePath || undefined,
-        proofUrl: nextProofUrl,
-        finalFilesUrl: primaryFinalFileUrl,
-        finalPrintReadyUrls: mergedFinalPrintReadyUrls,
-        finalFileMetaByUrl,
+        watermarkedProofUrl: '',
+        watermarkedProofStoragePath: previewUpload?.storagePath,
+        watermarkedProofSizeBytes: previewUpload?.sizeBytes,
+        watermarkedProofContentType: previewUpload?.contentType,
+        proofUrl: '',
+        finalFilesUrl: '',
+        finalPrintReadyUrls: [],
+        finalFileMetaByUrl: {},
         deliverables: newDeliverables,
         deliveryMessage: cleanMessage || undefined,
         setReadyForReview: true,
