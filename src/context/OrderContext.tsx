@@ -78,6 +78,8 @@ export interface UploadDeliverablesOptions {
 export interface SaveDeliverablesAndProofParams {
   watermarkedProofUrl: string;
   watermarkedProofStoragePath?: string;
+  watermarkedProofSizeBytes?: number;
+  watermarkedProofContentType?: string;
   finalPrintReadyUrls: string[] | string;
   proofUrl?: string;
   finalFilesUrl?: string;
@@ -1306,9 +1308,8 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error('Every final deliverable must be uploaded to the private deliverables storage folder.');
     }
 
-    const existingFinalCount = (order.deliverables || []).filter((item) => item.storagePath).length;
-    if (!finalItems.length && !existingFinalCount) {
-      throw new Error('Upload at least one private final print-ready file before marking delivery ready.');
+    if (shouldSetReview && !finalItems.length) {
+      throw new Error('Upload at least one new private final print-ready file before publishing delivery for review.');
     }
 
     const newDeliverables: DeliverableFile[] = [];
@@ -1373,8 +1374,8 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         briefId: orderId,
         name: 'Watermarked proof preview',
         storagePath: previewPath,
-        contentType: 'image/png',
-        sizeBytes: Number((params as SaveDeliverablesAndProofParams & { previewSizeBytes?: number }).previewSizeBytes || 1),
+        contentType: params.watermarkedProofContentType || 'image/png',
+        sizeBytes: Number(params.watermarkedProofSizeBytes || 0),
         isPreview: true,
         notes: cleanDeliveryMessage || 'Watermarked proof preview',
         idempotencyKey: `admin-preview:${orderId}:${previewPath}`,
