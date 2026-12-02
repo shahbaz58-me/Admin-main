@@ -199,7 +199,7 @@ export function mapSupabaseBriefToOrder(
     briefInstructions: readFirstNonEmptyString(briefData, ['briefInstructions', 'instructions', 'description', 'notes', 'brief_instructions']),
     emailSent: typeof briefData.emailSent === 'boolean' ? briefData.emailSent : undefined,
     emailSentAt: briefData.emailSentAt ? parseIsoTimestamp(briefData.emailSentAt, '') : undefined,
-    emailDeliveryError: readFirstNonEmptyString(briefData, ['emailDeliveryError']) || undefined,
+    emailDeliveryError: privateData?.last_email_error || undefined,
     lastStatusEmailStage: readFirstNonEmptyString(briefData, ['lastStatusEmailStage']) || undefined,
     lastStatusEmailProvider: readFirstNonEmptyString(briefData, ['lastStatusEmailProvider']) || undefined,
     lastStatusEmailSentAt: briefData.lastStatusEmailSentAt ? parseIsoTimestamp(briefData.lastStatusEmailSentAt, '') : undefined,
