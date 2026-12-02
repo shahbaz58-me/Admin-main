@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { X, Plus, AlertCircle, Send, RotateCcw } from 'lucide-react';
 import { useOrders } from '../context/OrderContext';
-import { auth } from '../lib/firebase';
 import {
   ARTWORK_COMPLEXITY_OPTIONS,
   TURNAROUND_OPTIONS,
@@ -10,7 +9,7 @@ import {
   validateNumberOfRevisions,
   validateQuoteAmount,
 } from '../lib/validation';
-import { parseApiResponse } from '../lib/apiHelper';
+import { sendBriefInvitationEmail } from '../lib/emailjs';
 
 interface NewOrderModalProps {
   onClose: () => void;
@@ -62,40 +61,23 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
     setEmailError(null);
     setEmailRetrying(true);
     try {
-      const idToken = await auth.currentUser?.getIdToken();
-      if (!idToken) {
-        throw new Error('Authentication session expired. Please sign in again to send emails.');
-      }
-
       const parsedAmount = Number(amount) || 0;
       const cleanLink = link.trim();
       const resolvedStatus =
         statusLabel || (parsedAmount > 0 || Boolean(cleanLink) ? 'Payment Pending' : 'Under Review');
 
-      const res = await fetch('/api/briefs/send-invitation', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          orderId,
-          clientEmail: email.trim().toLowerCase(),
-          clientName: name.trim(),
-          designName: title.trim(),
-          quoteAmount: parsedAmount,
-          paymentLink: cleanLink,
-          status: resolvedStatus,
-        }),
+      await sendBriefInvitationEmail({
+        orderId,
+        email,
+        name,
+        designName: title,
+        quoteAmount: parsedAmount,
+        paymentLink: cleanLink,
+        status: resolvedStatus,
       });
-      const data = await parseApiResponse<{
-        success?: boolean;
-        error?: string;
-        sentAt?: string;
-      }>(res, '/api/briefs/send-invitation', { allowIamUnavailable: false });
       await recordEmailDispatchStatus(orderId, {
         emailSent: true,
-        emailSentAt: data.sentAt || new Date().toISOString(),
+        emailSentAt: new Date().toISOString(),
       });
       onSuccess(orderId);
     } catch (err) {
@@ -103,7 +85,7 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
       await recordEmailDispatchStatus(orderId, {
         emailSent: false,
         emailDeliveryError: msg,
-      });
+      }).catch(() => {});
       setEmailError(msg);
       setCreatedOrderId(orderId);
     } finally {
@@ -479,7 +461,7 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
           </div>
 
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 leading-relaxed">
-            <strong>Workflow Notice:</strong> Creating this brief records it in Firestore under status{' '}
+            <strong>Workflow Notice:</strong> Creating this brief records it in Supabase under status{' '}
             <strong>
               {(Number(quoteAmount) || 0) > 0 || paymentLink.trim()
                 ? 'Payment Pending'
