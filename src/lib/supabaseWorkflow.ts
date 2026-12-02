@@ -12,24 +12,22 @@ export async function adminSetBriefStatus(id: string, status: string, adminNotes
     const { data, error } = await requireSupabase().rpc('admin_start_order', { p_brief_id: id });
     if (error) throw error;
     if (adminNotes !== undefined) {
-      const { error: noteError } = await requireSupabase()
-        .from('briefs')
-        .update({ admin_notes: adminNotes })
-        .eq('id', id);
+      const { error: noteError } = await requireSupabase().rpc('admin_update_private_brief_notes', {
+        p_brief_id: id,
+        p_notes: adminNotes,
+      });
       if (noteError) throw noteError;
     }
     return data;
   }
 
   if (adminNotes !== undefined && status === 'notes-only') {
-    const { data, error } = await requireSupabase()
-      .from('briefs')
-      .update({ admin_notes: adminNotes })
-      .eq('id', id)
-      .select()
-      .single();
+    const { error } = await requireSupabase().rpc('admin_update_private_brief_notes', {
+      p_brief_id: id,
+      p_notes: adminNotes,
+    });
     if (error) throw error;
-    return data;
+    return null;
   }
 
   const { data, error } = await requireSupabase().rpc('admin_update_brief_status', {
@@ -40,36 +38,7 @@ export async function adminSetBriefStatus(id: string, status: string, adminNotes
   if (error) throw error;
   return data;
 }
-export async function adminVerifyPaymentProof(proofId: string, decision: 'approved' | 'rejected') {
-  const { data, error } = await requireSupabase().rpc('admin_review_payment_proof', { p_proof_id: proofId, p_decision: decision });
-  if (error) throw error;
-  return data;
-}
-export async function adminPublishDelivery(input: {
-  briefId: string;
-  name: string;
-  storagePath: string;
-  contentType: string;
-  sizeBytes: number;
-  isPreview?: boolean;
-  notes?: string | null;
-  idempotencyKey?: string | null;
-  publishForReview?: boolean;
-}) {
-  const { data, error } = await requireSupabase().rpc('admin_publish_delivery', {
-    p_brief_id: input.briefId,
-    p_name: input.name,
-    p_storage_path: input.storagePath,
-    p_content_type: input.contentType,
-    p_size_bytes: input.sizeBytes,
-    p_is_preview: input.isPreview ?? false,
-    p_notes: input.notes ?? null,
-    p_idempotency_key: input.idempotencyKey ?? null,
-    p_publish_for_review: input.publishForReview ?? true,
-  });
-  if (error) throw error;
-  return data;
-}
+
 export async function adminReviewBrief(briefId: string, reviewNotes?: string | null) {
   const { data, error } = await requireSupabase().rpc('admin_review_brief', {
     p_brief_id: briefId,
