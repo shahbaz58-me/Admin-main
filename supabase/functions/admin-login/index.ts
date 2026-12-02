@@ -244,7 +244,7 @@ Deno.serve(async (req: Request) => {
     details?: Record<string, unknown>;
   }) => {
     try {
-      await adminClient.from('admin_audit_logs').insert({
+      const { error } = await adminClient.from('admin_audit_logs').insert({
         event_type: params.eventType.slice(0, 80),
         actor_user_id: params.actorUserId || null,
         username_attempted: params.usernameAttempted
@@ -254,8 +254,18 @@ Deno.serve(async (req: Request) => {
         user_agent: userAgent,
         details: params.details || {},
       });
-    } catch {
-      // Do not crash login flow if audit insert fails
+
+      if (error) {
+        console.error('admin audit log insert failed', {
+          code: error.code,
+          message: error.message,
+        });
+      }
+    } catch (error) {
+      console.error(
+        'admin audit log insert threw',
+        error instanceof Error ? error.message : 'unknown error'
+      );
     }
   };
 
