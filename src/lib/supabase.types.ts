@@ -510,6 +510,8 @@ export type Database = {
         Returns: undefined
       }
       admin_start_order: { Args: { p_brief_id: string }; Returns: Tables<'briefs'> }
+      admin_review_brief: { Args: { p_brief_id: string; p_review_notes?: string | null }; Returns: Tables<'briefs'> }
+      admin_send_payment_request: { Args: { p_brief_id: string; p_amount: number; p_currency: string; p_payment_link: string | null; p_payment_instructions: string | null; p_quote_breakdown: string | null; p_review_notes: string | null; p_delivery_time: string | null; p_number_of_revisions: number | null }; Returns: Tables<'briefs'> }
       admin_review_payment_proof: { Args: { p_proof_id: string; p_decision: string }; Returns: Tables<'payment_proofs'> }
       admin_publish_delivery: { Args: { p_brief_id: string; p_name: string; p_storage_path: string; p_content_type: string; p_size_bytes: number; p_is_preview?: boolean; p_notes?: string | null; p_idempotency_key?: string | null; p_publish_for_review?: boolean }; Returns: Tables<'deliverables'> }
     }
