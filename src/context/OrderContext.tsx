@@ -1279,224 +1279,194 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     params: SaveDeliverablesAndProofParams
   ): Promise<{ statusChangedToReview: boolean }> => {
     const order = getOrderOrThrow(orderId);
-    const check = validateDeliverablesAndProofInput({
-      order,
-      watermarkedProofUrl: params.watermarkedProofUrl,
-      finalPrintReadyUrls: params.finalPrintReadyUrls,
-      proofUrl: params.proofUrl,
-      finalFilesUrl: params.finalFilesUrl,
-      setReadyForReview: params.setReadyForReview,
-    });
-    if (check.valid === false) {
-      throw new Error(check.error);
+    const paymentCleared = isPaymentCleared(order.paymentStatus);
+    if (!paymentCleared) {
+      throw new Error('Payment must be verified or waived before publishing delivery files.');
     }
 
     const shouldSetReview = Boolean(params.setReadyForReview);
-    const nextStatus: OrderStatus = shouldSetReview ? 'Delivered' : order.status;
-    const statusChangedToReview = shouldSetReview && order.status !== 'Delivered';
-    const cleanDeliveryMessage = params.deliveryMessage?.trim() || '';
+    const cleanDeliveryMessage = (params.deliveryMessage || '').trim().slice(0, 500);
+    const finalItems = Array.isArray(params.deliverables) ? params.deliverables : [];
+    const externalUrls = [
+      ...(Array.isArray(params.finalPrintReadyUrls)
+        ? params.finalPrintReadyUrls
+        : typeof params.finalPrintReadyUrls === 'string'
+          ? [params.finalPrintReadyUrls]
+          : []),
+      params.proofUrl || '',
+      params.finalFilesUrl || '',
+      params.watermarkedProofUrl || '',
+    ].filter((url) => typeof url === 'string' && url.trim());
 
-    const apiOutcome = await callPrivilegedOrderApi(
-      `/api/orders/${encodeURIComponent(orderId)}/deliver`,
-      {
-        watermarkedProofUrl: check.watermarkedProofUrl,
-        watermarkedProofStoragePath: params.watermarkedProofStoragePath,
-        finalPrintReadyUrls: check.finalPrintReadyUrls,
-        proofUrl: check.proofUrl,
-        finalFilesUrl: check.finalFilesUrl,
-        finalFileMetaByUrl: params.finalFileMetaByUrl,
-        deliverables: params.deliverables,
-        resolutionNotes: cleanDeliveryMessage || undefined,
-        setReadyForReview: shouldSetReview,
-      }
-    );
-
-    if (apiOutcome.handled) {
-      await refreshSupabaseOrders();
-      if (shouldSetReview) {
-        await triggerOrderStatusEmailIfNeeded(
-          {
-            ...order,
-            proofUrl: check.proofUrl || order.proofUrl,
-            finalFilesUrl: check.finalFilesUrl || order.finalFilesUrl,
-            watermarkedProofUrl: check.watermarkedProofUrl || undefined,
-            finalPrintReadyUrls: check.finalPrintReadyUrls,
-          },
-          order.status,
-          nextStatus
-        ).catch(() => {});
-      }
-      return { statusChangedToReview };
+    if (externalUrls.length) {
+      throw new Error('External or pre-signed URLs are not accepted for final delivery. Upload the actual files to private storage.');
     }
 
-    const now = new Date().toISOString();
-    const paymentCleared = isPaymentCleared(order.paymentStatus);
-    const existingDeliverables = Array.isArray(order.deliverables) ? order.deliverables : [];
-    const incomingDeliverables =
-      paymentCleared && Array.isArray(params.deliverables) ? params.deliverables : [];
-    const mergedFromIncoming =
-      incomingDeliverables.length > 0
-        ? appendDeliverablesUnique(existingDeliverables, incomingDeliverables)
-        : existingDeliverables;
-    const existingUrls = new Set(mergedFromIncoming.map((d) => d.url));
-    const nextVersion = mergedFromIncoming.length + 1;
+    if (finalItems.some((item) => !item.storagePath || !isValidOrderStoragePath(item.storagePath))) {
+      throw new Error('Every final deliverable must be uploaded to the private deliverables storage folder.');
+    }
 
-    const newDeliverableEntries: DeliverableFile[] = [];
-    if (paymentCleared) {
-      check.finalPrintReadyUrls.forEach((url, idx) => {
-        if (existingUrls.has(url)) return;
-        const meta = params.finalFileMetaByUrl?.[url];
-        const fileName =
-          meta?.name || inferDeliverableFileNameFromUrl(url, `print_ready_${idx + 1}`);
-        newDeliverableEntries.push({
-          id: `deliv_url_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-          name: fileName,
-          url,
-          storagePath: meta?.storagePath,
-          version: nextVersion,
-          fileType: meta?.fileType || inferDeliverableFileType(fileName || url),
-          fileSize: meta?.fileSize || 'External HTTPS URL',
-          uploadedAt: now,
-          uploadedBy: adminEmail || 'Admin',
-          notes: cleanDeliveryMessage || 'Final Print-Ready File',
-        });
+    const existingFinalCount = (order.deliverables || []).filter((item) => item.storagePath).length;
+    if (!finalItems.length && !existingFinalCount) {
+      throw new Error('Upload at least one private final print-ready file before marking delivery ready.');
+    }
+
+    const newDeliverables: DeliverableFile[] = [];
+    for (const [index, item] of finalItems.entries()) {
+      const sizeBytes = Number((item as DeliverableFile & { sizeBytes?: number }).sizeBytes || 0);
+      const contentType =
+        (item as DeliverableFile & { contentType?: string }).contentType ||
+        item.fileType ||
+        'application/octet-stream';
+
+      if (!sizeBytes || sizeBytes > 50 * 1024 * 1024) {
+        throw new Error(`File size is missing or invalid for "${item.name}". Please re-upload the file.`);
+      }
+      if (!item.storagePath!.startsWith(`briefs/${orderId}/deliverables/`)) {
+        throw new Error(`Invalid private Storage path for "${item.name}".`);
+      }
+
+      const published = await adminPublishDelivery({
+        briefId: orderId,
+        name: item.name,
+        storagePath: item.storagePath!,
+        contentType,
+        sizeBytes,
+        isPreview: false,
+        notes: item.notes || cleanDeliveryMessage || null,
+        idempotencyKey: `admin-delivery:${orderId}:${item.storagePath}`,
+        publishForReview: false,
+      }) as {
+        id: string;
+        name: string;
+        storage_path: string;
+        content_type: string;
+        size_bytes: number;
+        version: number;
+        created_at: string;
+        notes: string | null;
+      };
+
+      newDeliverables.push({
+        id: published.id,
+        name: published.name,
+        url: '',
+        storagePath: published.storage_path,
+        version: published.version,
+        fileType: published.content_type || contentType,
+        fileSize: formatFileSize(published.size_bytes),
+        uploadedAt: published.created_at || new Date().toISOString(),
+        uploadedBy: adminEmail || 'Admin',
+        notes: published.notes || '',
       });
     }
 
-    const mergedDeliverables =
-      newDeliverableEntries.length > 0
-        ? appendDeliverablesUnique(mergedFromIncoming, newDeliverableEntries)
-        : mergedFromIncoming;
+    let publishedPreviewPath = '';
+    if (params.watermarkedProofStoragePath) {
+      const previewPath = params.watermarkedProofStoragePath;
+      if (!previewPath.startsWith(`briefs/${orderId}/proofs/`)) {
+        throw new Error('Watermarked proof must be uploaded to the private proofs folder.');
+      }
+      // Preview metadata is registered separately and remains non-downloadable
+      // as a final file until the client accepts the verified delivery.
+      const preview = await adminPublishDelivery({
+        briefId: orderId,
+        name: 'Watermarked proof preview',
+        storagePath: previewPath,
+        contentType: 'image/png',
+        sizeBytes: Number((params as SaveDeliverablesAndProofParams & { previewSizeBytes?: number }).previewSizeBytes || 1),
+        isPreview: true,
+        notes: cleanDeliveryMessage || 'Watermarked proof preview',
+        idempotencyKey: `admin-preview:${orderId}:${previewPath}`,
+        publishForReview: false,
+      }) as { storage_path: string };
+      publishedPreviewPath = preview.storage_path;
+    }
 
-    const isInRevision =
-      order.status === 'In Revision' || (order.status as string) === 'Revision Requested';
+    if (shouldSetReview) {
+      await adminSetBriefStatus(orderId, 'Delivered', cleanDeliveryMessage || undefined);
+    }
+
+    const now = new Date().toISOString();
+    const nextStatus: OrderStatus = shouldSetReview ? 'Delivered' : order.status;
+    const mergedDeliverables = appendDeliverablesUnique(order.deliverables || [], newDeliverables);
+    const isInRevision = order.status === 'In Revision';
     const nextRevisionHistory =
       shouldSetReview && isInRevision
         ? resolveOpenRevisions(order.revisionHistory, adminEmail || 'Admin', cleanDeliveryMessage || undefined)
         : order.revisionHistory;
-
-    const cleanDirectProofUrl = check.proofUrl || '';
-    const cleanDirectFinalFilesUrl = check.finalFilesUrl || '';
-
-    const summaryParts: string[] = [];
-    if (cleanDirectProofUrl) summaryParts.push('proofUrl saved');
-    if (cleanDirectFinalFilesUrl) summaryParts.push('finalFilesUrl saved');
-    if (check.watermarkedProofUrl) summaryParts.push('Watermarked proof preview URL saved');
-    if (check.finalPrintReadyUrls.length > 0) {
-      summaryParts.push(`${check.finalPrintReadyUrls.length} final print-ready file URL(s) saved`);
-    }
-    if (shouldSetReview) {
-      summaryParts.push('status set to Delivered');
-    }
-
     const updatedHistory = appendActivityEvent(order.activityHistory, {
       action: shouldSetReview
-        ? isInRevision
-          ? 'Revision Completed & Resubmitted'
-          : 'Proof & Deliverables Marked Delivered'
-        : 'Deliverables & Proof Saved',
-      details:
-        cleanDeliveryMessage ||
-        (summaryParts.length > 0
-          ? `${summaryParts.join('; ')}.`
-          : 'Updated Deliverables & Proof URLs.'),
+        ? isInRevision ? 'Revision Completed & Resubmitted' : 'Delivery Published for Review'
+        : 'Private Delivery Files Uploaded',
+      details: cleanDeliveryMessage ||
+        `Registered ${newDeliverables.length} private final deliverable(s) in Supabase Storage.`,
       actorRole: 'admin',
       actorEmail: adminEmail || undefined,
       timestamp: now,
     });
-
     const emailStage = shouldSendStatusEmail(order.status, nextStatus);
     const clientEmailJsActive = isClientEmailJsConfigured();
-    const downloadUnlocked = paymentCleared && (nextStatus === 'Completed' || Boolean(order.acceptedAt));
-    const deliverableSummaries = buildDeliverableSummaries(mergedDeliverables);
-    const safeActivityHistory = sanitizeActivityHistoryForClient(updatedHistory);
-
-    const briefDataPatch: Record<string, unknown> = {
-      deliverableSummaries,
-      deliverables: mergedDeliverables,
-      finalPrintReadyUrls: check.finalPrintReadyUrls,
-      downloadUnlocked,
-      revisionHistory: nextRevisionHistory,
-      status: nextStatus,
-      activityHistory: safeActivityHistory,
-      updatedAt: now,
-      lastSyncedBy: 'admin_panel',
-      ...(shouldSetReview
-        ? {
-            proofReadyAt: now,
-            clientNotification: {
-              type: 'order_delivered',
-              title: `Proof ready for review: ${order.orderNumber}`,
-              message:
-                cleanDeliveryMessage ||
-                'Your watermarked delivery preview is ready. Review and accept delivery or request a revision.',
-              createdAt: now,
-            },
-          }
-        : {}),
-      ...(emailStage && clientEmailJsActive
-        ? {
-            statusEmailHandledBy: 'admin_panel',
-            lastStatusEmailStage: emailStage,
-          }
-        : {}),
-    };
-
-    const briefDataDeleteKeys: string[] = [];
-    if (params.proofUrl !== undefined) {
-      if (cleanDirectProofUrl) {
-        briefDataPatch.proofUrl = cleanDirectProofUrl;
-      } else {
-        briefDataDeleteKeys.push('proofUrl');
-      }
-    }
-    if (params.finalFilesUrl !== undefined) {
-      if (cleanDirectFinalFilesUrl) {
-        briefDataPatch.finalFilesUrl = cleanDirectFinalFilesUrl;
-      } else {
-        briefDataDeleteKeys.push('finalFilesUrl');
-      }
-    }
-    if (check.watermarkedProofUrl) {
-      briefDataPatch.watermarkedProofUrl = check.watermarkedProofUrl;
-    } else {
-      briefDataDeleteKeys.push('watermarkedProofUrl');
-    }
-    if (params.watermarkedProofStoragePath?.trim()) {
-      briefDataPatch.watermarkedProofStoragePath = params.watermarkedProofStoragePath.trim();
-    }
 
     await updateSupabaseBrief(orderId, {
-      columns: { status: nextStatus },
-      briefDataPatch,
-      briefDataDeleteKeys,
+      briefDataPatch: {
+        deliverableSummaries: buildDeliverableSummaries(mergedDeliverables),
+        deliverables: mergedDeliverables,
+        finalPrintReadyUrls: [],
+        downloadUnlocked: false,
+        revisionHistory: nextRevisionHistory,
+        status: nextStatus,
+        ...(publishedPreviewPath
+          ? {
+              watermarkedProofStoragePath: publishedPreviewPath,
+              watermarkedProofUrl: '',
+              proofUrl: '',
+            }
+          : {}),
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
+        updatedAt: now,
+        lastSyncedBy: 'admin_panel',
+        ...(shouldSetReview
+          ? {
+              proofReadyAt: now,
+              clientNotification: {
+                type: 'order_delivered',
+                title: `Proof ready for review: ${order.orderNumber}`,
+                message: 'Your private delivery is ready. Review the available preview, accept the final files, or request a revision.',
+                createdAt: now,
+              },
+            }
+          : {}),
+        ...(emailStage && clientEmailJsActive
+          ? {
+              statusEmailHandledBy: 'admin_panel',
+              lastStatusEmailStage: emailStage,
+            }
+          : {}),
+      },
+      briefDataDeleteKeys: ['finalFilesUrl', 'proofUrl'],
     });
 
-    if (shouldSetReview) {
-      await createNotification(
-        'status_change',
-        `Delivered for Review: ${order.orderNumber}`,
-        `Watermarked proof and deliverables saved for ${order.designName} and marked Delivered.`,
-        orderId,
-        order.orderNumber,
-        `proof_ready_${now}`
-      );
+    await createNotification(
+      'status_change',
+      shouldSetReview
+        ? `Delivered for Review: ${order.orderNumber}`
+        : `Private files uploaded: ${order.orderNumber}`,
+      `${newDeliverables.length} private final file(s) registered for the client order.`,
+      orderId,
+      order.orderNumber,
+      `private-delivery-${now}`
+    );
 
+    if (shouldSetReview) {
       await triggerOrderStatusEmailIfNeeded(
-        {
-          ...order,
-          deliverables: mergedDeliverables,
-          proofUrl: cleanDirectProofUrl || order.proofUrl,
-          finalFilesUrl: cleanDirectFinalFilesUrl || order.finalFilesUrl,
-          watermarkedProofUrl: check.watermarkedProofUrl || undefined,
-          finalPrintReadyUrls: check.finalPrintReadyUrls,
-        },
+        { ...order, deliverables: mergedDeliverables },
         order.status,
         nextStatus
       ).catch(() => {});
     }
-
-    return { statusChangedToReview };
+    await refreshSupabaseOrders();
+    return { statusChangedToReview: shouldSetReview && order.status !== 'Delivered' };
   };
 
   const resubmitRevision = async (orderId: string, resolutionNotes?: string) => {
