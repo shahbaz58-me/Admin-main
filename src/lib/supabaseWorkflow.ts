@@ -165,15 +165,112 @@ export async function adminPublishDelivery(input: {
   return data;
 }
 
+const MESSAGE_KIND_FALLBACK_CANDIDATES = [
+  'message',
+  'chat',
+  'comment',
+  'note',
+  'reply',
+  'admin',
+  'user',
+  'text',
+] as const;
+
+let cachedValidMessageKind: string | null = null;
+
+export function resetCachedMessageKindForTests(): void {
+  cachedValidMessageKind = null;
+}
+
+function isMessagesKindCheckError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const rec = error as Record<string, unknown>;
+  const code = typeof rec.code === 'string' ? rec.code : '';
+  const message = typeof rec.message === 'string' ? rec.message : '';
+  const details = typeof rec.details === 'string' ? rec.details : '';
+  const combined = `${message} ${details}`.toLowerCase();
+  return (
+    combined.includes('messages_kind_check') ||
+    (code === '23514' && combined.includes('kind'))
+  );
+}
+
+export interface InsertMessageOptions {
+  observedKinds?: string[];
+  client?: ReturnType<typeof requireSupabase>;
+}
+
+export async function insertMessageWithKindFallback(
+  input: TablesInsert<'messages'>,
+  options: InsertMessageOptions = {}
+): Promise<Tables<'messages'>> {
+  const client = options.client ?? requireSupabase();
+  const { kind: explicitKind, ...baseInput } = input;
+  const cleanExplicitKind =
+    typeof explicitKind === 'string' && explicitKind.trim() ? explicitKind.trim() : undefined;
+
+  const tryInsert = async (kindOverride?: string) => {
+    const payload: TablesInsert<'messages'> =
+      kindOverride !== undefined ? { ...baseInput, kind: kindOverride } : { ...baseInput };
+    return client.from('messages').insert(payload).select('*').single();
+  };
+
+  // Prefer explicit non-'text' kind, or cached valid kind, otherwise omit `kind`
+  // so PostgreSQL uses the column's own DEFAULT value.
+  const initialKind =
+    cleanExplicitKind && cleanExplicitKind !== 'text'
+      ? cleanExplicitKind
+      : cachedValidMessageKind ?? undefined;
+
+  const firstResult = await tryInsert(initialKind);
+  if (!firstResult.error) {
+    if (typeof firstResult.data?.kind === 'string' && firstResult.data.kind.trim()) {
+      cachedValidMessageKind = firstResult.data.kind.trim();
+    }
+    return firstResult.data;
+  }
+
+  if (!isMessagesKindCheckError(firstResult.error)) {
+    throw firstResult.error;
+  }
+
+  if (initialKind && initialKind === cachedValidMessageKind) {
+    cachedValidMessageKind = null;
+  }
+
+  const observed = (options.observedKinds ?? [])
+    .map((k) => (typeof k === 'string' ? k.trim() : ''))
+    .filter((k) => Boolean(k) && k !== 'system');
+
+  const candidates = Array.from(
+    new Set([
+      ...(cleanExplicitKind ? [cleanExplicitKind] : []),
+      ...observed,
+      ...MESSAGE_KIND_FALLBACK_CANDIDATES,
+    ])
+  ).filter((candidate) => candidate !== initialKind);
+
+  let lastError: unknown = firstResult.error;
+  for (const candidate of candidates) {
+    const attempt = await tryInsert(candidate);
+    if (!attempt.error) {
+      cachedValidMessageKind =
+        typeof attempt.data?.kind === 'string' && attempt.data.kind.trim()
+          ? attempt.data.kind.trim()
+          : candidate;
+      return attempt.data;
+    }
+    lastError = attempt.error;
+    if (!isMessagesKindCheckError(attempt.error)) {
+      throw attempt.error;
+    }
+  }
+
+  throw lastError;
+}
+
 export async function adminAddMessage(input: TablesInsert<'messages'>) {
-  const safeKind = !input.kind || input.kind === 'message' ? 'text' : input.kind;
-  const { data, error } = await requireSupabase()
-    .from('messages')
-    .insert({ ...input, kind: safeKind })
-    .select()
-    .single();
-  if (error) throw error;
-  return data;
+  return insertMessageWithKindFallback(input);
 }
 
 export async function adminSubscribeBriefs(

@@ -3,6 +3,7 @@ import { parseIsoTimestamp } from '../lib/orderMapper';
 import { Message } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { requireSupabase, supabase } from '../lib/supabase';
+import { insertMessageWithKindFallback } from '../lib/supabaseWorkflow';
 import type { Json, Tables } from '../lib/supabase.types';
 
 export interface MappedOrderMessage extends Message {
@@ -130,6 +131,7 @@ export function useOrderMessages(
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const markingReadRef = useRef<boolean>(false);
+  const observedKindsRef = useRef<string[]>([]);
 
   const briefId =
     parentCollection === 'orders' && sourceBriefId?.trim()
@@ -156,8 +158,16 @@ export function useOrderMessages(
       return;
     }
 
+    const rows = data ?? [];
+    observedKindsRef.current = Array.from(
+      new Set(
+        rows
+          .map((row) => (typeof row.kind === 'string' ? row.kind.trim() : ''))
+          .filter(Boolean)
+      )
+    );
     setError(null);
-    setMessages((data ?? []).map((row) => mapSupabaseMessage(row, briefId)));
+    setMessages(rows.map((row) => mapSupabaseMessage(row, briefId)));
     setLoading(false);
   }, [briefId, isAdmin]);
 
@@ -189,8 +199,16 @@ export function useOrderMessages(
         return;
       }
 
+      const rows = data ?? [];
+      observedKindsRef.current = Array.from(
+        new Set(
+          rows
+            .map((row) => (typeof row.kind === 'string' ? row.kind.trim() : ''))
+            .filter(Boolean)
+        )
+      );
       setError(null);
-      setMessages((data ?? []).map((row) => mapSupabaseMessage(row, briefId)));
+      setMessages(rows.map((row) => mapSupabaseMessage(row, briefId)));
       setLoading(false);
     };
 
@@ -244,23 +262,22 @@ export function useOrderMessages(
       const resolvedContent =
         trimmedContent || (attachments.length > 0 ? 'Sent an attachment' : '');
 
-      const { data, error: insertError } = await requireSupabase()
-        .from('messages')
-        .insert({
-          brief_id: briefId,
-          sender_id: user.uid,
-          sender_role: 'admin',
-          sender_name: (user.displayName || 'Press Ready Studio Admin').slice(0, 100),
-          content: resolvedContent,
-          kind: 'text',
-          attachments: attachments as unknown as NonNullable<Json>,
-          admin_read_at: new Date().toISOString(),
-          client_read_at: null,
-        })
-        .select('*')
-        .single();
-
-      if (insertError) {
+      let data: SupabaseMessageRow;
+      try {
+        data = await insertMessageWithKindFallback(
+          {
+            brief_id: briefId,
+            sender_id: user.uid,
+            sender_role: 'admin',
+            sender_name: (user.displayName || 'Press Ready Studio Admin').slice(0, 100),
+            content: resolvedContent,
+            attachments: attachments as unknown as NonNullable<Json>,
+            admin_read_at: new Date().toISOString(),
+            client_read_at: null,
+          },
+          { observedKinds: observedKindsRef.current }
+        );
+      } catch (insertError) {
         throw new Error(formatMessageError(insertError, 'Supabase rejected the chat message.'));
       }
 
