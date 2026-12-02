@@ -1473,24 +1473,25 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const resubmitRevision = async (orderId: string, resolutionNotes?: string) => {
     const order = getOrderOrThrow(orderId);
     const check = validateRevisionResubmit(order);
-    if (check.valid === false) {
-      throw new Error(check.error);
+    if (check.valid === false) throw new Error(check.error);
+    if (!isPaymentCleared(order.paymentStatus)) {
+      throw new Error('Payment must remain verified or waived before resubmitting a delivery.');
     }
 
-    const apiOutcome = await callPrivilegedOrderApi(
-      `/api/orders/${encodeURIComponent(orderId)}/deliver`,
-      {
-        setReadyForReview: true,
-        resolutionNotes: resolutionNotes?.trim(),
-      }
-    );
-
-    if (apiOutcome.handled) {
-      await refreshSupabaseOrders();
-      await triggerOrderStatusEmailIfNeeded(order, order.status, 'Delivered').catch(() => {});
-      return;
+    const { data: finalRows, error: filesError } = await requireSupabase()
+      .from('deliverables')
+      .select('id')
+      .eq('brief_id', orderId)
+      .eq('is_preview', false)
+      .limit(1);
+    if (filesError) throw filesError;
+    if (!finalRows?.length) {
+      throw new Error('Upload at least one private final file before resubmitting this revision.');
     }
 
+    // Reopen the existing private final files for review using the canonical
+    // database status workflow. No public or long-lived URL is generated.
+    await adminSetBriefStatus(orderId, 'Delivered', resolutionNotes?.trim());
     const now = new Date().toISOString();
     const updatedRevisions = resolveOpenRevisions(
       order.revisionHistory,
@@ -1499,9 +1500,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
     const updatedHistory = appendActivityEvent(order.activityHistory, {
       action: 'Revision Completed / Resubmit',
-      details: `Studio Admin resubmitted deliverables for client review.${
-        resolutionNotes ? ` Notes: ${resolutionNotes}` : ''
-      }`,
+      details: `Studio Admin resubmitted private deliverables for client review.${resolutionNotes ? ` Notes: ${resolutionNotes}` : ''}`,
       actorRole: 'admin',
       actorEmail: adminEmail || undefined,
       timestamp: now,
@@ -1511,15 +1510,14 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const clientEmailJsActive = isClientEmailJsConfigured();
 
     await updateSupabaseBrief(orderId, {
-      columns: { status: 'Delivered' },
       briefDataPatch: {
         status: 'Delivered',
         proofReadyAt: now,
+        downloadUnlocked: false,
         clientNotification: {
           type: 'order_delivered',
-          title: `Revised proof ready: ${order.orderNumber}`,
-          message:
-            'Your revised watermarked preview is ready for review. Accept final delivery or request additional edits.',
+          title: `Revised files ready: ${order.orderNumber}`,
+          message: 'Your revised private files are ready for review. Accept the final delivery or request another revision.',
           createdAt: now,
         },
         revisionHistory: updatedRevisions,
@@ -1538,13 +1536,13 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     await createNotification(
       'status_change',
       `Revision completed for ${order.orderNumber}`,
-      'Revised deliverables resubmitted and ready for client preview.',
+      'Revised private deliverables resubmitted and ready for client review.',
       orderId,
       order.orderNumber,
       `rev_resubmit_${now}`
     );
-
     await triggerOrderStatusEmailIfNeeded(order, order.status, 'Delivered').catch(() => {});
+    await refreshSupabaseOrders();
   };
 
   const clientAcceptDelivery = async (orderId: string, clientFeedback?: string) => {
