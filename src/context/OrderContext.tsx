@@ -37,6 +37,7 @@ import {
 import { subscribeSupabaseOrderList } from '../lib/supabaseOrderList';
 import {
   adminCreateNotification,
+  adminCreateBrief,
   adminDeleteDeliverable,
   adminInsertDeliverables,
   adminInsertOrderEvent,
@@ -888,45 +889,45 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const createOrder = async (orderData: Partial<Order>): Promise<string> => {
     requireAdminUser();
-    const clientUid = orderData.clientUid?.trim();
-    if (!clientUid) {
-      throw new Error('Manual brief creation requires an existing Supabase client user ID. Ask the client to create an account first.');
-    }
     const clientName = (orderData.clientName || '').trim();
     const clientEmail = (orderData.clientEmail || '').trim().toLowerCase();
-    if (!clientName || !clientEmail) throw new Error('Client name and email are required.');
-    const existingNumbers = orders.map((item) => item.orderNumber);
-    const orderNumber = orderData.orderNumber || (await import('../lib/validation')).generateNextOrderNumber(existingNumbers);
-    const payload = {
-      client_id: clientUid,
-      client_name: clientName.slice(0, 120),
-      client_email: clientEmail.slice(0, 128),
-      order_number: orderNumber,
-      status: 'Brief Submitted',
-      payment_status: 'unpaid',
-      currency: normalizeCurrency(orderData.currency),
-      delivery_time: orderData.turnaroundUrgency || null,
-      number_of_revisions: orderData.numberOfRevisions ?? null,
-      quote_amount: orderData.quoteAmount || 0,
-      payment_link: orderData.paymentLink || null,
-      payment_instructions: orderData.paymentInstructions || null,
-      brief_data: {
-        designName: orderData.designName || 'Untitled Artwork',
-        title: orderData.designName || 'Untitled Artwork',
-        briefInstructions: orderData.briefInstructions || '',
-        serviceType: orderData.serviceType || '',
-        printMethod: orderData.printMethod || '',
-        dimensions: orderData.dimensions || '',
-        colorRequirements: orderData.colorRequirements || '',
-        garmentType: orderData.garmentType || '',
-        numberOfItems: orderData.numberOfItems ?? null,
-        artworkComplexity: orderData.artworkComplexity || '',
-        referenceFiles: [],
-      },
+    const designName = (orderData.designName || '').trim();
+    if (!clientName || !clientEmail || !designName) {
+      throw new Error('Client name, valid email and artwork title are required.');
+    }
+    const briefData = {
+      designName,
+      title: designName,
+      briefInstructions: orderData.briefInstructions || '',
+      serviceType: orderData.serviceType || '',
+      printMethod: orderData.printMethod || '',
+      dimensions: orderData.dimensions || '',
+      colorRequirements: orderData.colorRequirements || '',
+      garmentType: orderData.garmentType || '',
+      numberOfItems: orderData.numberOfItems ?? null,
+      artworkComplexity: orderData.artworkComplexity || '',
+      referenceFiles: [],
     };
-    const { data, error } = await requireSupabase().from('briefs').insert(payload).select('id').single();
-    if (error) throw error;
-    return data.id;
+    const created = await adminCreateBrief({
+      clientEmail,
+      clientName,
+      designName,
+      briefData,
+      deliveryTime: orderData.turnaroundUrgency || null,
+      numberOfRevisions: orderData.numberOfRevisions ?? null,
+      quoteAmount: orderData.quoteAmount ?? 0,
+      currency: orderData.currency || 'USD',
+      paymentLink: orderData.paymentLink || null,
+    });
+    void createNotificationRef.current(
+      'new_brief',
+      `New brief submitted: ${created.order_number || created.id}`,
+      `${clientName} submitted "${designName}".`,
+      created.id,
+      created.order_number || '',
+      'brief_created'
+    ).catch(() => {});
+    return created.id;
   };
 
   const recordEmailDispatchStatus = async (
