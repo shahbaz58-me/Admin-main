@@ -27,12 +27,13 @@ function buildAdminUsername(email: string): string {
 }
 
 export const AdminAllowlistView: React.FC = () => {
-  const { user, adminEmail } = useAuth();
+  const { user, adminEmail, adminRole } = useAuth();
+  const isSuperAdmin = adminRole === 'superadmin';
   const [admins, setAdmins] = useState<SupabaseAdminEntry[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [newEmail, setNewEmail] = useState('');
-  const [newRole, setNewRole] = useState<'admin' | 'designer'>('admin');
+  const [newRole] = useState<'admin'>('admin');
   const [adding, setAdding] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -121,6 +122,11 @@ export const AdminAllowlistView: React.FC = () => {
     setErrorMsg(null);
     setSuccessMsg(null);
 
+    if (!isSuperAdmin) {
+      setErrorMsg('Only active superadmins can grant administrator access.');
+      return;
+    }
+
     const validation = validateAdminInviteInput({
       email: newEmail,
       role: newRole,
@@ -159,6 +165,7 @@ export const AdminAllowlistView: React.FC = () => {
         return;
       }
 
+      const previousProfileRole = profile.role;
       const { error: updateProfileErr } = await client
         .from('profiles')
         .update({ role: 'admin', updated_at: new Date().toISOString() })
@@ -173,7 +180,7 @@ export const AdminAllowlistView: React.FC = () => {
           user_id: profile.id,
           email: targetEmail,
           username: buildAdminUsername(targetEmail),
-          role: validation.record.role,
+          role: 'admin',
           is_active: true,
           updated_at: new Date().toISOString(),
         },
@@ -181,11 +188,21 @@ export const AdminAllowlistView: React.FC = () => {
       );
 
       if (upsertAdminErr) {
+        if (previousProfileRole !== 'admin') {
+          try {
+            await client
+              .from('profiles')
+              .update({ role: previousProfileRole, updated_at: new Date().toISOString() })
+              .eq('id', profile.id);
+          } catch {
+            // Best-effort rollback of profile role on failure
+          }
+        }
         throw upsertAdminErr;
       }
 
       setSuccessMsg(
-        `Granted ${validation.record.role} access for ${targetEmail} in Supabase.`
+        `Granted admin access for ${targetEmail} in Supabase.`
       );
       setNewEmail('');
       await loadDirectory();
@@ -201,6 +218,12 @@ export const AdminAllowlistView: React.FC = () => {
     if (!revokeTarget) return;
     setErrorMsg(null);
     setSuccessMsg(null);
+
+    if (!isSuperAdmin) {
+      setErrorMsg('Only active superadmins can revoke administrator access.');
+      setRevokeTarget(null);
+      return;
+    }
 
     const targetEntry = admins.find((a) => a.id === revokeTarget.id);
     if (revokeTarget.id === user?.uid || targetEntry?.role === 'superadmin') {
@@ -324,10 +347,12 @@ export const AdminAllowlistView: React.FC = () => {
         <div>
           <h3 className="text-sm font-semibold text-[#1D1D1F] flex items-center gap-2">
             <UserPlus className="w-4 h-4 text-emerald-600" />
-            <span>Assign Admin or Pre-Press Designer Role</span>
+            <span>Assign Administrator Role</span>
           </h3>
           <p className="text-xs text-[#86868B] mt-0.5">
-            Promotes an existing Supabase Auth profile and records an active entry in <code className="font-mono">public.admins</code>.
+            {isSuperAdmin
+              ? <>Promotes an existing Supabase Auth profile and records an active entry in <code className="font-mono">public.admins</code>.</>
+              : 'Read-only directory view. Only superadmins can grant or revoke administrator privileges.'}
           </p>
         </div>
 
@@ -335,25 +360,26 @@ export const AdminAllowlistView: React.FC = () => {
           <input
             type="email"
             required
+            disabled={!isSuperAdmin || adding}
             value={newEmail}
             onChange={(e) => setNewEmail(e.target.value)}
-            placeholder="designer@pressreadyart.com"
-            className="flex-1 px-4 py-2 text-xs bg-[#F5F5F7] border border-black/[0.08] rounded-xl text-[#1D1D1F] placeholder-[#86868B] focus:outline-none focus:bg-white focus:ring-2 focus:ring-black/10 font-mono transition-all"
+            placeholder="admin@pressreadyart.com"
+            className="flex-1 px-4 py-2 text-xs bg-[#F5F5F7] border border-black/[0.08] rounded-xl text-[#1D1D1F] placeholder-[#86868B] focus:outline-none focus:bg-white focus:ring-2 focus:ring-black/10 font-mono transition-all disabled:opacity-60"
           />
 
           <select
             value={newRole}
-            onChange={(e) => setNewRole(e.target.value as 'admin' | 'designer')}
-            className="px-3.5 py-2 text-xs bg-[#F5F5F7] border border-black/[0.08] rounded-xl text-[#1D1D1F] font-medium focus:outline-none focus:bg-white focus:ring-2 focus:ring-black/10 transition-all"
+            disabled
+            aria-label="Administrator Role"
+            className="px-3.5 py-2 text-xs bg-[#F5F5F7] border border-black/[0.08] rounded-xl text-[#1D1D1F] font-medium focus:outline-none focus:bg-white focus:ring-2 focus:ring-black/10 transition-all disabled:opacity-75"
           >
             <option value="admin">Admin (Full Access)</option>
-            <option value="designer">Pre-Press Designer (Art &amp; Deliverables)</option>
           </select>
 
           <button
             type="submit"
-            disabled={adding}
-            className="px-5 py-2 text-xs font-semibold text-white bg-[#1D1D1F] hover:bg-black rounded-xl transition-all shadow-xs disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            disabled={!isSuperAdmin || adding}
+            className="px-5 py-2 text-xs font-semibold text-white bg-[#1D1D1F] hover:bg-black rounded-xl transition-all shadow-xs disabled:opacity-50 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
           >
             {adding ? 'Saving...' : 'Grant Access'}
           </button>
@@ -419,7 +445,7 @@ export const AdminAllowlistView: React.FC = () => {
                     <span className="text-[11px] px-2.5 py-0.5 rounded-full font-mono font-medium bg-black/[0.04] text-[#1D1D1F] border border-black/[0.06]">
                       {admin.role}
                     </span>
-                    {!isProtectedSuperAdmin && !isSelf && admin.isActive && (
+                    {isSuperAdmin && !isProtectedSuperAdmin && !isSelf && admin.isActive && (
                       <button
                         onClick={() =>
                           setRevokeTarget({ id: admin.id, email: admin.email })

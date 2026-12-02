@@ -241,6 +241,9 @@ export function useOrderMessages(
       const trimmedContent = content.trim().slice(0, 2000);
       if (!briefId || (!trimmedContent && attachments.length === 0)) return;
 
+      const resolvedContent =
+        trimmedContent || (attachments.length > 0 ? 'Sent an attachment' : '');
+
       const { data, error: insertError } = await requireSupabase()
         .from('messages')
         .insert({
@@ -248,8 +251,8 @@ export function useOrderMessages(
           sender_id: user.uid,
           sender_role: 'admin',
           sender_name: (user.displayName || 'Press Ready Studio Admin').slice(0, 100),
-          content: trimmedContent,
-          kind: 'message',
+          content: resolvedContent,
+          kind: 'text',
           attachments: attachments as unknown as NonNullable<Json>,
           admin_read_at: new Date().toISOString(),
           client_read_at: null,

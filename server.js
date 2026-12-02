@@ -1002,6 +1002,59 @@ function createApiApp(deps = {}) {
     next();
   });
   app.use(express.json({ limit: "128kb" }));
+  app.post("/api/auth/admin-login", async (req, res) => {
+    const raw = req.body;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      res.status(400).json({ error: "Invalid request body." });
+      return;
+    }
+    const { url, anonKey } = getSupabaseServerConfig();
+    if (!url || !anonKey) {
+      res.status(503).json({ error: "Authentication service is not configured." });
+      return;
+    }
+    const bodyRecord = raw;
+    const forwardBody = bodyRecord.action === "challenge" ? { action: "challenge" } : {
+      ...typeof bodyRecord.username === "string" ? { username: bodyRecord.username } : {},
+      ...typeof bodyRecord.password === "string" ? { password: bodyRecord.password } : {},
+      ...typeof bodyRecord.captchaToken === "string" ? { captchaToken: bodyRecord.captchaToken } : {},
+      ...bodyRecord.powChallenge && typeof bodyRecord.powChallenge === "object" ? { powChallenge: bodyRecord.powChallenge } : {},
+      ...typeof bodyRecord.powNonce === "string" ? { powNonce: bodyRecord.powNonce } : {}
+    };
+    const forwardHeaders = {
+      "Content-Type": "application/json",
+      apikey: anonKey,
+      Authorization: `Bearer ${anonKey}`
+    };
+    const cfIp = String(req.headers["cf-connecting-ip"] || "").trim();
+    const xff = String(req.headers["x-forwarded-for"] || "").trim();
+    const ua = String(req.headers["user-agent"] || "").trim();
+    if (cfIp) forwardHeaders["cf-connecting-ip"] = cfIp.slice(0, 64);
+    if (xff) forwardHeaders["x-forwarded-for"] = xff.slice(0, 128);
+    else if (req.ip) forwardHeaders["x-forwarded-for"] = req.ip.slice(0, 64);
+    if (ua) forwardHeaders["user-agent"] = ua.slice(0, 256);
+    try {
+      const upstream = await fetch(`${url}/functions/v1/admin-login`, {
+        method: "POST",
+        headers: forwardHeaders,
+        body: JSON.stringify(forwardBody)
+      });
+      const retryAfter = upstream.headers.get("retry-after");
+      if (retryAfter) {
+        res.setHeader("Retry-After", retryAfter);
+      }
+      const text = await upstream.text();
+      let jsonBody;
+      try {
+        jsonBody = text ? JSON.parse(text) : {};
+      } catch {
+        jsonBody = { error: "Unexpected upstream authentication response." };
+      }
+      res.status(upstream.status).json(jsonBody);
+    } catch {
+      res.status(502).json({ error: "Authentication service is temporarily unreachable." });
+    }
+  });
   app.get("/api/sync/status", async (req, res) => {
     const adminCtx = await verifyBearerAdminToken(req, res, deps);
     if (!adminCtx) return;

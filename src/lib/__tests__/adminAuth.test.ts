@@ -185,6 +185,54 @@ describe('adminAuth challenge & Edge Function login flow', () => {
     expect(bodySent.username).toBe('PressAdmin');
     expect(result.admin.username).toBe('PressAdmin');
   });
+
+  it('falls back to /api/auth/admin-login when direct Edge Function returns 403 Origin not allowed', async () => {
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Origin not allowed.' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            session: {
+              access_token: 'proxy-access-tok',
+              refresh_token: 'proxy-refresh-tok',
+              expires_in: 3600,
+              token_type: 'bearer',
+            },
+            admin: {
+              id: 'admin-uuid-1',
+              username: 'PressAdmin',
+              role: 'superadmin',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+    const result = await loginAdminWithCredentials({
+      username: 'PressAdmin',
+      password: 'ValidPassword123',
+      captchaToken: 'turnstile-tok',
+      supabaseUrl: 'https://gjafmjbsnkkoofxhybky.supabase.co',
+      anonKey: 'anon-test-key',
+      fetchImpl: mockFetch as unknown as typeof fetch,
+      secureTransportOverride: true,
+      allowSameOriginProxyFallback: true,
+    });
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(mockFetch.mock.calls[0][0]).toBe(
+      'https://gjafmjbsnkkoofxhybky.supabase.co/functions/v1/admin-login'
+    );
+    expect(mockFetch.mock.calls[1][0]).toBe('/api/auth/admin-login');
+    expect(result.session.access_token).toBe('proxy-access-tok');
+    expect(result.admin.role).toBe('superadmin');
+  });
 });
 
 describe('Strict Database-Backed Admin Session Verification', () => {
@@ -201,6 +249,7 @@ describe('Strict Database-Backed Admin Session Verification', () => {
     },
     adminRecord: {
       id: 'uid-admin-1',
+      email: 'ops@pressreadyart.com',
       role: 'superadmin',
       username: 'PressAdmin',
       is_active: true,
@@ -295,6 +344,12 @@ describe('Strict Database-Backed Admin Session Verification', () => {
       isVerifiedAdminSessionClaims({
         ...validSessionInput,
         profile: { ...validSessionInput.profile, email: 'spoofed@pressreadyart.com' },
+      })
+    ).toBe(false);
+    expect(
+      isVerifiedAdminSessionClaims({
+        ...validSessionInput,
+        adminRecord: { ...validSessionInput.adminRecord, email: 'other@pressreadyart.com' },
       })
     ).toBe(false);
   });

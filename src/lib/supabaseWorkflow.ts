@@ -166,7 +166,12 @@ export async function adminPublishDelivery(input: {
 }
 
 export async function adminAddMessage(input: TablesInsert<'messages'>) {
-  const { data, error } = await requireSupabase().from('messages').insert(input).select().single();
+  const safeKind = !input.kind || input.kind === 'message' ? 'text' : input.kind;
+  const { data, error } = await requireSupabase()
+    .from('messages')
+    .insert({ ...input, kind: safeKind })
+    .select()
+    .single();
   if (error) throw error;
   return data;
 }

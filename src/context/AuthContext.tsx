@@ -97,9 +97,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           supabase.rpc('admin_get_my_profile'),
         ]);
 
-        const adminProfileRow = Array.isArray(adminProfileRows)
-          ? adminProfileRows[0]
-          : adminProfileRows;
+        let resolvedAdminRecord: {
+          id?: string | null;
+          email?: string | null;
+          role?: string | null;
+          username?: string | null;
+          is_active?: boolean | null;
+        } | null = Array.isArray(adminProfileRows)
+          ? (adminProfileRows[0] ?? null)
+          : (adminProfileRows ?? null);
+        let resolvedAdminError = Boolean(adminProfileErr);
+
+        const isMissingProfileRpc =
+          adminProfileErr !== null &&
+          (adminProfileErr.code === 'PGRST202' ||
+            /admin_get_my_profile|could not find the function|does not exist/i.test(
+              adminProfileErr.message || ''
+            ));
+
+        if (isMissingProfileRpc) {
+          const { data: fallbackAdminRow, error: fallbackAdminErr } = await supabase
+            .from('admins')
+            .select('user_id, email, role, username, is_active')
+            .eq('user_id', sessionUser.id)
+            .maybeSingle();
+
+          resolvedAdminError = Boolean(fallbackAdminErr);
+          resolvedAdminRecord = fallbackAdminRow
+            ? {
+                id: fallbackAdminRow.user_id,
+                email: fallbackAdminRow.email,
+                role: fallbackAdminRow.role,
+                username: fallbackAdminRow.username,
+                is_active: fallbackAdminRow.is_active === true,
+              }
+            : null;
+        }
 
         const userMeta = sessionUser as User & {
           confirmed_at?: string | null;
@@ -109,7 +142,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const authorized =
           !profileErr &&
           !isAdminErr &&
-          !adminProfileErr &&
+          !resolvedAdminError &&
           isVerifiedAdminSessionClaims({
             uid: sessionUser.id,
             email: sessionUser.email,
@@ -118,18 +151,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             userRole: sessionUser.role,
             bannedUntil: userMeta.banned_until,
             profile,
-            adminRecord: adminProfileRow
+            adminRecord: resolvedAdminRecord
               ? {
-                  id: adminProfileRow.id,
-                  role: adminProfileRow.role,
-                  username: adminProfileRow.username,
-                  is_active: true,
+                  id: resolvedAdminRecord.id,
+                  email: resolvedAdminRecord.email,
+                  role: resolvedAdminRecord.role,
+                  username: resolvedAdminRecord.username,
+                  is_active: resolvedAdminRecord.is_active !== false,
                 }
               : null,
             isAdminRpcResult: isAdminRpc === true,
           });
 
-        if (!authorized || !profile || !adminProfileRow) {
+        if (!authorized || !profile || !resolvedAdminRecord) {
           await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
           clearAuthState(UNAUTHORIZED_ACCESS_ERROR);
           return;
@@ -138,10 +172,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (!mountedRef.current) return;
 
         const resolvedUsername =
-          adminProfileRow.username?.trim() || options.preferredUsername?.trim() || undefined;
+          resolvedAdminRecord.username?.trim() || options.preferredUsername?.trim() || undefined;
         const resolvedDisplay =
           profile.full_name?.trim() || resolvedUsername || sessionUser.email || 'Studio Admin';
-        const resolvedRole = normalizeAdminRole(adminProfileRow.role) || 'admin';
+        const resolvedRole = normalizeAdminRole(resolvedAdminRecord.role) || 'admin';
 
         setUser({
           uid: sessionUser.id,

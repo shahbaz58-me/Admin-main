@@ -448,4 +448,29 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
     const badJsonBody = (await badJsonResp.json()) as { success: boolean; error: string };
     expect(badJsonBody.success).toBe(false);
   });
+
+  it('validates body type and enforces origin checks on /api/auth/admin-login', async () => {
+    const { adapter } = createMockSupabaseAdapter();
+    const { server, baseUrl } = await startTestServer(adapter, tokens);
+    activeServers.push(server);
+
+    const arrayBodyResp = await fetch(`${baseUrl}/api/auth/admin-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(['invalid']),
+    });
+    expect(arrayBodyResp.status).toBe(400);
+    const arrayJson = (await arrayBodyResp.json()) as { error: string };
+    expect(arrayJson.error).toContain('Invalid request body');
+
+    const badOriginResp = await fetch(`${baseUrl}/api/auth/admin-login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://untrusted-site.example.com',
+      },
+      body: JSON.stringify({ action: 'challenge' }),
+    });
+    expect(badOriginResp.status).toBe(403);
+  });
 });

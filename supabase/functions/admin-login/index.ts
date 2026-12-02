@@ -102,6 +102,8 @@ function resolveCorsHeaders(req: Request): Record<string, string> | null {
   const configuredRaw = Deno.env.get('ADMIN_ALLOWED_ORIGINS')?.trim() || '';
   const defaultAllowedOrigins = [
     'https://ais-dev-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+    'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+    'http://localhost:3000',
   ];
   const allowedList = configuredRaw
     ? configuredRaw.split(',').map((s: string) => s.trim()).filter(Boolean)
