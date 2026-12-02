@@ -85,6 +85,7 @@ function mapSupabaseMessage(row: SupabaseMessageRow, briefId: string): MappedOrd
     senderId: row.sender_id,
     senderUid: row.sender_id,
     senderName: row.sender_name || (senderRole === 'admin' ? 'Press Ready Studio Admin' : 'Client'),
+    senderEmail: '',
     senderRole,
     role: senderRole,
     content,
