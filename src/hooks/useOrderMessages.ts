@@ -189,14 +189,18 @@ export function useOrderMessages(
           sender_role: 'admin',
           sender_name: (user.displayName || 'Press Ready Studio Admin').slice(0, 100),
           content: trimmedContent,
-          kind: 'text',
+          // Match the allowed public.messages.kind constraint.
+          kind: 'message',
           attachments: attachments as unknown as NonNullable<Json>,
           admin_read_at: new Date().toISOString(),
           client_read_at: null,
         });
 
       if (error) {
-        throw error;
+        const details = [error.message, error.code, error.details]
+          .filter((value): value is string => typeof value === 'string' && value.trim())
+          .join(' · ');
+        throw new Error(details || 'Supabase rejected the chat message.');
       }
     },
     [briefId, user?.uid, user?.displayName]
