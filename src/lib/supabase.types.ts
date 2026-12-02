@@ -546,6 +546,7 @@ export type Database = {
       admin_review_payment_proof: { Args: { p_proof_id: string; p_decision: string }; Returns: Tables<'payment_proofs'> }
       admin_publish_delivery: { Args: { p_brief_id: string; p_name: string; p_storage_path: string; p_content_type: string; p_size_bytes: number; p_is_preview?: boolean; p_notes?: string | null; p_idempotency_key?: string | null }; Returns: Tables<'deliverables'> }
       admin_create_notification: { Args: { p_recipient_id: string; p_brief_id: string | null; p_type: string; p_title: string; p_body: string }; Returns: Tables<'notifications'> }
+      admin_create_brief: { Args: { p_client_email: string; p_client_name: string; p_design_name: string; p_brief_data?: Json; p_delivery_time?: string | null; p_number_of_revisions?: number | null; p_quote_amount?: number; p_currency?: string; p_payment_link?: string | null }; Returns: Tables<'briefs'> }
       admin_send_payment_request: { Args: { p_brief_id: string; p_amount: number; p_currency: string; p_payment_link: string | null; p_payment_instructions: string | null; p_quote_breakdown: string | null; p_review_notes: string | null; p_delivery_time: string | null; p_number_of_revisions: number | null }; Returns: Tables<'briefs'> }
       admin_update_brief_status: { Args: { p_brief_id: string; p_status: string; p_note?: string | null }; Returns: Tables<'briefs'> }
       client_accept_delivery: { Args: { p_brief_id: string }; Returns: Tables<'briefs'> }
