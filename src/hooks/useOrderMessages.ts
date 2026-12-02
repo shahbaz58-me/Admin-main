@@ -1,16 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  collection,
-  onSnapshot,
-  addDoc,
-  doc,
-  writeBatch,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { parseIsoTimestamp } from '../lib/orderMapper';
-import { normalizeEmail } from '../lib/validation';
 import { Message } from '../types';
 import { useAuth } from '../context/AuthContext';
+import { requireSupabase, supabase } from '../lib/supabase';
+import type { Json, Tables } from '../lib/supabase.types';
 
 export interface MappedOrderMessage extends Message {
   senderUid?: string;
@@ -24,43 +17,7 @@ export interface MappedOrderMessage extends Message {
   _sourceParentId?: string;
 }
 
-function extractMessageContent(data: Record<string, unknown>): string {
-  const candidates = [data.content, data.text, data.message, data.body];
-  for (const val of candidates) {
-    if (typeof val === 'string' && val.trim().length > 0) {
-      return val;
-    }
-  }
-  if (data.message && typeof data.message === 'object') {
-    const nested = data.message as Record<string, unknown>;
-    if (typeof nested.text === 'string' && nested.text.trim()) return nested.text;
-    if (typeof nested.content === 'string' && nested.content.trim()) return nested.content;
-  }
-  if (data.content && typeof data.content === 'object') {
-    const nested = data.content as Record<string, unknown>;
-    if (typeof nested.text === 'string' && nested.text.trim()) return nested.text;
-  }
-  return '';
-}
-
-function normalizeSenderRole(data: Record<string, unknown>): 'admin' | 'client' {
-  if (data.isAdmin === true) return 'admin';
-  const rawSenderObj =
-    data.sender && typeof data.sender === 'object'
-      ? (data.sender as Record<string, unknown>)
-      : null;
-  const rawRole =
-    data.senderRole ??
-    data.role ??
-    data.senderType ??
-    data.from ??
-    rawSenderObj?.role ??
-    (typeof data.sender === 'string' ? data.sender : undefined);
-  if (typeof rawRole === 'string' && rawRole.trim().toLowerCase() === 'admin') {
-    return 'admin';
-  }
-  return 'client';
-}
+type SupabaseMessageRow = Tables<'messages'>;
 
 function normalizeAttachments(
   raw: unknown
@@ -77,30 +34,30 @@ function normalizeAttachments(
         url,
       });
     } else if (item && typeof item === 'object') {
-      const f = item as Record<string, unknown>;
+      const file = item as Record<string, unknown>;
       const url =
-        typeof f.url === 'string'
-          ? f.url.trim()
-          : typeof f.downloadUrl === 'string'
-          ? f.downloadUrl.trim()
-          : typeof f.fileUrl === 'string'
-          ? f.fileUrl.trim()
+        typeof file.url === 'string'
+          ? file.url.trim()
+          : typeof file.downloadUrl === 'string'
+          ? file.downloadUrl.trim()
+          : typeof file.fileUrl === 'string'
+          ? file.fileUrl.trim()
           : '';
       const storagePath =
-        typeof f.storagePath === 'string' && f.storagePath.trim()
-          ? f.storagePath.trim()
+        typeof file.storagePath === 'string' && file.storagePath.trim()
+          ? file.storagePath.trim()
           : undefined;
       if (!url && !storagePath) continue;
       const name =
-        (typeof f.name === 'string' && f.name.trim()) ||
-        (typeof f.fileName === 'string' && f.fileName.trim()) ||
-        (typeof f.title === 'string' && f.title.trim()) ||
+        (typeof file.name === 'string' && file.name.trim()) ||
+        (typeof file.fileName === 'string' && file.fileName.trim()) ||
+        (typeof file.title === 'string' && file.title.trim()) ||
         `attachment_${i + 1}`;
       const size =
-        typeof f.size === 'string' && f.size.trim()
-          ? f.size.trim()
-          : typeof f.fileSize === 'string' && f.fileSize.trim()
-          ? f.fileSize.trim()
+        typeof file.size === 'string' && file.size.trim()
+          ? file.size.trim()
+          : typeof file.fileSize === 'string' && file.fileSize.trim()
+          ? file.fileSize.trim()
           : undefined;
       result.push({
         name,
@@ -113,136 +70,35 @@ function normalizeAttachments(
   return result;
 }
 
-export function mapFirestoreDocToMessage(
-  docSnap: { id: string; data: () => Record<string, unknown> | undefined },
-  orderId: string,
-  sourceMeta?: { collection: 'briefs' | 'orders'; parentId: string }
-): MappedOrderMessage {
-  const raw = typeof docSnap.data === 'function' ? docSnap.data() : undefined;
-  const data: Record<string, unknown> = raw && typeof raw === 'object' ? raw : {};
-  const rawSenderObj =
-    data.sender && typeof data.sender === 'object'
-      ? (data.sender as Record<string, unknown>)
-      : null;
-
-  const senderRole = normalizeSenderRole(data);
-  const senderUid =
-    (typeof data.senderUid === 'string' && data.senderUid.trim()) ||
-    (typeof data.senderId === 'string' && data.senderId.trim()) ||
-    (typeof data.uid === 'string' && data.uid.trim()) ||
-    (typeof data.userId === 'string' && data.userId.trim()) ||
-    (typeof data.authorId === 'string' && data.authorId.trim()) ||
-    (typeof rawSenderObj?.uid === 'string' && rawSenderObj.uid.trim()) ||
-    (typeof rawSenderObj?.id === 'string' && rawSenderObj.id.trim()) ||
-    '';
-  const senderId = senderUid;
-
-  const senderName =
-    (typeof data.senderName === 'string' && data.senderName.trim()) ||
-    (typeof data.name === 'string' && data.name.trim()) ||
-    (typeof data.authorName === 'string' && data.authorName.trim()) ||
-    (typeof data.displayName === 'string' && data.displayName.trim()) ||
-    (typeof rawSenderObj?.name === 'string' && rawSenderObj.name.trim()) ||
-    (senderRole === 'admin' ? 'Press Ready Studio Admin' : 'Client');
-
-  const senderEmail =
-    (typeof data.senderEmail === 'string' && data.senderEmail.trim()) ||
-    (typeof data.email === 'string' && data.email.trim()) ||
-    (typeof rawSenderObj?.email === 'string' && rawSenderObj.email.trim()) ||
-    '';
-
-  const clientEmail =
-    typeof data.clientEmail === 'string' && data.clientEmail.trim()
-      ? normalizeEmail(data.clientEmail)
-      : undefined;
-
-  const content = extractMessageContent(data);
-  const text = content;
-  const attachments = normalizeAttachments(data.attachments ?? data.files);
-  const files = attachments;
-  const createdAt = parseIsoTimestamp(
-    data.createdAt ?? data.timestamp ?? data.sentAt ?? data.created_at
-  );
-  const timestamp = createdAt;
-  const sentAt = createdAt;
-
-  const hasGenericRead = data.read === true || data.isRead === true;
-  const readByAdmin =
-    typeof data.readByAdmin === 'boolean'
-      ? data.readByAdmin
-      : senderRole === 'admin'
-      ? true
-      : hasGenericRead;
-  const readByClient =
-    typeof data.readByClient === 'boolean'
-      ? data.readByClient
-      : senderRole === 'client'
-      ? true
-      : hasGenericRead;
-  const read = senderRole === 'admin' ? readByClient : readByAdmin;
+function mapSupabaseMessage(row: SupabaseMessageRow, briefId: string): MappedOrderMessage {
+  const senderRole: 'admin' | 'client' =
+    row.sender_role.trim().toLowerCase() === 'admin' ? 'admin' : 'client';
+  const content = row.content || '';
+  const attachments = normalizeAttachments(row.attachments);
+  const createdAt = parseIsoTimestamp(row.created_at);
+  const readByAdmin = Boolean(row.admin_read_at);
+  const readByClient = Boolean(row.client_read_at);
 
   return {
-    id: docSnap.id,
-    orderId,
-    senderId,
-    senderUid,
-    senderName,
+    id: row.id,
+    orderId: briefId,
+    senderId: row.sender_id,
+    senderUid: row.sender_id,
+    senderName: row.sender_name || (senderRole === 'admin' ? 'Press Ready Studio Admin' : 'Client'),
     senderRole,
     role: senderRole,
-    senderEmail,
-    ...(clientEmail ? { clientEmail } : {}),
     content,
-    text,
+    text: content,
     attachments,
-    files,
+    files: attachments,
     readByAdmin,
     readByClient,
-    read,
+    read: senderRole === 'admin' ? readByClient : readByAdmin,
     createdAt,
-    timestamp,
-    sentAt,
-    ...(sourceMeta
-      ? { _sourceCollection: sourceMeta.collection, _sourceParentId: sourceMeta.parentId }
-      : {}),
-  };
-}
-
-export function buildAdminMessagePayload(params: {
-  senderId: string;
-  senderName?: string | null;
-  senderEmail?: string | null;
-  clientEmail?: string | null;
-  content: string;
-  attachments?: { name: string; url: string; size?: string; storagePath?: string }[];
-  now?: string;
-}) {
-  const normalizedClientEmail = normalizeEmail(params.clientEmail).slice(0, 128);
-  const normalizedSenderEmail = params.senderEmail
-    ? normalizeEmail(params.senderEmail).slice(0, 128)
-    : '';
-  const trimmedContent = params.content.trim().slice(0, 2000);
-  const normalizedAttachments = params.attachments ?? [];
-  const nowIso = (params.now || new Date().toISOString()).slice(0, 64);
-
-  return {
-    senderId: params.senderId,
-    senderUid: params.senderId,
-    senderName: (params.senderName || 'Press Ready Studio Admin').slice(0, 100),
-    senderRole: 'admin' as const,
-    role: 'admin' as const,
-    senderEmail: normalizedSenderEmail,
-    ...(normalizedClientEmail ? { clientEmail: normalizedClientEmail } : {}),
-    content: trimmedContent,
-    text: trimmedContent,
-    attachments: normalizedAttachments,
-    files: normalizedAttachments,
-    readByAdmin: true,
-    readByClient: false,
-    read: false,
-    createdAt: nowIso,
-    timestamp: nowIso,
-    sentAt: nowIso,
-    lastSyncedBy: 'admin_panel' as const,
+    timestamp: createdAt,
+    sentAt: createdAt,
+    _sourceCollection: 'briefs',
+    _sourceParentId: briefId,
   };
 }
 
@@ -250,167 +106,124 @@ export function useOrderMessages(
   orderId: string | null,
   parentCollection: 'briefs' | 'orders' = 'briefs',
   sourceBriefId?: string | null,
-  clientEmail?: string | null
+  _clientEmail?: string | null
 ) {
   const { user, isAdmin } = useAuth();
   const [messages, setMessages] = useState<MappedOrderMessage[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const markingReadRef = useRef<boolean>(false);
 
+  const briefId =
+    parentCollection === 'orders' && sourceBriefId?.trim()
+      ? sourceBriefId.trim()
+      : orderId;
+
   useEffect(() => {
-    if (!orderId || !isAdmin) {
+    if (!briefId || !isAdmin || !supabase) {
       setMessages([]);
       setLoading(false);
       return;
     }
 
+    let active = true;
+    const client = supabase;
     setLoading(true);
-    const primaryMessagesPath = `${parentCollection}/${orderId}/messages`;
 
-    // Also subscribe to canonical /briefs/{sourceBriefId || orderId}/messages if the
-    // order lives in legacy /orders or references a distinct sourceBriefId, so no client
-    // messages are missed regardless of which collection received them.
-    const cleanSourceBriefId =
-      typeof sourceBriefId === 'string' && sourceBriefId.trim() ? sourceBriefId.trim() : null;
-    const secondaryBriefId =
-      parentCollection === 'orders'
-        ? cleanSourceBriefId || orderId
-        : cleanSourceBriefId && cleanSourceBriefId !== orderId
-        ? cleanSourceBriefId
-        : null;
-    const secondaryMessagesPath = secondaryBriefId
-      ? `briefs/${secondaryBriefId}/messages`
-      : null;
+    const refreshMessages = async () => {
+      const { data, error } = await client
+        .from('messages')
+        .select('*')
+        .eq('brief_id', briefId)
+        .order('created_at', { ascending: true });
 
-    let primaryMap = new Map<string, MappedOrderMessage>();
-    let secondaryMap = new Map<string, MappedOrderMessage>();
+      if (!active) return;
+      if (error) {
+        console.error('Failed to load admin messages from Supabase:', error);
+        setMessages([]);
+        setLoading(false);
+        return;
+      }
 
-    const publishMerged = () => {
-      const merged = new Map<string, MappedOrderMessage>();
-      primaryMap.forEach((msg, id) => merged.set(id, msg));
-      // Canonical /briefs takes precedence if the same message ID exists in both
-      secondaryMap.forEach((msg, id) => merged.set(id, msg));
-
-      const sorted = Array.from(merged.values()).sort((a, b) => {
-        const ta = new Date(a.createdAt).getTime();
-        const tb = new Date(b.createdAt).getTime();
-        return (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0);
-      });
-      setMessages(sorted);
+      setMessages((data ?? []).map((row) => mapSupabaseMessage(row, briefId)));
       setLoading(false);
     };
 
-    // Query without orderBy('createdAt') so documents using 'timestamp' / 'sentAt'
-    // instead of 'createdAt' are never silently dropped by Firestore.
-    const unsubPrimary = onSnapshot(
-      collection(db, primaryMessagesPath),
-      (snapshot) => {
-        const nextMap = new Map<string, MappedOrderMessage>();
-        snapshot.forEach((docSnap) => {
-          nextMap.set(
-            docSnap.id,
-            mapFirestoreDocToMessage(docSnap, orderId, {
-              collection: parentCollection,
-              parentId: orderId,
-            })
-          );
-        });
-        primaryMap = nextMap;
-        publishMerged();
-      },
-      (error) => {
-        setLoading(false);
-        try {
-          handleFirestoreError(error, OperationType.LIST, primaryMessagesPath);
-        } catch {
-          // Logged via handleFirestoreError
-        }
-      }
-    );
+    void refreshMessages();
 
-    let unsubSecondary: (() => void) | null = null;
-    if (secondaryMessagesPath && secondaryMessagesPath !== primaryMessagesPath && secondaryBriefId) {
-      unsubSecondary = onSnapshot(
-        collection(db, secondaryMessagesPath),
-        (snapshot) => {
-          const nextMap = new Map<string, MappedOrderMessage>();
-          snapshot.forEach((docSnap) => {
-            nextMap.set(
-              docSnap.id,
-              mapFirestoreDocToMessage(docSnap, orderId, {
-                collection: 'briefs',
-                parentId: secondaryBriefId,
-              })
-            );
-          });
-          secondaryMap = nextMap;
-          publishMerged();
+    const channel = client
+      .channel(`admin-brief-messages-${briefId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'messages',
+          filter: `brief_id=eq.${briefId}`,
         },
         () => {
-          // Secondary fallback listener failure should not block primary thread
+          void refreshMessages();
         }
-      );
-    }
+      )
+      .subscribe();
 
     return () => {
-      unsubPrimary();
-      if (unsubSecondary) unsubSecondary();
+      active = false;
+      void client.removeChannel(channel);
     };
-  }, [orderId, parentCollection, sourceBriefId, isAdmin]);
+  }, [briefId, isAdmin]);
 
   const sendMessage = useCallback(
     async (
       content: string,
-      attachments: { name: string; url: string; size?: string; storagePath?: string }[] = [],
-      clientEmailOverride?: string | null
+      attachments: { name: string; url: string; size?: string; storagePath?: string }[] = []
     ) => {
-      if (!orderId || !content.trim() || !user?.uid) return;
+      if (!briefId || !content.trim() || !user?.uid) return;
 
-      const messagesPath = `${parentCollection}/${orderId}/messages`;
-      const payload = buildAdminMessagePayload({
-        senderId: user.uid,
-        senderName: user.displayName,
-        senderEmail: user.email,
-        clientEmail: clientEmailOverride ?? clientEmail,
-        content,
-        attachments,
-      });
+      const trimmedContent = content.trim().slice(0, 2000);
+      const { error } = await requireSupabase()
+        .from('messages')
+        .insert({
+          brief_id: briefId,
+          sender_id: user.uid,
+          sender_role: 'admin',
+          sender_name: (user.displayName || 'Press Ready Studio Admin').slice(0, 100),
+          content: trimmedContent,
+          kind: 'text',
+          attachments: attachments as unknown as Json,
+          admin_read_at: new Date().toISOString(),
+          client_read_at: null,
+        });
 
-      try {
-        await addDoc(collection(db, messagesPath), payload);
-        const cleanSourceBriefId =
-          typeof sourceBriefId === 'string' && sourceBriefId.trim() ? sourceBriefId.trim() : null;
-        if (parentCollection === 'orders' && cleanSourceBriefId) {
-          const secondaryPath = `briefs/${cleanSourceBriefId}/messages`;
-          await addDoc(collection(db, secondaryPath), payload).catch(() => {});
-        }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, messagesPath);
+      if (error) {
+        throw error;
       }
     },
-    [orderId, parentCollection, sourceBriefId, clientEmail, user?.uid, user?.displayName, user?.email]
+    [briefId, user?.uid, user?.displayName]
   );
 
   const markAllAsRead = useCallback(async () => {
-    if (!orderId || messages.length === 0 || markingReadRef.current) return;
-    const unread = messages.filter((m) => !m.readByAdmin);
-    if (unread.length === 0) return;
+    if (!briefId || messages.length === 0 || markingReadRef.current) return;
+
+    const unreadClientMessages = messages.filter(
+      (message) => message.senderRole !== 'admin' && !message.readByAdmin
+    );
+    if (unreadClientMessages.length === 0) return;
 
     markingReadRef.current = true;
     try {
-      const batch = writeBatch(db);
-      unread.forEach((m) => {
-        const col = m._sourceCollection || parentCollection;
-        const pid = m._sourceParentId || orderId;
-        batch.update(doc(db, `${col}/${pid}/messages`, m.id), { readByAdmin: true });
-      });
-      await batch.commit();
-    } catch (err) {
-      console.warn('Could not mark messages as read:', err);
+      const unreadIds = unreadClientMessages.map((message) => message.id);
+      const { error } = await requireSupabase()
+        .from('messages')
+        .update({ admin_read_at: new Date().toISOString() })
+        .in('id', unreadIds);
+
+      if (error) throw error;
+    } catch (error) {
+      console.warn('Could not mark Supabase messages as read:', error);
     } finally {
       markingReadRef.current = false;
     }
-  }, [orderId, parentCollection, messages]);
+  }, [briefId, messages]);
 
   return {
     messages,
