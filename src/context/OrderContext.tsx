@@ -1511,7 +1511,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     getOrderOrThrow(orderId);
     const now = new Date().toISOString();
 
-    const columns: TablesUpdate<'briefs'> = {};
     const briefDataPatch: Record<string, unknown> = {
       updatedAt: now,
       lastSyncedBy: 'admin_panel',
@@ -1524,14 +1523,17 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       briefDataPatch.instructions = cleanInstructions;
     }
 
+    // Internal notes belong in the admin-only table, never in client-readable briefs.
     if (internalAdminNotes !== undefined) {
-      columns.admin_notes = internalAdminNotes;
+      const { error } = await requireSupabase().rpc('admin_update_private_brief_notes', {
+        p_brief_id: orderId,
+        p_notes: internalAdminNotes,
+      });
+      if (error) throw error;
     }
 
-    await updateSupabaseBrief(orderId, {
-      columns,
-      briefDataPatch,
-    });
+    await updateSupabaseBrief(orderId, { briefDataPatch });
+    await refreshSupabaseOrders();
   };
 
   const updateOrderSpecs = async (
