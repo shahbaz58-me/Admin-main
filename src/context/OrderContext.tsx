@@ -877,12 +877,17 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
+    const { data: authData, error: authError } = await requireSupabase().auth.getUser();
+    if (authError || !authData.user?.id) {
+      throw new Error('Could not verify the signed-in admin identity. Please sign in again.');
+    }
+
     await updateSupabaseBrief(orderId, {
       columns: {
-        payment_status: 'Paid',
+        payment_status: 'verified',
         payment_verified_at: now,
-        payment_verified_by: adminEmail || 'Admin',
-        status: 'In Progress',
+        payment_verified_by: authData.user.id,
+        status: 'Order In Progress',
       },
       briefDataPatch: {
         paymentStatus: 'Paid',
