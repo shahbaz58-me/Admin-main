@@ -801,7 +801,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
         currency,
         payment_link: paymentLink || null,
         payment_instructions: cleanInstructions || null,
-        payment_status: 'Pending Payment',
+        payment_status: 'pending',
         status: 'Payment Pending',
       };
       if (deliveryTime !== undefined) {
