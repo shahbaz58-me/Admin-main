@@ -40,7 +40,6 @@ import {
   isSafeExternalUrl,
   isValidHttpsUrl,
   isValidOrderStoragePath,
-  parseUrlListInput,
   validateDeliverableUpload,
   validateDeliveryTime,
   validateNumberOfRevisions,
