@@ -12,8 +12,8 @@ async function attachAdminPrivateNotes(rows: AdminBriefRow[]): Promise<AdminBrie
     .in('brief_id', rows.map((row) => row.id));
   if (error) throw error;
 
-  const notesByBriefId = new Map(
-    (data ?? []).map((item) => [item.brief_id, item.internal_admin_notes])
+  const notesByBriefId = new Map<string, string>(
+    (data ?? []).map((item) => [item.brief_id, item.internal_admin_notes] as const)
   );
 
   // admin_notes is a compatibility field for the existing Admin UI model.
