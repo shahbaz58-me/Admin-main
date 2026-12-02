@@ -21,7 +21,7 @@ BEGIN
   ) THEN
     ALTER TABLE public.admins
       ADD CONSTRAINT admins_role_allowed_chk
-      CHECK (role IN ('admin', 'superadmin'));
+      CHECK (role IN ('admin', 'superadmin')) NOT VALID;
   END IF;
 END
 $$;
@@ -96,6 +96,8 @@ $function$;
 
 REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated, service_role;
+
+DROP FUNCTION IF EXISTS public.admin_get_my_profile();
 
 CREATE OR REPLACE FUNCTION public.admin_get_my_profile()
 RETURNS TABLE (
@@ -321,11 +323,20 @@ ALTER TABLE public.brief_admin_private ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.brief_admin_private FROM PUBLIC, anon;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.brief_admin_private TO authenticated, service_role;
 
-DROP POLICY IF EXISTS brief_admin_private_admin_only ON public.brief_admin_private;
-DROP POLICY IF EXISTS brief_admin_private_select_policy ON public.brief_admin_private;
-DROP POLICY IF EXISTS brief_admin_private_insert_policy ON public.brief_admin_private;
-DROP POLICY IF EXISTS brief_admin_private_update_policy ON public.brief_admin_private;
-DROP POLICY IF EXISTS brief_admin_private_delete_policy ON public.brief_admin_private;
+DO $$
+DECLARE
+  pol record;
+BEGIN
+  FOR pol IN
+    SELECT policyname
+    FROM pg_policies
+    WHERE schemaname = 'public'
+      AND tablename = 'brief_admin_private'
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON public.brief_admin_private', pol.policyname);
+  END LOOP;
+END
+$$;
 
 CREATE POLICY brief_admin_private_admin_only
   ON public.brief_admin_private
@@ -333,6 +344,22 @@ CREATE POLICY brief_admin_private_admin_only
   TO authenticated
   USING (public.is_admin())
   WITH CHECK (public.is_admin());
+
+ALTER TABLE public.brief_admin_private REPLICA IDENTITY FULL;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_publication_tables
+    WHERE pubname = 'supabase_realtime'
+      AND schemaname = 'public'
+      AND tablename = 'brief_admin_private'
+  ) THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.brief_admin_private;
+  END IF;
+END
+$$;
 
 -- Backfill legacy briefs.admin_notes or private keys from briefs.brief_data
 -- into public.brief_admin_private without losing historical notes/references,
@@ -371,16 +398,29 @@ SET
   ),
   updated_at = now();
 
-UPDATE public.briefs
-SET
-  admin_notes = NULL,
-  brief_data = COALESCE(brief_data, '{}'::jsonb)
-    - 'internalAdminNotes'
-    - 'admin_notes'
-    - 'paymentReference'
-    - 'payment_reference'
-WHERE admin_notes IS NOT NULL
-   OR COALESCE(brief_data, '{}'::jsonb) ?| ARRAY['internalAdminNotes', 'admin_notes', 'paymentReference', 'payment_reference'];
+DO $$
+DECLARE
+  v_prev_role text := current_setting('request.jwt.claim.role', true);
+  v_prev_claims text := current_setting('request.jwt.claims', true);
+BEGIN
+  PERFORM set_config('request.jwt.claim.role', 'service_role', true);
+  PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true);
+
+  UPDATE public.briefs
+  SET
+    admin_notes = NULL,
+    brief_data = COALESCE(brief_data, '{}'::jsonb)
+      - 'internalAdminNotes'
+      - 'admin_notes'
+      - 'paymentReference'
+      - 'payment_reference'
+  WHERE admin_notes IS NOT NULL
+     OR COALESCE(brief_data, '{}'::jsonb) ?| ARRAY['internalAdminNotes', 'admin_notes', 'paymentReference', 'payment_reference'];
+
+  PERFORM set_config('request.jwt.claim.role', COALESCE(v_prev_role, ''), true);
+  PERFORM set_config('request.jwt.claims', COALESCE(v_prev_claims, ''), true);
+END
+$$;
 
 -- Enforce private field scrubbing and block direct non-admin tampering with
 -- payment, quote, delivery, and acceptance fields on public.briefs.
@@ -676,6 +716,7 @@ DECLARE
   v_now timestamptz := now();
   v_ref text := NULLIF(left(trim(coalesce(p_payment_reference, '')), 128), '');
   v_data jsonb;
+  v_verified_by_type text;
 BEGIN
   IF NOT public.is_admin() THEN
     RAISE EXCEPTION 'Access denied: Active administrator authorization required.';
@@ -718,16 +759,42 @@ BEGIN
     'lastSyncedBy', 'admin_panel'
   );
 
-  UPDATE public.briefs
-  SET
-    payment_status = 'verified',
-    payment_verified_at = v_now,
-    payment_verified_by = auth.uid()::text,
-    status = 'Order In Progress',
-    brief_data = v_data,
-    updated_at = v_now
-  WHERE id = p_brief_id
-  RETURNING * INTO v_row;
+  SELECT c.data_type
+  INTO v_verified_by_type
+  FROM information_schema.columns c
+  WHERE c.table_schema = 'public'
+    AND c.table_name = 'briefs'
+    AND c.column_name = 'payment_verified_by';
+
+  IF v_verified_by_type = 'uuid' THEN
+    EXECUTE '
+      UPDATE public.briefs
+      SET
+        payment_status = ''verified'',
+        payment_verified_at = $1,
+        payment_verified_by = $2,
+        status = ''Order In Progress'',
+        brief_data = $3,
+        updated_at = $1
+      WHERE id = $4
+      RETURNING *'
+    INTO v_row
+    USING v_now, auth.uid(), v_data, p_brief_id;
+  ELSE
+    EXECUTE '
+      UPDATE public.briefs
+      SET
+        payment_status = ''verified'',
+        payment_verified_at = $1,
+        payment_verified_by = $2,
+        status = ''Order In Progress'',
+        brief_data = $3,
+        updated_at = $1
+      WHERE id = $4
+      RETURNING *'
+    INTO v_row
+    USING v_now, auth.uid()::text, v_data, p_brief_id;
+  END IF;
 
   IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'order_events') THEN
     INSERT INTO public.order_events (brief_id, actor_id, actor_role, action, details, visible_to_client)
@@ -1034,3 +1101,33 @@ CREATE POLICY notifications_delete
   FOR DELETE
   TO authenticated
   USING (public.is_admin() OR recipient_id = auth.uid());
+
+-- Revoke unnecessary PUBLIC / anon privileges across all portal & admin tables
+-- while preserving authenticated (RLS-enforced) and service_role access.
+DO $$
+DECLARE
+  tbl text;
+BEGIN
+  FOREACH tbl IN ARRAY ARRAY[
+    'public.brief_admin_private',
+    'public.admins',
+    'public.briefs',
+    'public.messages',
+    'public.notifications',
+    'public.profiles',
+    'public.deliverables',
+    'public.payment_proofs',
+    'public.order_events',
+    'public.orders',
+    'public.order_messages',
+    'public.admin_login_attempts',
+    'public.admin_auth_challenges',
+    'public.admin_audit_logs'
+  ]
+  LOOP
+    IF to_regclass(tbl) IS NOT NULL THEN
+      EXECUTE format('REVOKE ALL ON TABLE %s FROM PUBLIC, anon', tbl);
+    END IF;
+  END LOOP;
+END
+$$;
