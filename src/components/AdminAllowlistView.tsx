@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ShieldCheck,
   UserPlus,
@@ -10,130 +10,148 @@ import {
   Database,
   Mail,
 } from 'lucide-react';
-import { collection, onSnapshot, doc, setDoc, deleteDoc } from 'firebase/firestore';
-import { db, PRIMARY_ADMIN_EMAIL, handleFirestoreError, OperationType } from '../lib/firebase';
-import { isMixedCaseEmailId, normalizeEmail, validateAdminInviteInput } from '../lib/validation';
+import { supabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
 import { AdminUser } from '../types';
 import { ConfirmDialog } from './ConfirmDialog';
 
+interface AdminRow {
+  user_id: string;
+  email: string;
+  role: string;
+  created_at: string;
+  username: string | null;
+  is_active: boolean;
+}
+
+interface InviteRow {
+  id: string;
+  email: string;
+  role: string;
+  invited_by: string | null;
+  created_at: string;
+}
+
 export const AdminAllowlistView: React.FC = () => {
-  const { user, adminEmail } = useAuth();
+  const { adminEmail } = useAuth();
   const [admins, setAdmins] = useState<AdminUser[]>([]);
   const [invites, setInvites] = useState<AdminUser[]>([]);
   const [loading, setLoading] = useState(true);
-
   const [newEmail, setNewEmail] = useState('');
   const [newRole, setNewRole] = useState<'admin' | 'designer'>('admin');
   const [adding, setAdding] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
-
   const [revokeTarget, setRevokeTarget] = useState<{
-    collectionName: 'admins' | 'adminInvites';
+    kind: 'admin' | 'invite';
     id: string;
     email: string;
   } | null>(null);
   const [revoking, setRevoking] = useState(false);
 
-  useEffect(() => {
-    const unsubAdmins = onSnapshot(
-      collection(db, 'admins'),
-      (snapshot) => {
-        const list: AdminUser[] = [];
-        snapshot.forEach((d) => {
-          const data = d.data();
-          list.push({
-            id: d.id,
-            email: data.email || '',
-            role: data.role || 'admin',
-            addedAt: data.addedAt || '',
-            addedBy: data.addedBy || 'System',
-          });
-        });
-        setAdmins(list);
-        setLoading(false);
-      },
-      (err) => {
-        setLoading(false);
-        try {
-          handleFirestoreError(err, OperationType.LIST, 'admins');
-        } catch {
-          // Logged
-        }
-      }
-    );
+  const loadData = useCallback(async () => {
+    if (!supabase) throw new Error('Supabase is not configured.');
+    const [adminsResult, invitesResult] = await Promise.all([
+      supabase
+        .from('admins')
+        .select('user_id,email,role,created_at,username,is_active')
+        .eq('is_active', true)
+        .order('created_at', { ascending: true }),
+      supabase.from('admin_invites').select('*').order('created_at', { ascending: false }),
+    ]);
+    if (adminsResult.error) throw adminsResult.error;
+    if (invitesResult.error) throw invitesResult.error;
 
-    const unsubInvites = onSnapshot(
-      collection(db, 'adminInvites'),
-      (snapshot) => {
-        const list: AdminUser[] = [];
-        snapshot.forEach((d) => {
-          const data = d.data();
-          list.push({
-            id: d.id,
-            email: data.email || d.id,
-            role: data.role || 'admin',
-            addedAt: data.addedAt || '',
-            addedBy: data.addedBy || 'System',
-          });
-        });
-        setInvites(list);
-      },
-      (err) => {
-        try {
-          handleFirestoreError(err, OperationType.LIST, 'adminInvites');
-        } catch {
-          // Logged
-        }
-      }
-    );
+    const activeAdmins = (adminsResult.data || []) as AdminRow[];
+    const pendingInvites = (invitesResult.data || []) as InviteRow[];
+    setAdmins(activeAdmins.map((row) => ({
+      id: row.user_id,
+      email: row.email,
+      role: row.role === 'designer' ? 'designer' : row.role === 'superadmin' ? 'superadmin' : 'admin',
+      addedAt: row.created_at,
+      addedBy: row.username || 'Supabase Auth',
+    })));
+    setInvites(pendingInvites.map((row) => ({
+      id: row.id,
+      email: row.email,
+      role: row.role === 'designer' ? 'designer' : 'admin',
+      addedAt: row.created_at,
+      addedBy: row.invited_by || adminEmail || 'Administrator',
+    })));
+  }, [adminEmail]);
+
+  useEffect(() => {
+    let active = true;
+    if (!supabase) {
+      setLoading(false);
+      setErrorMsg('Supabase is not configured.');
+      return;
+    }
+
+    setLoading(true);
+    void loadData()
+      .catch((error: unknown) => {
+        if (active) setErrorMsg(error instanceof Error ? error.message : 'Could not load Supabase admin records.');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    const channel = supabase
+      .channel('admin-allowlist')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'admins' }, () => {
+        if (active) void loadData().catch((error: unknown) => setErrorMsg(String(error)));
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'admin_invites' }, () => {
+        if (active) void loadData().catch((error: unknown) => setErrorMsg(String(error)));
+      })
+      .subscribe();
 
     return () => {
-      unsubAdmins();
-      unsubInvites();
+      active = false;
+      void supabase.removeChannel(channel);
     };
-  }, []);
+  }, [loadData]);
 
-  const handleAddAdmin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleAddAdmin = async (event: React.FormEvent) => {
+    event.preventDefault();
     setErrorMsg(null);
     setSuccessMsg(null);
-
-    const validation = validateAdminInviteInput({
-      email: newEmail,
-      role: newRole,
-      primaryAdminEmail: PRIMARY_ADMIN_EMAIL,
-      addedBy: adminEmail || 'Super Admin',
-    });
-
-    if (validation.valid === false) {
-      setErrorMsg(validation.error);
+    const email = newEmail.trim().toLowerCase();
+    if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(email)) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
+    }
+    if (email === 'txrespect6@gmail.com') {
+      setErrorMsg('The primary Super Admin is already active.');
       return;
     }
 
     setAdding(true);
     try {
-      await setDoc(doc(db, 'adminInvites', validation.docId), validation.record);
-
+      if (!supabase) throw new Error('Supabase is not configured.');
+      const { error } = await supabase.rpc('admin_create_invite', {
+        p_email: email,
+        p_role: newRole,
+      });
+      if (error) throw error;
       setSuccessMsg(
-        `Allowlist invitation saved for ${validation.docId}. When they sign in with Google, their account will automatically authenticate as ${validation.record.role}.`
+        `Pending invitation saved for ${email}. The account must be provisioned and assigned its Supabase administrator role before it can sign in.`
       );
       setNewEmail('');
-    } catch (err) {
-      console.error(err);
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to grant admin access.');
+      await loadData();
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : 'Failed to save administrator invitation.');
     } finally {
       setAdding(false);
     }
   };
 
   const confirmRevokeAdmin = async () => {
-    if (!revokeTarget) return;
+    if (!revokeTarget || !supabase) return;
     setErrorMsg(null);
     setSuccessMsg(null);
-
-    if (normalizeEmail(revokeTarget.email) === normalizeEmail(PRIMARY_ADMIN_EMAIL)) {
+    if (revokeTarget.email.trim().toLowerCase() === 'txrespect6@gmail.com') {
       setErrorMsg('Cannot remove the primary Super Admin.');
       setRevokeTarget(null);
       return;
@@ -141,19 +159,23 @@ export const AdminAllowlistView: React.FC = () => {
 
     setRevoking(true);
     try {
-      await deleteDoc(doc(db, revokeTarget.collectionName, revokeTarget.id));
-      // Also clean up matching invite if removing active UID record
-      if (revokeTarget.collectionName === 'admins' && revokeTarget.email) {
-        try {
-          await deleteDoc(doc(db, 'adminInvites', normalizeEmail(revokeTarget.email)));
-        } catch {
-          // Ignore if no invite doc exists
-        }
+      if (revokeTarget.kind === 'invite') {
+        const { error } = await supabase
+          .from('admin_invites')
+          .delete()
+          .eq('id', revokeTarget.id);
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.rpc('admin_revoke_admin', {
+          p_user_id: revokeTarget.id,
+        });
+        if (error) throw error;
       }
-      setSuccessMsg(`Revoked admin access for ${revokeTarget.email}.`);
+      setSuccessMsg(`Administrator access removed for ${revokeTarget.email}.`);
       setRevokeTarget(null);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to revoke access.');
+      await loadData();
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : 'Failed to remove administrator access.');
     } finally {
       setRevoking(false);
     }
@@ -161,242 +183,135 @@ export const AdminAllowlistView: React.FC = () => {
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
-      <div className="p-6 bg-white border border-black/[0.06] rounded-2xl shadow-[0_2px_8px_rgba(0,0,0,0.02)] space-y-4">
-        <div className="flex items-start justify-between gap-4">
-          <div className="flex items-center gap-3.5">
-            <div className="w-10 h-10 rounded-xl bg-black/[0.03] border border-black/[0.06] flex items-center justify-center text-emerald-600 shrink-0">
-              <ShieldCheck className="w-5 h-5" />
-            </div>
-            <div>
-              <h2 className="text-sm font-semibold text-[#1D1D1F] flex items-center gap-2.5">
-                <span>Server Security & Admin Allowlist</span>
-                <span className="text-[11px] px-2.5 py-0.5 rounded-full font-mono font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">
-                  Zero-Trust Rules Active
-                </span>
-              </h2>
-              <p className="text-xs text-[#86868B] mt-0.5">
-                Admin privileges and payment controls are enforced inside Firestore and Storage security rules, never relying on client UI hiding.
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 pt-4 border-t border-black/[0.04] text-xs">
-          <div className="p-4 bg-[#F5F5F7]/50 border border-black/[0.06] rounded-xl">
-            <div className="flex items-center gap-2 font-semibold text-[#1D1D1F]">
-              <Key className="w-3.5 h-3.5 text-emerald-600" />
-              <span>Verified Email Tokens</span>
-            </div>
-            <p className="text-[11px] text-[#86868B] mt-1 leading-relaxed">
-              Firestore and Storage rules require <code className="text-emerald-800 font-mono font-medium">email_verified == true</code>.
-            </p>
-          </div>
-
-          <div className="p-4 bg-[#F5F5F7]/50 border border-black/[0.06] rounded-xl">
-            <div className="flex items-center gap-2 font-semibold text-[#1D1D1F]">
-              <Database className="w-3.5 h-3.5 text-sky-600" />
-              <span>Payment & Status Locks</span>
-            </div>
-            <p className="text-[11px] text-[#86868B] mt-1 leading-relaxed">
-              Clients can never modify <code className="text-[#1D1D1F] font-mono font-medium">paymentStatus</code>, fees, or payment links.
-            </p>
-          </div>
-
-          <div className="p-4 bg-[#F5F5F7]/50 border border-black/[0.06] rounded-xl">
-            <div className="flex items-center gap-2 font-semibold text-[#1D1D1F]">
-              <Lock className="w-3.5 h-3.5 text-emerald-600" />
-              <span>Client & File Isolation</span>
-            </div>
-            <p className="text-[11px] text-[#86868B] mt-1 leading-relaxed">
-              Clients only access their own orders and deliverables; Storage writes are admin-only.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      {/* Primary Super Admin Card */}
-      <div className="p-5 bg-white border border-black/[0.06] rounded-2xl flex items-center justify-between gap-4 shadow-[0_2px_8px_rgba(0,0,0,0.02)]">
-        <div className="flex items-center gap-3.5">
-          <div className="w-9 h-9 rounded-xl bg-black/[0.04] border border-black/[0.06] flex items-center justify-center text-[#1D1D1F] font-bold text-xs shrink-0 font-mono">
-            SA
+      <div className="p-6 bg-white border border-black/[0.06] rounded-2xl shadow-sm space-y-4">
+        <div className="flex items-start gap-3.5">
+          <div className="w-10 h-10 rounded-xl bg-black/[0.03] border border-black/[0.06] flex items-center justify-center text-emerald-600">
+            <ShieldCheck className="w-5 h-5" />
           </div>
           <div>
-            <div className="flex items-center gap-2.5">
-              <span className="text-xs font-semibold text-[#1D1D1F] font-mono">{PRIMARY_ADMIN_EMAIL}</span>
-              <span className="text-[11px] px-2 py-0.5 rounded-full font-medium bg-[#1D1D1F] text-white">
-                Primary Super Admin
-              </span>
-            </div>
-            <p className="text-[11px] text-[#86868B] mt-0.5">
-              Root administrator enforced in <code className="text-[#1D1D1F] font-mono font-medium">firestore.rules</code> and <code className="text-[#1D1D1F] font-mono font-medium">storage.rules</code>.
+            <h2 className="text-sm font-semibold text-[#1D1D1F] flex items-center gap-2">
+              <span>Administrator Access</span>
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">Supabase RLS Active</span>
+            </h2>
+            <p className="text-xs text-[#86868B] mt-1">
+              Administrator records and pending invitations are stored in Supabase. Database policies and secured RPCs enforce administrator permissions.
             </p>
           </div>
         </div>
 
-        <div className="text-xs font-medium text-emerald-700 flex items-center gap-1.5 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-200">
-          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-          <span>Active</span>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-black/[0.05] text-xs">
+          <div className="p-3 bg-[#F5F5F7]/60 rounded-xl">
+            <div className="font-semibold flex items-center gap-2"><Key className="w-3.5 h-3.5 text-emerald-600"/> Verified accounts</div>
+            <p className="text-[11px] text-[#86868B] mt-1">Supabase Auth identities with an active admin record.</p>
+          </div>
+          <div className="p-3 bg-[#F5F5F7]/60 rounded-xl">
+            <div className="font-semibold flex items-center gap-2"><Database className="w-3.5 h-3.5 text-sky-600"/> Protected workflows</div>
+            <p className="text-[11px] text-[#86868B] mt-1">Payment and order transitions use secured Supabase RPCs.</p>
+          </div>
+          <div className="p-3 bg-[#F5F5F7]/60 rounded-xl">
+            <div className="font-semibold flex items-center gap-2"><Lock className="w-3.5 h-3.5 text-emerald-600"/> Private storage</div>
+            <p className="text-[11px] text-[#86868B] mt-1">Client files are held in private Supabase Storage buckets.</p>
+          </div>
         </div>
       </div>
 
-      {/* Add New Administrator Form */}
-      <div className="p-6 bg-white border border-black/[0.06] rounded-2xl space-y-4 shadow-[0_2px_8px_rgba(0,0,0,0.02)]">
-        <div>
-          <h3 className="text-sm font-semibold text-[#1D1D1F] flex items-center gap-2">
-            <UserPlus className="w-4 h-4 text-emerald-600" />
-            <span>Invite Admin or Pre-Press Designer</span>
-          </h3>
-          <p className="text-xs text-[#86868B] mt-0.5">
-            Invitations are stored in <code className="font-mono">/adminInvites/&#123;email&#125;</code> and checked directly by Firestore rules when that account signs in.
-          </p>
+      {errorMsg && (
+        <div className="p-3.5 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 text-xs flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5"/><span>{errorMsg}</span>
         </div>
+      )}
+      {successMsg && (
+        <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs flex items-start gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5"/><span>{successMsg}</span>
+        </div>
+      )}
 
+      <div className="p-5 bg-white border border-black/[0.06] rounded-2xl flex items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5">
+          <div className="w-9 h-9 rounded-xl bg-black/[0.04] flex items-center justify-center text-xs font-bold">SA</div>
+          <div>
+            <div className="text-xs font-semibold text-[#1D1D1F] font-mono">{'txrespect6@gmail.com'}</div>
+            <p className="text-[11px] text-[#86868B] mt-0.5">Primary Super Admin · protected from removal</p>
+          </div>
+        </div>
+        <span className="text-xs font-medium text-emerald-700 flex items-center gap-1.5"><CheckCircle2 className="w-3.5 h-3.5"/>Active</span>
+      </div>
+
+      <div className="p-6 bg-white border border-black/[0.06] rounded-2xl space-y-4">
+        <div>
+          <h3 className="text-sm font-semibold text-[#1D1D1F] flex items-center gap-2"><UserPlus className="w-4 h-4 text-emerald-600"/>Invite Admin or Designer</h3>
+          <p className="text-xs text-[#86868B] mt-1">Creates a pending invitation record in Supabase. It does not create an Auth user or grant login access on its own.</p>
+        </div>
         <form onSubmit={handleAddAdmin} className="flex flex-col sm:flex-row gap-2.5">
           <input
             type="email"
             required
             value={newEmail}
-            onChange={(e) => setNewEmail(e.target.value)}
+            onChange={(event) => setNewEmail(event.target.value)}
             placeholder="designer@pressreadyart.com"
-            className="flex-1 px-4 py-2 text-xs bg-[#F5F5F7] border border-black/[0.08] rounded-xl text-[#1D1D1F] placeholder-[#86868B] focus:outline-none focus:bg-white focus:ring-2 focus:ring-black/10 font-mono transition-all"
+            className="flex-1 px-4 py-2 text-xs bg-[#F5F5F7] border border-black/[0.08] rounded-xl text-[#1D1D1F] font-mono"
           />
-
           <select
             value={newRole}
-            onChange={(e) => setNewRole(e.target.value as 'admin' | 'designer')}
-            className="px-3.5 py-2 text-xs bg-[#F5F5F7] border border-black/[0.08] rounded-xl text-[#1D1D1F] font-medium focus:outline-none focus:bg-white focus:ring-2 focus:ring-black/10 transition-all"
+            onChange={(event) => setNewRole(event.target.value as 'admin' | 'designer')}
+            className="px-3.5 py-2 text-xs bg-[#F5F5F7] border border-black/[0.08] rounded-xl text-[#1D1D1F]"
           >
-            <option value="admin">Admin (Full Access)</option>
-            <option value="designer">Pre-Press Designer (Art & Deliverables)</option>
+            <option value="admin">Admin</option>
+            <option value="designer">Pre-Press Designer</option>
           </select>
-
-          <button
-            type="submit"
-            disabled={adding}
-            className="px-5 py-2 text-xs font-semibold text-white bg-[#1D1D1F] hover:bg-black rounded-xl transition-all shadow-xs disabled:opacity-50 whitespace-nowrap cursor-pointer"
-          >
-            {adding ? 'Saving...' : 'Grant Access'}
+          <button type="submit" disabled={adding} className="px-5 py-2 text-xs font-semibold text-white bg-[#1D1D1F] hover:bg-black rounded-xl disabled:opacity-50">
+            {adding ? 'Saving...' : 'Save Invitation'}
           </button>
         </form>
-
-        {successMsg && (
-          <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 flex items-center gap-2 font-medium">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>{successMsg}</span>
-          </div>
-        )}
-        {errorMsg && (
-          <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-center gap-2 font-medium">
-            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
-            <span>{errorMsg}</span>
-          </div>
-        )}
       </div>
 
-      {/* Invited Emails Directory */}
-      <div className="bg-white border border-black/[0.06] rounded-2xl overflow-hidden shadow-[0_2px_8px_rgba(0,0,0,0.02)]">
-        <div className="px-5 py-3 border-b border-black/[0.04] flex items-center justify-between bg-black/[0.02]">
-          <span className="text-xs font-semibold text-[#1D1D1F] flex items-center gap-2">
-            <Mail className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Email Allowlist Invitations ({invites.length})</span>
-          </span>
-          <span className="text-[11px] text-[#86868B] font-mono">Collection: /adminInvites</span>
+      <div className="p-6 bg-white border border-black/[0.06] rounded-2xl space-y-3">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-[#1D1D1F]">Active Administrators</h3>
+          <span className="text-[11px] text-[#86868B]">{admins.length} account(s)</span>
         </div>
-
-        {invites.length === 0 ? (
-          <div className="p-6 text-center text-xs text-[#86868B]">
-            No additional team email invitations added yet.
+        {loading ? <p className="text-xs text-[#86868B]">Loading Supabase records...</p> : admins.length === 0 ? (
+          <p className="text-xs text-[#86868B]">No additional administrator accounts are active.</p>
+        ) : admins.map((admin) => (
+          <div key={admin.id} className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#F5F5F7]/60">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-[#1D1D1F] truncate">{admin.email}</div>
+              <div className="text-[11px] text-[#86868B] mt-0.5">{admin.role} · {new Date(admin.addedAt).toLocaleDateString()}</div>
+            </div>
+            {admin.email.toLowerCase() !== 'txrespect6@gmail.com' && (
+              <button type="button" onClick={() => setRevokeTarget({ kind: 'admin', id: admin.id, email: admin.email })} className="p-2 text-rose-600 hover:bg-rose-50 rounded-lg" aria-label="Remove administrator">
+                <Trash2 className="w-4 h-4"/>
+              </button>
+            )}
           </div>
-        ) : (
-          <div className="divide-y divide-black/[0.04]">
-            {invites.map((inv) => {
-              const hasMixedCase = isMixedCaseEmailId(inv.id, inv.email);
-              return (
-                <div key={inv.id} className="p-4 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-semibold text-[#1D1D1F] font-mono">{inv.email}</span>
-                      {hasMixedCase && (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-amber-50 text-amber-800 border border-amber-200">
-                          Legacy mixed-case ID ({inv.id})
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[11px] text-[#86868B] mt-0.5">
-                      Invited {inv.addedAt ? new Date(inv.addedAt).toLocaleDateString() : 'Recently'} by {inv.addedBy}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="text-[11px] px-2.5 py-0.5 rounded-full font-mono font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">
-                      {inv.role}
-                    </span>
-                    <button
-                      onClick={() =>
-                        setRevokeTarget({ collectionName: 'adminInvites', id: inv.id, email: inv.email })
-                      }
-                      className="p-1.5 text-[#86868B] hover:text-rose-600 rounded-lg transition-colors cursor-pointer"
-                      title="Revoke Invitation"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+        ))}
       </div>
 
-      {/* Active UID Admins Directory */}
-      <div className="bg-white border border-black/[0.06] rounded-2xl overflow-hidden shadow-[0_2px_8px_rgba(0,0,0,0.02)]">
-        <div className="px-5 py-3 border-b border-black/[0.04] flex items-center justify-between bg-black/[0.02]">
-          <span className="text-xs font-semibold text-[#1D1D1F]">
-            Active Authenticated Admins ({loading ? '...' : admins.length})
-          </span>
-          <span className="text-[11px] text-[#86868B] font-mono">Collection: /admins</span>
+      <div className="p-6 bg-white border border-black/[0.06] rounded-2xl space-y-3">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-[#1D1D1F] flex items-center gap-2"><Mail className="w-4 h-4"/>Pending Invitations</h3>
+          <span className="text-[11px] text-[#86868B]">{invites.length} pending</span>
         </div>
-
-        <div className="divide-y divide-black/[0.04]">
-          {admins.map((admin) => {
-            const isPrimary = admin.email.toLowerCase() === PRIMARY_ADMIN_EMAIL.toLowerCase();
-            const isSelf = user?.uid === admin.id;
-            return (
-              <div key={admin.id} className="p-4 flex items-center justify-between">
-                <div>
-                  <div className="text-xs font-semibold text-[#1D1D1F] font-mono">{admin.email}</div>
-                  <div className="text-[11px] text-[#86868B] mt-0.5">
-                    UID: <span className="font-mono">{admin.id}</span> · Added{' '}
-                    {admin.addedAt ? new Date(admin.addedAt).toLocaleDateString() : 'Recently'}
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-3">
-                  <span className="text-[11px] px-2.5 py-0.5 rounded-full font-mono font-medium bg-black/[0.04] text-[#1D1D1F] border border-black/[0.06]">
-                    {admin.role}
-                  </span>
-                  {!isPrimary && !isSelf && (
-                    <button
-                      onClick={() =>
-                        setRevokeTarget({ collectionName: 'admins', id: admin.id, email: admin.email })
-                      }
-                      className="p-1.5 text-[#86868B] hover:text-rose-600 rounded-lg transition-colors cursor-pointer"
-                      title="Revoke Admin Access"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
+        {loading ? <p className="text-xs text-[#86868B]">Loading invitations...</p> : invites.length === 0 ? (
+          <p className="text-xs text-[#86868B]">No pending invitations.</p>
+        ) : invites.map((invite) => (
+          <div key={invite.id} className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#F5F5F7]/60">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-[#1D1D1F] truncate">{invite.email}</div>
+              <div className="text-[11px] text-[#86868B] mt-0.5">{invite.role} · saved {new Date(invite.addedAt).toLocaleDateString()}</div>
+            </div>
+            <button type="button" onClick={() => setRevokeTarget({ kind: 'invite', id: invite.id, email: invite.email })} className="p-2 text-rose-600 hover:bg-rose-50 rounded-lg" aria-label="Remove invitation">
+              <Trash2 className="w-4 h-4"/>
+            </button>
+          </div>
+        ))}
       </div>
 
       <ConfirmDialog
         open={Boolean(revokeTarget)}
-        title="Revoke Administrator Access?"
-        description={`Are you sure you want to remove admin authorization for ${revokeTarget?.email || ''}? They will immediately lose Firestore and Storage admin permissions.`}
-        confirmLabel="Revoke Access"
+        title={revokeTarget?.kind === 'invite' ? 'Remove Pending Invitation?' : 'Revoke Administrator Access?'}
+        description={`Remove access record for ${revokeTarget?.email || ''}?`}
+        confirmLabel="Remove"
         variant="danger"
         busy={revoking}
         onConfirm={confirmRevokeAdmin}
