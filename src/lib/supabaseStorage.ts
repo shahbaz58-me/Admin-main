@@ -47,16 +47,17 @@ export async function removePrivateFile(bucket: string, path: string) {
   if (error) throw error;
 }
 
-export async function uploadOrderStorageFile(
+export async function uploadOrderStorageObject(
   orderId: string,
   folder: 'deliverables' | 'proofs',
   file: File,
   onProgress?: (percent: number) => void,
   bucket: string = STORAGE_BUCKET_DELIVERABLES
-): Promise<{ url: string; storagePath: string; sizeBytes: number; bucket: string }> {
+): Promise<{ storagePath: string; sizeBytes: number; bucket: string }> {
   if (file.size > MAX_UPLOAD_BYTES) {
     throw new Error(`File "${file.name}" exceeds the 50 MB size limit.`);
   }
+  if (!orderId.trim()) throw new Error('A valid brief ID is required for file upload.');
 
   const safeName = sanitizeFileName(file.name);
   const storagePath = `briefs/${orderId}/${folder}/${Date.now()}_${Math.random()
@@ -65,20 +66,26 @@ export async function uploadOrderStorageFile(
 
   onProgress?.(20);
   await uploadPrivateFile(bucket, storagePath, file);
-  onProgress?.(80);
-  const signedUrl = await createPrivateDownloadUrl(
-    bucket,
-    storagePath,
-    DEFAULT_LONG_SIGNED_URL_SECONDS
-  );
   onProgress?.(100);
 
-  return {
-    url: signedUrl,
-    storagePath,
-    sizeBytes: file.size,
+  return { storagePath, sizeBytes: file.size, bucket };
+}
+
+/** Legacy helper for admin-only screens that still need an immediate signed URL. */
+export async function uploadOrderStorageFile(
+  orderId: string,
+  folder: 'deliverables' | 'proofs',
+  file: File,
+  onProgress?: (percent: number) => void,
+  bucket: string = STORAGE_BUCKET_DELIVERABLES
+): Promise<{ url: string; storagePath: string; sizeBytes: number; bucket: string }> {
+  const uploaded = await uploadOrderStorageObject(orderId, folder, file, onProgress, bucket);
+  const signedUrl = await createPrivateDownloadUrl(
     bucket,
-  };
+    uploaded.storagePath,
+    DEFAULT_LONG_SIGNED_URL_SECONDS
+  );
+  return { ...uploaded, url: signedUrl };
 }
 
 export async function getAuthorizedOrderFileUrl(
