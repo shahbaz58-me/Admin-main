@@ -1567,131 +1567,15 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     await refreshSupabaseOrders();
   };
 
-  const clientAcceptDelivery = async (orderId: string, clientFeedback?: string) => {
-    const order = getOrderOrThrow(orderId);
-    if (order.status === 'Completed' || order.acceptedAt) {
-      throw new Error('This brief has already been accepted and completed.');
-    }
-    if (!isPaymentCleared(order.paymentStatus)) {
-      throw new Error('Payment must be Paid or Waived before marking client delivery accepted.');
-    }
-
-    const cleanFeedback = (clientFeedback || '').trim().slice(0, 1000);
-    const apiOutcome = await callPrivilegedOrderApi(
-      `/api/briefs/${encodeURIComponent(orderId)}/accept`,
-      { feedback: cleanFeedback }
-    );
-    if (apiOutcome.handled) {
-      await refreshSupabaseOrders();
-      return;
-    }
-
-    const now = new Date().toISOString();
-    const updatedHistory = appendActivityEvent(order.activityHistory, {
-      eventKey: `delivery_accepted_${orderId}_${now}`,
-      action: 'Delivery Accepted by Client',
-      details: cleanFeedback
-        ? `Client accepted final artwork deliverables: "${cleanFeedback}". Final unwatermarked downloads unlocked.`
-        : 'Client accepted final artwork deliverables. Final unwatermarked downloads unlocked.',
-      actorRole: 'client',
-      actorEmail: order.clientEmail || undefined,
-      timestamp: now,
-    });
-
-    await updateSupabaseBrief(orderId, {
-      columns: {
-        status: 'Completed',
-        accepted_at: now,
-      },
-      briefDataPatch: {
-        status: 'Completed',
-        acceptedAt: now,
-        downloadUnlocked: true,
-        ...(cleanFeedback ? { clientAcceptanceNotes: cleanFeedback } : {}),
-        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
-        updatedAt: now,
-        lastSyncedBy: 'client_action',
-      },
-      briefDataDeleteKeys: cleanFeedback ? [] : ['clientAcceptanceNotes'],
-    });
-
-    await createNotification(
-      'order_completed',
-      `Delivery Accepted: ${order.orderNumber}`,
-      `${order.clientName} accepted final deliverables for "${order.designName}". Order completed & print-ready downloads unlocked!`,
-      orderId,
-      order.orderNumber,
-      `accepted_${now}`
-    );
+  // Client actions are intentionally not impersonated from the Admin Panel.
+  // The authenticated client performs these through the owner-scoped Supabase RPCs
+  // in the Client Portal, which records accepted_by = auth.uid().
+  const clientAcceptDelivery = async (_orderId: string, _clientFeedback?: string): Promise<void> => {
+    throw new Error('Delivery acceptance must be completed by the client from the Client Portal.');
   };
 
-  const clientRequestRevision = async (orderId: string, feedback: string) => {
-    const order = getOrderOrThrow(orderId);
-    const check = validateRevisionRequestInput({
-      feedback,
-      numberOfRevisions: order.numberOfRevisions,
-      revisionHistory: order.revisionHistory,
-      orderStatus: order.status,
-    });
-    if (check.valid === false) {
-      throw new Error(check.error);
-    }
-
-    const apiOutcome = await callPrivilegedOrderApi(
-      `/api/briefs/${encodeURIComponent(orderId)}/request-revision`,
-      { feedback: check.feedback }
-    );
-    if (apiOutcome.handled) {
-      await refreshSupabaseOrders();
-      return;
-    }
-
-    const now = new Date().toISOString();
-    const roundNumber = (order.revisionHistory?.length || 0) + 1;
-    const newEntry: RevisionHistoryEntry = {
-      id: `rev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      round: roundNumber,
-      feedback: check.feedback,
-      requestedAt: now,
-      requestedBy: order.clientEmail || 'Client',
-      status: 'open',
-    };
-
-    const nextRevisionHistory = [...(order.revisionHistory || []), newEntry];
-    const updatedHistory = appendActivityEvent(order.activityHistory, {
-      eventKey: `revision_requested_${orderId}_r${roundNumber}`,
-      action: `Revision Round #${roundNumber} Requested`,
-      details: `Client requested artwork changes: "${check.feedback.slice(0, 200)}"`,
-      actorRole: 'client',
-      actorEmail: order.clientEmail || undefined,
-      timestamp: now,
-    });
-
-    await updateSupabaseBrief(orderId, {
-      columns: {
-        status: 'In Revision',
-        revision_note: check.feedback,
-        revisions_used: nextRevisionHistory.length,
-      },
-      briefDataPatch: {
-        status: 'In Revision',
-        revisionNotes: check.feedback,
-        revisionRequestedAt: now,
-        revisionHistory: nextRevisionHistory,
-        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
-        updatedAt: now,
-        lastSyncedBy: 'client_action',
-      },
-    });
-
-    await createNotification(
-      'revision_requested',
-      `Revision Requested: ${order.orderNumber}`,
-      `${order.clientName} requested round #${roundNumber}: "${check.feedback.slice(0, 80)}"`,
-      orderId,
-      order.orderNumber,
-      `rev_req_${now}`
-    );
+  const clientRequestRevision = async (_orderId: string, _feedback: string): Promise<void> => {
+    throw new Error('Revision requests must be submitted by the client from the Client Portal.');
   };
 
   const removeDeliverable = async (orderId: string, deliverableId: string) => {
