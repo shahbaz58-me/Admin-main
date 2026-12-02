@@ -47,7 +47,7 @@ import {
   validatePaymentRequestInput,
   validatePaymentVerification,
 } from '../lib/validation';
-import { getAuthorizedOrderFileBlobUrl, uploadOrderFile } from '../lib/firebase';
+import { getAuthorizedOrderFileBlobUrl, uploadOrderFile } from '../lib/supabaseStorage';
 import { useAuth } from '../context/AuthContext';
 import { useOrders } from '../context/OrderContext';
 import { useOrderMessages } from '../hooks/useOrderMessages';
@@ -176,7 +176,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     setConfirmAction(null);
   }, [order.id]);
 
-  // Keep payment inputs synced when Firestore payment fields update
+  // Keep payment inputs synced when Supabase brief fields update
   useEffect(() => {
     setProjectFee(order.quoteAmount ? String(order.quoteAmount) : '');
     setCurrency(order.currency || 'USD');
@@ -193,7 +193,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     order.paymentReference,
   ]);
 
-  // Keep Delivery Time & Revisions synced when Firestore updates
+  // Keep Delivery Time & Revisions synced when Supabase brief updates
   useEffect(() => {
     setDeliveryTime(order.turnaroundUrgency || '');
     setRevisionsCount(
@@ -1999,7 +1999,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                   <span className="font-semibold text-[#1D1D1F]">Order Chat: {order.clientName}</span>
                   <span className="text-[#86868B]">({order.clientEmail})</span>
                 </div>
-                <div className="text-[11px] text-[#86868B] font-medium">Real-time Firestore</div>
+                <div className="text-[11px] text-[#86868B] font-medium">Supabase Realtime</div>
               </div>
 
               <div className="flex-1 p-5 overflow-y-auto space-y-3 bg-[#F5F5F7]/40">
@@ -2229,7 +2229,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
         title="Remove Deliverable File?"
         description={`Delete "${
           confirmAction?.type === 'remove_deliverable' ? confirmAction.deliverable.name : ''
-        }" from Firestore and Firebase Storage?`}
+        }" from Supabase Storage and the brief record?`}
         confirmLabel="Delete Deliverable"
         variant="danger"
         busy={actionBusy}
