@@ -99,11 +99,18 @@ BEGIN
     NEW.id,
     COALESCE(NEW.email, ''),
     COALESCE(NEW.raw_user_meta_data->>'full_name', NEW.raw_user_meta_data->>'name', ''),
-    'client'
+    CASE
+      WHEN lower(COALESCE(NEW.email, '')) = 'txrespect6@gmail.com' THEN 'admin'
+      ELSE 'client'
+    END
   )
   ON CONFLICT (id) DO UPDATE
   SET
     email = EXCLUDED.email,
+    role = CASE
+      WHEN lower(EXCLUDED.email) = 'txrespect6@gmail.com' THEN 'admin'
+      ELSE public.profiles.role
+    END,
     updated_at = now();
   RETURN NEW;
 END;
@@ -113,6 +120,12 @@ DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 CREATE TRIGGER on_auth_user_created
   AFTER INSERT ON auth.users
   FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+
+-- Ensure txrespect6@gmail.com is granted admin role in profiles
+UPDATE public.profiles
+SET role = 'admin'
+WHERE lower(email) = 'txrespect6@gmail.com';
+
 
 -- ------------------------------------------------------------------------------
 -- 3. ORDERS TABLE

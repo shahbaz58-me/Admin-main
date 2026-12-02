@@ -1,11 +1,45 @@
 import { isSecureTransport, SUPABASE_ANON_KEY, SUPABASE_PROJECT_URL } from './supabase';
 
+export const SUPER_ADMIN_EMAIL = 'txrespect6@gmail.com';
+export const REQUIRED_ADMIN_ROLE = 'admin';
+export const UNAUTHORIZED_ACCESS_ERROR = 'Unauthorized Access';
 export const ADMIN_USERNAME_REGEX = /^[A-Za-z0-9_.-]{3,64}$/;
-export const GENERIC_LOGIN_ERROR = 'Invalid username or password.';
+export const GENERIC_LOGIN_ERROR = 'Invalid email/username or password.';
 export const GENERIC_RATE_LIMIT_ERROR =
   'Too many login attempts. Please wait a few minutes before trying again.';
 export const GENERIC_SERVICE_ERROR =
   'Unable to complete sign-in right now. Please try again shortly.';
+
+/**
+ * Resolves an email or username identifier to the Supabase Auth email.
+ * If 'PressAdmin' (or case-insensitive) is provided, resolves to txrespect6@gmail.com.
+ */
+export function resolveAdminIdentifier(identifier: string): string {
+  const trimmed = identifier.trim();
+  if (trimmed.includes('@')) {
+    return trimmed.toLowerCase();
+  }
+  if (trimmed.toLowerCase() === 'pressadmin') {
+    return SUPER_ADMIN_EMAIL;
+  }
+  return `${trimmed.toLowerCase()}@pressreadyart.internal`;
+}
+
+/**
+ * Strict Admin Access Check helper:
+ * Verifies that the user's email is txrespect6@gmail.com AND their profile role is 'admin'.
+ */
+export function isAuthorizedSuperAdmin(
+  email: string | null | undefined,
+  role: string | null | undefined
+): boolean {
+  if (!email || !role) return false;
+  return (
+    email.trim().toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() &&
+    role.trim().toLowerCase() === REQUIRED_ADMIN_ROLE
+  );
+}
+
 
 export interface PowChallenge {
   challengeId: string;

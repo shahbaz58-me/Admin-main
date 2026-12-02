@@ -186,7 +186,7 @@ export const LoginScreen: React.FC = () => {
                 <span>Zero-Trust Admin Protection</span>
               </div>
               <p className="text-slate-600 leading-relaxed text-xs">
-                Secured via Supabase Authentication, server-side authorization checks, and database Row Level Security.
+                Secured via Supabase Authentication (signInWithPassword), strict database profile verification, and Row Level Security.
               </p>
             </div>
 
@@ -205,7 +205,7 @@ export const LoginScreen: React.FC = () => {
                 htmlFor="admin-username"
                 className="block text-xs font-semibold text-slate-700"
               >
-                Username
+                Email or Username
               </label>
               <div className="relative">
                 <UserIcon className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -213,7 +213,7 @@ export const LoginScreen: React.FC = () => {
                   id="admin-username"
                   name="username"
                   type="text"
-                  autoComplete="username"
+                  autoComplete="username email"
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
@@ -227,7 +227,7 @@ export const LoginScreen: React.FC = () => {
                       dismissError();
                     }
                   }}
-                  placeholder="Enter admin username"
+                  placeholder="Enter email or username (e.g. PressAdmin)"
                   className="w-full pl-10 pr-4 py-2.5 text-sm text-slate-900 bg-slate-50/70 border border-slate-300 rounded-xl focus:outline-none focus:bg-white focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/15 disabled:opacity-60 transition-all"
                 />
               </div>

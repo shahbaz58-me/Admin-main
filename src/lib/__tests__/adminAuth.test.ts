@@ -3,9 +3,14 @@ import {
   GENERIC_LOGIN_ERROR,
   GENERIC_RATE_LIMIT_ERROR,
   GENERIC_SERVICE_ERROR,
+  REQUIRED_ADMIN_ROLE,
+  SUPER_ADMIN_EMAIL,
+  UNAUTHORIZED_ACCESS_ERROR,
+  isAuthorizedSuperAdmin,
   loginAdminWithCredentials,
   mapAuthHttpError,
   normalizeAdminRole,
+  resolveAdminIdentifier,
   solvePowChallenge,
   validateAdminCredentialsInput,
 } from '../adminAuth';
@@ -182,3 +187,41 @@ describe('adminAuth challenge & Edge Function login flow', () => {
     expect(result.admin.username).toBe('PressAdmin');
   });
 });
+
+describe('Strict Admin Access Check & Identifier Resolution', () => {
+  it('correctly maps username PressAdmin and emails to Supabase Auth login emails', () => {
+    expect(resolveAdminIdentifier('PressAdmin')).toBe('txrespect6@gmail.com');
+    expect(resolveAdminIdentifier('pressadmin')).toBe('txrespect6@gmail.com');
+    expect(resolveAdminIdentifier('  PressAdmin  ')).toBe('txrespect6@gmail.com');
+    expect(resolveAdminIdentifier('txrespect6@gmail.com')).toBe('txrespect6@gmail.com');
+    expect(resolveAdminIdentifier('  TXRESPECT6@GMAIL.COM  ')).toBe('txrespect6@gmail.com');
+    expect(resolveAdminIdentifier('user@example.com')).toBe('user@example.com');
+    expect(resolveAdminIdentifier('customUser')).toBe('customuser@pressreadyart.internal');
+  });
+
+  it('enforces strict admin check requiring txrespect6@gmail.com AND role admin', () => {
+    expect(SUPER_ADMIN_EMAIL).toBe('txrespect6@gmail.com');
+    expect(REQUIRED_ADMIN_ROLE).toBe('admin');
+    expect(UNAUTHORIZED_ACCESS_ERROR).toBe('Unauthorized Access');
+
+    // Authorized
+    expect(isAuthorizedSuperAdmin('txrespect6@gmail.com', 'admin')).toBe(true);
+    expect(isAuthorizedSuperAdmin('TXRESPECT6@GMAIL.COM', 'admin')).toBe(true);
+    expect(isAuthorizedSuperAdmin(' txrespect6@gmail.com ', 'admin')).toBe(true);
+
+    // Unauthorized - wrong email
+    expect(isAuthorizedSuperAdmin('otheradmin@gmail.com', 'admin')).toBe(false);
+    expect(isAuthorizedSuperAdmin('client@gmail.com', 'admin')).toBe(false);
+
+    // Unauthorized - wrong role
+    expect(isAuthorizedSuperAdmin('txrespect6@gmail.com', 'client')).toBe(false);
+    expect(isAuthorizedSuperAdmin('txrespect6@gmail.com', 'user')).toBe(false);
+    expect(isAuthorizedSuperAdmin('txrespect6@gmail.com', '')).toBe(false);
+
+    // Unauthorized - missing credentials
+    expect(isAuthorizedSuperAdmin(null, 'admin')).toBe(false);
+    expect(isAuthorizedSuperAdmin('txrespect6@gmail.com', null)).toBe(false);
+    expect(isAuthorizedSuperAdmin(undefined, undefined)).toBe(false);
+  });
+});
+
