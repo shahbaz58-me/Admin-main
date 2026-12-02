@@ -150,6 +150,7 @@ export async function adminPublishDelivery(input: {
   idempotencyKey?: string | null;
   publishForReview?: boolean;
 }) {
+  const safeNotes = typeof input.notes === 'string' ? input.notes.trim() : '';
   const { data, error } = await requireSupabase().rpc('admin_publish_delivery', {
     p_brief_id: input.briefId,
     p_name: input.name,
@@ -157,7 +158,7 @@ export async function adminPublishDelivery(input: {
     p_content_type: input.contentType,
     p_size_bytes: input.sizeBytes,
     p_is_preview: input.isPreview ?? false,
-    p_notes: input.notes ?? null,
+    p_notes: safeNotes,
     p_idempotency_key: input.idempotencyKey ?? null,
     ...(input.publishForReview ? { p_publish_for_review: true } : {}),
   });

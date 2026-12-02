@@ -900,7 +900,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         contentType: file.type || 'application/octet-stream',
         sizeBytes: uploaded.sizeBytes,
         isPreview: false,
-        notes: (options.notes || '').trim() || null,
+        notes: (options.notes || '').trim(),
         idempotencyKey: `admin-upload:${orderId}:${uploaded.storagePath}`,
         publishForReview,
       }) as {
@@ -1221,7 +1221,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         contentType,
         sizeBytes,
         isPreview: false,
-        notes: item.notes || cleanDeliveryMessage || null,
+        notes: (item.notes || cleanDeliveryMessage || '').trim(),
         idempotencyKey: `admin-delivery:${orderId}:${item.storagePath}`,
         publishForReview: false,
       }) as {
