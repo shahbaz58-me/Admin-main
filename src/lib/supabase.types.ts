@@ -362,32 +362,52 @@ export type Database = {
       }
       admins: {
         Row: {
-          created_at: string
-          id: string
-          is_active: boolean
+          user_id: string
+          email: string
           role: string
-          updated_at: string
-          user_id: string | null
+          created_at: string
           username: string | null
+          is_active: boolean
         }
-        ComputedFields: never
         Insert: {
+          user_id: string
+          email: string
+          role: string
           created_at?: string
-          id?: string
-          is_active?: boolean
-          role?: string
-          updated_at?: string
-          user_id?: string | null
           username?: string | null
+          is_active?: boolean
         }
         Update: {
-          created_at?: string
-          id?: string
-          is_active?: boolean
+          user_id?: string
+          email?: string
           role?: string
-          updated_at?: string
-          user_id?: string | null
+          created_at?: string
           username?: string | null
+          is_active?: boolean
+        }
+        Relationships: []
+      }
+      admin_invites: {
+        Row: {
+          id: string
+          email: string
+          role: string
+          invited_by: string | null
+          created_at: string
+        }
+        Insert: {
+          id?: string
+          email: string
+          role: string
+          invited_by?: string | null
+          created_at?: string
+        }
+        Update: {
+          id?: string
+          email?: string
+          role?: string
+          invited_by?: string | null
+          created_at?: string
         }
         Relationships: []
       }
@@ -534,6 +554,8 @@ export type Database = {
     }
     Functions: {
       is_admin: { Args: Record<PropertyKey, never>; Returns: boolean }
+      admin_create_invite: { Args: { p_email: string; p_role: string }; Returns: Tables<'admin_invites'> }
+      admin_revoke_admin: { Args: { p_user_id: string }; Returns: undefined }
       admin_get_my_profile: {
         Args: Record<PropertyKey, never>
         Returns: { id: string; username: string; role: string }[]
