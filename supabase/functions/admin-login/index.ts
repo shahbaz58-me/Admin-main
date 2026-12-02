@@ -100,10 +100,12 @@ function isHttpsRequest(req: Request): boolean {
 function resolveCorsHeaders(req: Request): Record<string, string> | null {
   const origin = req.headers.get('origin')?.trim() || '';
   const configuredRaw = Deno.env.get('ADMIN_ALLOWED_ORIGINS')?.trim() || '';
+  const defaultAllowedOrigins = [
+    'https://ais-dev-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+  ];
   const allowedList = configuredRaw
-    .split(',')
-    .map((s: string) => s.trim())
-    .filter(Boolean);
+    ? configuredRaw.split(',').map((s: string) => s.trim()).filter(Boolean)
+    : defaultAllowedOrigins;
 
   let allowedOrigin = '';
   if (allowedList.length > 0) {
