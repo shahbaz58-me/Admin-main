@@ -678,7 +678,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       currency: params.currency,
       payment_link: cleanLink || null,
       payment_instructions: cleanInstructions || null,
-      payment_status: 'Pending Payment',
+      payment_status: 'pending',
       status: 'Payment Pending',
       ...(params.deliveryTime !== undefined ? { delivery_time: dtCheck.value || null } : {}),
       ...(params.numberOfRevisions !== undefined ? { number_of_revisions: revCheck.value } : {}),
