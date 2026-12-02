@@ -1,7 +1,13 @@
 import { Order } from '../types';
 import { mapSupabaseBriefToOrder } from './orderMapper';
 import { supabase } from './supabase';
-import { AdminBriefRow, adminListBriefs, adminSubscribeBriefs } from './supabaseWorkflow';
+import {
+  AdminBriefRow,
+  AdminDeliverableRow,
+  AdminPrivateBriefRow,
+  adminListBriefs,
+  adminSubscribeBriefs,
+} from './supabaseWorkflow';
 
 export function isSupabaseOrdersEnabled(): boolean {
   return Boolean(supabase);
@@ -13,14 +19,29 @@ export function sortOrdersByCreatedAtDesc(orders: Order[]): Order[] {
   );
 }
 
-export function mapSupabaseBriefRowsToOrders(rows: AdminBriefRow[]): {
+export function mapSupabaseBriefRowsToOrders(
+  rows: AdminBriefRow[],
+  deliverables: AdminDeliverableRow[] = [],
+  privateBriefs: AdminPrivateBriefRow[] = []
+): {
   orders: Order[];
   collectionMap: Map<string, 'orders' | 'briefs'>;
 } {
   const collectionMap = new Map<string, 'orders' | 'briefs'>();
+  const privateByBriefId = new Map(privateBriefs.map((item) => [item.brief_id, item]));
+  const deliverablesByBriefId = new Map<string, AdminDeliverableRow[]>();
+  for (const item of deliverables) {
+    const list = deliverablesByBriefId.get(item.brief_id) || [];
+    list.push(item);
+    deliverablesByBriefId.set(item.brief_id, list);
+  }
   const mapped = rows.map((row) => {
     collectionMap.set(row.id, 'briefs');
-    return mapSupabaseBriefToOrder(row);
+    return mapSupabaseBriefToOrder(
+      row,
+      deliverablesByBriefId.get(row.id) || [],
+      privateByBriefId.get(row.id) || null
+    );
   });
   return {
     orders: sortOrdersByCreatedAtDesc(mapped),
@@ -32,7 +53,14 @@ export interface SubscribeSupabaseOrderListOptions {
   onOrders: (orders: Order[], collectionMap: Map<string, 'orders' | 'briefs'>) => void;
   onError: (message: string) => void;
   listBriefs?: () => Promise<AdminBriefRow[]>;
-  subscribeBriefs?: (callback: (rows: AdminBriefRow[]) => void) => Promise<() => void>;
+  subscribeBriefs?: (
+    callback: (
+      rows: AdminBriefRow[],
+      deliverables?: AdminDeliverableRow[],
+      privateBriefs?: AdminPrivateBriefRow[]
+    ) => void,
+    onError?: (error: Error) => void
+  ) => Promise<() => void>;
 }
 
 export function subscribeSupabaseOrderList({
@@ -44,9 +72,13 @@ export function subscribeSupabaseOrderList({
   let active = true;
   let unsubscribeRealtime: (() => void) | undefined;
 
-  const applyRows = (rows: AdminBriefRow[]) => {
+  const applyRows = (
+    rows: AdminBriefRow[],
+    deliverables: AdminDeliverableRow[] = [],
+    privateBriefs: AdminPrivateBriefRow[] = []
+  ) => {
     if (!active) return;
-    const { orders, collectionMap } = mapSupabaseBriefRowsToOrders(rows);
+    const { orders, collectionMap } = mapSupabaseBriefRowsToOrders(rows, deliverables, privateBriefs);
     onOrders(orders, collectionMap);
   };
 
@@ -56,9 +88,12 @@ export function subscribeSupabaseOrderList({
       if (!active) return;
       applyRows(initialRows);
 
-      const cleanup = await subscribeBriefs((rows) => {
-        applyRows(rows);
-      });
+      const cleanup = await subscribeBriefs(
+        (rows, deliverables = [], privateBriefs = []) => applyRows(rows, deliverables, privateBriefs),
+        (error) => {
+          if (active) onError(error.message || 'Supabase realtime synchronization failed.');
+        }
+      );
       if (!active) {
         cleanup();
       } else {
@@ -69,7 +104,7 @@ export function subscribeSupabaseOrderList({
       onError(
         err instanceof Error && err.message.trim()
           ? err.message
-          : 'Failed to load orders from Supabase briefs table.'
+          : 'Failed to load orders from the Supabase briefs table.'
       );
     }
   };
