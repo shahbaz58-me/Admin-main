@@ -1,9 +1,9 @@
-name: Supabase migration branch checks
+name: Supabase-only Admin checks
 
 on:
   push:
     branches:
-      - migration/supabase-phase1
+      - migration/remove-firestore-20261202
   pull_request:
     branches:
       - main
@@ -16,6 +16,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
       - run: npm install
       - run: npm run lint
       - run: npm run test
