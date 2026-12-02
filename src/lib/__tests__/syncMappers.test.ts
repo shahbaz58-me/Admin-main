@@ -5,14 +5,14 @@ import {
   buildOrderUpdateFromClientBrief,
   isOrderDownloadUnlocked,
   isSyncEcho,
-} from '../../../functions/src/syncMappers';
+} from '../syncMappers';
 
-describe('Dual-Database Sync Mappers & Isolation', () => {
+describe('Brief Sync Mappers & Client Isolation', () => {
   const sampleDeliverables = [
     {
       id: 'deliv_1',
       name: 'final_vector_seps.ai',
-      url: 'https://storage.googleapis.com/round-benefit-5zp2g.firebasestorage.app/orders/o1/deliverables/final.ai',
+      url: 'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/o1/deliverables/final.ai',
       version: 1,
       fileType: 'Vector AI',
       fileSize: '4.2 MB',
@@ -32,10 +32,12 @@ describe('Dual-Database Sync Mappers & Isolation', () => {
       quoteAmount: 120,
       internalAdminNotes: 'PRIVATE ADMIN MARGIN NOTE',
       paymentVerifiedBy: 'txrespect6@gmail.com',
-      watermarkedProofUrl: 'https://storage.googleapis.com/bucket/orders/o1/proofs/watermarked.png',
-      finalFilesUrl: 'https://storage.googleapis.com/bucket/orders/o1/deliverables/bundle.zip',
+      watermarkedProofUrl:
+        'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/o1/proofs/watermarked.png',
+      finalFilesUrl:
+        'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/o1/deliverables/bundle.zip',
       finalPrintReadyUrls: [
-        'https://storage.googleapis.com/bucket/orders/o1/deliverables/final.ai',
+        'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/o1/deliverables/final.ai',
       ],
       deliverables: sampleDeliverables,
       activityHistory: [
@@ -75,19 +77,21 @@ describe('Dual-Database Sync Mappers & Isolation', () => {
         notes: 'Spot white underbase included',
       },
     ]);
-    // Admin-only fields must never sync to Client DB
     expect(newBrief!.internalAdminNotes).toBeUndefined();
     expect(newBrief!.paymentVerifiedBy).toBeUndefined();
     expect((newBrief!.activityHistory as Array<Record<string, unknown>>)[0].actorEmail).toBeUndefined();
   });
 
-  it('unlocks original deliverables & final URLs in Client DB once Paid + client accepted (Completed/acceptedAt)', () => {
+  it('unlocks original deliverables & final URLs once Paid + client accepted (Completed/acceptedAt)', () => {
     const oldOrder = {
       status: 'Delivered',
       paymentStatus: 'Paid',
       deliverables: sampleDeliverables,
-      finalFilesUrl: 'https://storage.googleapis.com/bucket/orders/o1/deliverables/bundle.zip',
-      finalPrintReadyUrls: ['https://storage.googleapis.com/bucket/orders/o1/deliverables/final.ai'],
+      finalFilesUrl:
+        'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/o1/deliverables/bundle.zip',
+      finalPrintReadyUrls: [
+        'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/o1/deliverables/final.ai',
+      ],
     };
     const acceptedOrder = {
       ...oldOrder,
@@ -129,8 +133,6 @@ describe('Dual-Database Sync Mappers & Isolation', () => {
       )
     ).toBe(true);
 
-    // Subsequent real client edit leaves lastSyncedBy untouched if app does not overwrite it,
-    // so _syncToken stays identical to beforeData -> NOT an echo!
     expect(
       isSyncEcho(
         { lastSyncedBy: 'admin_sync', _syncToken: 'admin_sync:evt_1', revisionNotes: 'Fix red stroke' },
@@ -152,7 +154,6 @@ describe('Dual-Database Sync Mappers & Isolation', () => {
       ...oldBrief,
       clientPaymentConfirmedAt: '2026-05-01T12:30:00.000Z',
       clientPaymentReference: 'ZELLE-88412',
-      // Even if a malicious client payload tried injecting paymentStatus: 'Paid', mapper ignores it:
       paymentStatus: 'Paid',
       paymentVerifiedAt: '2026-05-01T12:30:00.000Z',
     };

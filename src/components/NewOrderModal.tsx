@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X, Plus, AlertCircle, Send, RotateCcw } from 'lucide-react';
 import { useOrders } from '../context/OrderContext';
-import { auth } from '../lib/firebase';
+import { supabase } from '../lib/supabase';
 import {
   ARTWORK_COMPLEXITY_OPTIONS,
   TURNAROUND_OPTIONS,
@@ -62,7 +62,8 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
     setEmailError(null);
     setEmailRetrying(true);
     try {
-      const idToken = await auth.currentUser?.getIdToken();
+      const { data: sessionData } = (await supabase?.auth.getSession()) ?? { data: { session: null } };
+      const idToken = sessionData.session?.access_token;
       if (!idToken) {
         throw new Error('Authentication session expired. Please sign in again to send emails.');
       }
@@ -479,7 +480,7 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
           </div>
 
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 leading-relaxed">
-            <strong>Workflow Notice:</strong> Creating this brief records it in Firestore under status{' '}
+            <strong>Workflow Notice:</strong> Creating this brief records it in Supabase under status{' '}
             <strong>
               {(Number(quoteAmount) || 0) > 0 || paymentLink.trim()
                 ? 'Payment Pending'

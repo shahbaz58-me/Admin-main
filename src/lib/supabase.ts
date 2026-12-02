@@ -2,10 +2,10 @@ import { createClient } from '@supabase/supabase-js';
 import type { Database } from './supabase.types';
 
 export const SUPABASE_PROJECT_URL =
-  (import.meta.env.VITE_SUPABASE_URL as string | undefined) ||
+  (import.meta.env?.VITE_SUPABASE_URL as string | undefined) ||
   'https://gjafmjbsnkkoofxhybky.supabase.co';
 export const SUPABASE_ANON_KEY =
-  (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined) ||
+  (import.meta.env?.VITE_SUPABASE_ANON_KEY as string | undefined) ||
   'sb_publishable_a-_vh2tKHtGhP6qY2Wh0BA_R7_KV297';
 
 export function isSecureTransport(): boolean {

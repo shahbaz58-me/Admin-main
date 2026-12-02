@@ -1,27 +1,16 @@
-export const SHARED_DATABASE_ID = "ai-studio-7913c6fb-2aa9-4386-acf7-210eb4b17b26";
-export const CLIENT_DB_ID = SHARED_DATABASE_ID;
-export const ADMIN_DB_ID = SHARED_DATABASE_ID;
-
-export type SyncActor = "client_sync" | "admin_sync";
+export type SyncActor = 'client_sync' | 'admin_sync';
 
 export function createSyncToken(actor: SyncActor, eventId?: string): string {
-  const cleanEventId = typeof eventId === "string" ? eventId.trim() : "";
+  const cleanEventId = typeof eventId === 'string' ? eventId.trim() : '';
   if (cleanEventId) {
     return `${actor}:${cleanEventId}`.slice(0, 128);
   }
   return `${actor}:${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-
-
 /**
- * Detects whether an onDocumentUpdated event was triggered by the sync function
- * itself (an echo) rather than a real application write.
- *
- * Unlike checking a sticky `lastSyncedBy` field alone, comparing `_syncToken`
- * between `before` and `after` guarantees that subsequent Admin Panel or Client
- * Website updates are never skipped even if the app leaves `lastSyncedBy` and
- * `_syncToken` untouched on the document.
+ * Detects whether a database update was triggered by the sync layer itself
+ * (an echo) rather than a real application write.
  */
 export function isSyncEcho(
   afterData: Record<string, unknown>,
@@ -29,9 +18,9 @@ export function isSyncEcho(
   ignoreSource: SyncActor
 ): boolean {
   const afterToken =
-    typeof afterData._syncToken === "string" ? afterData._syncToken.trim() : "";
+    typeof afterData._syncToken === 'string' ? afterData._syncToken.trim() : '';
   const beforeToken =
-    typeof beforeData._syncToken === "string" ? beforeData._syncToken.trim() : "";
+    typeof beforeData._syncToken === 'string' ? beforeData._syncToken.trim() : '';
 
   return (
     Boolean(afterToken) &&
@@ -50,7 +39,7 @@ export interface NormalizedReferenceFile {
 }
 
 function cleanString(value: unknown, maxLength?: number): string {
-  if (typeof value !== "string") return "";
+  if (typeof value !== 'string') return '';
   const trimmed = value.trim();
   return maxLength ? trimmed.slice(0, maxLength) : trimmed;
 }
@@ -58,29 +47,29 @@ function cleanString(value: unknown, maxLength?: number): string {
 export function parseSyncTimestamp(value: unknown, fallback: string): string {
   if (
     value &&
-    typeof value === "object" &&
-    "toDate" in value &&
-    typeof (value as { toDate: () => Date }).toDate === "function"
+    typeof value === 'object' &&
+    'toDate' in value &&
+    typeof (value as { toDate: () => Date }).toDate === 'function'
   ) {
     return (value as { toDate: () => Date }).toDate().toISOString();
   }
-  if (value && typeof value === "object") {
+  if (value && typeof value === 'object') {
     const record = value as Record<string, unknown>;
     const seconds =
-      typeof record._seconds === "number"
+      typeof record._seconds === 'number'
         ? record._seconds
-        : typeof record.seconds === "number"
+        : typeof record.seconds === 'number'
         ? record.seconds
         : null;
     if (seconds !== null && Number.isFinite(seconds)) {
       return new Date(seconds * 1000).toISOString();
     }
   }
-  if (typeof value === "number" && Number.isFinite(value)) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
     const ms = value < 1e12 ? value * 1000 : value;
     return new Date(ms).toISOString();
   }
-  if (typeof value === "string" && value.trim()) {
+  if (typeof value === 'string' && value.trim()) {
     const parsed = new Date(value);
     if (!Number.isNaN(parsed.getTime())) {
       return parsed.toISOString();
@@ -91,51 +80,51 @@ export function parseSyncTimestamp(value: unknown, fallback: string): string {
 }
 
 export function normalizeOrderStatus(rawStatus: unknown): string {
-  if (typeof rawStatus !== "string") return "Under Review";
+  if (typeof rawStatus !== 'string') return 'Under Review';
   const normalized = rawStatus
     .trim()
     .toLowerCase()
-    .replace(/[_\-]+/g, " ")
-    .replace(/\s+/g, " ");
+    .replace(/[_\-]+/g, ' ')
+    .replace(/\s+/g, ' ');
   switch (normalized) {
-    case "brief submitted":
-    case "brief reviewed":
-    case "brief review":
-    case "submitted":
-    case "reviewed":
-    case "new":
-    case "pending":
-    case "under review":
-      return "Under Review";
-    case "payment pending":
-    case "pending payment":
-    case "awaiting payment":
-      return "Payment Pending";
-    case "order in progress":
-    case "in progress":
-    case "processing":
-      return "In Progress";
-    case "ready for review":
-    case "delivered":
-      return "Delivered";
-    case "revision requested":
-    case "revision":
-    case "revisions":
-    case "in revision":
-      return "In Revision";
-    case "order completed":
-    case "completed":
-    case "complete":
-    case "done":
-      return "Completed";
+    case 'brief submitted':
+    case 'brief reviewed':
+    case 'brief review':
+    case 'submitted':
+    case 'reviewed':
+    case 'new':
+    case 'pending':
+    case 'under review':
+      return 'Under Review';
+    case 'payment pending':
+    case 'pending payment':
+    case 'awaiting payment':
+      return 'Payment Pending';
+    case 'order in progress':
+    case 'in progress':
+    case 'processing':
+      return 'In Progress';
+    case 'ready for review':
+    case 'delivered':
+      return 'Delivered';
+    case 'revision requested':
+    case 'revision':
+    case 'revisions':
+    case 'in revision':
+      return 'In Revision';
+    case 'order completed':
+    case 'completed':
+    case 'complete':
+    case 'done':
+      return 'Completed';
     default:
-      return "Under Review";
+      return 'Under Review';
   }
 }
 
 export function parsePositiveInt(value: unknown): number | undefined {
-  if (value === undefined || value === null || value === "") return undefined;
-  const num = typeof value === "number" ? value : Number(String(value).trim());
+  if (value === undefined || value === null || value === '') return undefined;
+  const num = typeof value === 'number' ? value : Number(String(value).trim());
   if (!Number.isFinite(num) || !Number.isInteger(num) || num < 1 || num > 100000) {
     return undefined;
   }
@@ -143,8 +132,8 @@ export function parsePositiveInt(value: unknown): number | undefined {
 }
 
 export function parseNonNegativeInt(value: unknown): number | undefined {
-  if (value === undefined || value === null || value === "") return undefined;
-  const num = typeof value === "number" ? value : Number(String(value).trim());
+  if (value === undefined || value === null || value === '') return undefined;
+  const num = typeof value === 'number' ? value : Number(String(value).trim());
   if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0 || num > 100) {
     return undefined;
   }
@@ -160,21 +149,21 @@ export function normalizeReferenceFiles(
 
   for (let i = 0; i < rawFiles.length; i++) {
     const item = rawFiles[i];
-    if (typeof item === "string" && item.trim()) {
+    if (typeof item === 'string' && item.trim()) {
       const url = item.trim();
-      const tail = url.split("?")[0].split("/").pop() || `reference_${i + 1}`;
+      const tail = url.split('?')[0].split('/').pop() || `reference_${i + 1}`;
       normalized.push({
         id: `ref_${i + 1}`,
         name: decodeURIComponent(tail).slice(0, 128) || `reference_${i + 1}`,
         url,
-        fileType: "Reference File",
-        fileSize: "",
+        fileType: 'Reference File',
+        fileSize: '',
         uploadedAt: fallbackTimestamp,
       });
       continue;
     }
 
-    if (item && typeof item === "object") {
+    if (item && typeof item === 'object') {
       const f = item as Record<string, unknown>;
       const url = cleanString(f.url || f.downloadUrl || f.fileUrl || f.src || f.href);
       if (!url) continue;
@@ -184,9 +173,10 @@ export function normalizeReferenceFiles(
       const id = cleanString(f.id, 128) || `ref_${i + 1}`;
       const fileType =
         cleanString(f.fileType || f.contentType || f.mimeType || f.type, 64) ||
-        "Reference File";
-      const fileSize = cleanString(f.fileSize || f.sizeFormatted, 32) ||
-        (typeof f.size === "number" && Number.isFinite(f.size) ? `${f.size} B` : "");
+        'Reference File';
+      const fileSize =
+        cleanString(f.fileSize || f.sizeFormatted, 32) ||
+        (typeof f.size === 'number' && Number.isFinite(f.size) ? `${f.size} B` : '');
       const uploadedAt = parseSyncTimestamp(f.uploadedAt || f.createdAt, fallbackTimestamp);
 
       normalized.push({
@@ -219,7 +209,7 @@ export function extractClientBriefFields(
     `PRA-${briefId.substring(0, 4).toUpperCase()}`;
   const clientName =
     cleanString(rawData.clientName || rawData.name || rawData.fullName, 100) ||
-    "Anonymous Client";
+    'Anonymous Client';
   const clientEmail = cleanString(rawData.clientEmail || rawData.email, 128).toLowerCase();
   const clientCompany = cleanString(
     rawData.clientCompany || rawData.company || rawData.shopName,
@@ -230,7 +220,7 @@ export function extractClientBriefFields(
     cleanString(
       rawData.designName || rawData.artworkTitle || rawData.projectTitle || rawData.title,
       128
-    ) || "Untitled Artwork";
+    ) || 'Untitled Artwork';
   const briefInstructions = cleanString(
     rawData.briefInstructions || rawData.instructions || rawData.description || rawData.notes,
     4000
@@ -293,7 +283,7 @@ export function buildNewOrderFromClientBrief(
   rawData: Record<string, unknown>,
   briefId: string,
   nowIso = new Date().toISOString(),
-  syncToken = createSyncToken("client_sync")
+  syncToken = createSyncToken('client_sync')
 ): Record<string, unknown> {
   const fields = extractClientBriefFields(rawData, briefId, nowIso);
   const orderDoc: Record<string, unknown> = {
@@ -313,19 +303,19 @@ export function buildNewOrderFromClientBrief(
     referenceFiles: fields.referenceFiles,
     sourceBriefId: briefId,
     status: fields.status,
-    paymentStatus: "Unquoted",
+    paymentStatus: 'Unquoted',
     quoteAmount: 0,
-    currency: "USD",
-    paymentLink: "",
+    currency: 'USD',
+    paymentLink: '',
     deliverables: [],
     revisionHistory: [],
     activityHistory: [
       {
         id: `brief_synced_${briefId}`,
         eventKey: `brief_synced_${briefId}`,
-        action: "Brief Submitted",
+        action: 'Brief Submitted',
         details: `Client brief ${fields.orderNumber} synchronized from Client Database.`,
-        actorRole: "client",
+        actorRole: 'client',
         actorEmail: fields.clientEmail || undefined,
         timestamp: fields.createdAt,
       },
@@ -338,7 +328,7 @@ export function buildNewOrderFromClientBrief(
     }),
     createdAt: fields.createdAt,
     updatedAt: fields.updatedAt,
-    lastSyncedBy: "client_sync",
+    lastSyncedBy: 'client_sync',
     _syncToken: syncToken,
   };
 
@@ -364,9 +354,9 @@ export function buildOrderUpdateFromClientBrief(
   existingOrder: Record<string, unknown>,
   briefId: string,
   nowIso = new Date().toISOString(),
-  syncToken = createSyncToken("client_sync")
+  syncToken = createSyncToken('client_sync')
 ): Record<string, unknown> | null {
-  if (isSyncEcho(newData, oldData, "admin_sync")) {
+  if (isSyncEcho(newData, oldData, 'admin_sync')) {
     return null;
   }
 
@@ -382,63 +372,63 @@ export function buildOrderUpdateFromClientBrief(
   };
 
   if (next.orderNumber !== prev.orderNumber || !existingOrder.orderNumber) {
-    assignIfChanged("orderNumber", next.orderNumber, existingOrder.orderNumber);
+    assignIfChanged('orderNumber', next.orderNumber, existingOrder.orderNumber);
   }
-  if (next.clientName !== "Anonymous Client" || !existingOrder.clientName) {
-    assignIfChanged("clientName", next.clientName, existingOrder.clientName);
+  if (next.clientName !== 'Anonymous Client' || !existingOrder.clientName) {
+    assignIfChanged('clientName', next.clientName, existingOrder.clientName);
   }
   if (next.clientEmail) {
-    assignIfChanged("clientEmail", next.clientEmail, existingOrder.clientEmail);
+    assignIfChanged('clientEmail', next.clientEmail, existingOrder.clientEmail);
   }
   if (next.clientCompany || next.clientCompany !== prev.clientCompany) {
-    assignIfChanged("clientCompany", next.clientCompany, existingOrder.clientCompany);
+    assignIfChanged('clientCompany', next.clientCompany, existingOrder.clientCompany);
   }
   if (next.clientPhone || next.clientPhone !== prev.clientPhone) {
-    assignIfChanged("clientPhone", next.clientPhone, existingOrder.clientPhone);
+    assignIfChanged('clientPhone', next.clientPhone, existingOrder.clientPhone);
   }
-  if (next.designName !== "Untitled Artwork" || !existingOrder.designName) {
-    assignIfChanged("designName", next.designName, existingOrder.designName);
+  if (next.designName !== 'Untitled Artwork' || !existingOrder.designName) {
+    assignIfChanged('designName', next.designName, existingOrder.designName);
   }
   if (next.briefInstructions || next.briefInstructions !== prev.briefInstructions) {
-    assignIfChanged("briefInstructions", next.briefInstructions, existingOrder.briefInstructions);
+    assignIfChanged('briefInstructions', next.briefInstructions, existingOrder.briefInstructions);
   }
   if (next.serviceType || next.serviceType !== prev.serviceType) {
-    assignIfChanged("serviceType", next.serviceType, existingOrder.serviceType);
+    assignIfChanged('serviceType', next.serviceType, existingOrder.serviceType);
   }
   if (next.printMethod || next.printMethod !== prev.printMethod) {
-    assignIfChanged("printMethod", next.printMethod, existingOrder.printMethod);
+    assignIfChanged('printMethod', next.printMethod, existingOrder.printMethod);
   }
   if (next.dimensions || next.dimensions !== prev.dimensions) {
-    assignIfChanged("dimensions", next.dimensions, existingOrder.dimensions);
+    assignIfChanged('dimensions', next.dimensions, existingOrder.dimensions);
   }
   if (next.colorRequirements || next.colorRequirements !== prev.colorRequirements) {
-    assignIfChanged("colorRequirements", next.colorRequirements, existingOrder.colorRequirements);
+    assignIfChanged('colorRequirements', next.colorRequirements, existingOrder.colorRequirements);
   }
   if (next.garmentType || next.garmentType !== prev.garmentType) {
-    assignIfChanged("garmentType", next.garmentType, existingOrder.garmentType);
+    assignIfChanged('garmentType', next.garmentType, existingOrder.garmentType);
   }
   if (
     next.turnaroundUrgency &&
-    existingOrder.paymentStatus !== "Paid" &&
+    existingOrder.paymentStatus !== 'Paid' &&
     next.turnaroundUrgency !== prev.turnaroundUrgency
   ) {
-    assignIfChanged("turnaroundUrgency", next.turnaroundUrgency, existingOrder.turnaroundUrgency);
+    assignIfChanged('turnaroundUrgency', next.turnaroundUrgency, existingOrder.turnaroundUrgency);
   }
   if (next.numberOfItems !== undefined) {
-    assignIfChanged("numberOfItems", next.numberOfItems, existingOrder.numberOfItems);
+    assignIfChanged('numberOfItems', next.numberOfItems, existingOrder.numberOfItems);
   }
   if (next.artworkComplexity) {
-    assignIfChanged("artworkComplexity", next.artworkComplexity, existingOrder.artworkComplexity);
+    assignIfChanged('artworkComplexity', next.artworkComplexity, existingOrder.artworkComplexity);
   }
   if (
     next.numberOfRevisions !== undefined &&
-    existingOrder.paymentStatus !== "Paid" &&
+    existingOrder.paymentStatus !== 'Paid' &&
     next.numberOfRevisions !== prev.numberOfRevisions
   ) {
-    assignIfChanged("numberOfRevisions", next.numberOfRevisions, existingOrder.numberOfRevisions);
+    assignIfChanged('numberOfRevisions', next.numberOfRevisions, existingOrder.numberOfRevisions);
   }
   if (next.referenceFiles.length > 0 || prev.referenceFiles.length > 0) {
-    assignIfChanged("referenceFiles", next.referenceFiles, existingOrder.referenceFiles);
+    assignIfChanged('referenceFiles', next.referenceFiles, existingOrder.referenceFiles);
   }
   if (next.clientUid && !existingOrder.clientUid) {
     updatePayload.clientUid = next.clientUid;
@@ -447,14 +437,13 @@ export function buildOrderUpdateFromClientBrief(
     updatePayload.sourceBriefId = briefId;
   }
 
-  // Client payment confirmation activity (never marks paymentStatus as Paid automatically)
   const clientPaymentTime =
     newData.clientPaymentConfirmedAt ??
     newData.paymentClaimedAt ??
     newData.paymentConfirmationSubmittedAt;
   if (clientPaymentTime) {
     const claimedIso = parseSyncTimestamp(clientPaymentTime, nowIso);
-    assignIfChanged("clientPaymentConfirmedAt", claimedIso, existingOrder.clientPaymentConfirmedAt);
+    assignIfChanged('clientPaymentConfirmedAt', claimedIso, existingOrder.clientPaymentConfirmedAt);
   }
   const clientPayRef = cleanString(
     newData.clientPaymentReference ?? newData.paymentReference,
@@ -463,52 +452,51 @@ export function buildOrderUpdateFromClientBrief(
   if (
     clientPayRef &&
     newData.clientPaymentConfirmedAt !== undefined &&
-    existingOrder.paymentStatus !== "Paid"
+    existingOrder.paymentStatus !== 'Paid'
   ) {
-    assignIfChanged("clientPaymentReference", clientPayRef, existingOrder.clientPaymentReference);
+    assignIfChanged('clientPaymentReference', clientPayRef, existingOrder.clientPaymentReference);
   }
 
-  // Client-initiated post-delivery lifecycle actions (Revision Request or Order Acceptance)
   const existingStatus = normalizeOrderStatus(existingOrder.status);
   const clientCleared = isClearedPaymentStatus(existingOrder.paymentStatus);
   if (
-    (existingStatus === "Delivered" || existingStatus === "In Revision") &&
-    next.status === "In Revision"
+    (existingStatus === 'Delivered' || existingStatus === 'In Revision') &&
+    next.status === 'In Revision'
   ) {
-    updatePayload.status = "In Revision";
+    updatePayload.status = 'In Revision';
   } else if (
     clientCleared &&
-    (existingStatus === "Delivered" || existingStatus === "In Revision") &&
-    next.status === "Completed"
+    (existingStatus === 'Delivered' || existingStatus === 'In Revision') &&
+    next.status === 'Completed'
   ) {
-    updatePayload.status = "Completed";
+    updatePayload.status = 'Completed';
   }
 
-  if (typeof newData.revisionNotes === "string" && newData.revisionNotes.trim()) {
+  if (typeof newData.revisionNotes === 'string' && newData.revisionNotes.trim()) {
     assignIfChanged(
-      "revisionNotes",
+      'revisionNotes',
       newData.revisionNotes.trim().slice(0, 2000),
       existingOrder.revisionNotes
     );
   }
   if (newData.revisionRequestedAt) {
     const revAt = parseSyncTimestamp(newData.revisionRequestedAt, nowIso);
-    assignIfChanged("revisionRequestedAt", revAt, existingOrder.revisionRequestedAt);
+    assignIfChanged('revisionRequestedAt', revAt, existingOrder.revisionRequestedAt);
   }
   if (Array.isArray(newData.revisionHistory) && newData.revisionHistory.length > 0) {
-    assignIfChanged("revisionHistory", newData.revisionHistory, existingOrder.revisionHistory);
+    assignIfChanged('revisionHistory', newData.revisionHistory, existingOrder.revisionHistory);
   }
   if (newData.acceptedAt && clientCleared) {
     const accAt = parseSyncTimestamp(newData.acceptedAt, nowIso);
-    assignIfChanged("acceptedAt", accAt, existingOrder.acceptedAt);
+    assignIfChanged('acceptedAt', accAt, existingOrder.acceptedAt);
   }
   const accNotes = cleanString(
     newData.clientAcceptanceNotes ?? newData.clientFeedback,
     1000
   );
   if (accNotes && clientCleared) {
-    assignIfChanged("clientAcceptanceNotes", accNotes, existingOrder.clientAcceptanceNotes);
-    assignIfChanged("clientFeedback", accNotes, existingOrder.clientFeedback);
+    assignIfChanged('clientAcceptanceNotes', accNotes, existingOrder.clientAcceptanceNotes);
+    assignIfChanged('clientFeedback', accNotes, existingOrder.clientFeedback);
   }
 
   if (Object.keys(updatePayload).length === 0) {
@@ -516,7 +504,7 @@ export function buildOrderUpdateFromClientBrief(
   }
 
   updatePayload.updatedAt = nowIso;
-  updatePayload.lastSyncedBy = "client_sync";
+  updatePayload.lastSyncedBy = 'client_sync';
   updatePayload._syncToken = syncToken;
   return updatePayload;
 }
@@ -530,7 +518,7 @@ export function resolveTargetBriefId(
 }
 
 export function isClearedPaymentStatus(status: unknown): boolean {
-  return status === "Paid" || status === "Waived";
+  return status === 'Paid' || status === 'Waived';
 }
 
 export function isOrderDownloadUnlocked(orderData: Record<string, unknown>): boolean {
@@ -539,10 +527,10 @@ export function isOrderDownloadUnlocked(orderData: Record<string, unknown>): boo
   }
   const normalizedStatus = normalizeOrderStatus(orderData.status);
   const hasAcceptedAt =
-    typeof orderData.acceptedAt === "string"
-      ? orderData.acceptedAt.trim() !== ""
+    typeof orderData.acceptedAt === 'string'
+      ? orderData.acceptedAt.trim() !== ''
       : Boolean(orderData.acceptedAt);
-  return normalizedStatus === "Completed" || hasAcceptedAt;
+  return normalizedStatus === 'Completed' || hasAcceptedAt;
 }
 
 export function buildDeliverableSummaries(
@@ -569,7 +557,7 @@ export function buildDeliverableSummaries(
 
   for (let i = 0; i < rawDeliverables.length; i++) {
     const item = rawDeliverables[i];
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== 'object') continue;
     const d = item as Record<string, unknown>;
     const summary: {
       id: string;
@@ -582,9 +570,9 @@ export function buildDeliverableSummaries(
     } = {
       id: cleanString(d.id, 128) || `deliv_${i + 1}`,
       name: cleanString(d.name, 128) || `deliverable_${i + 1}`,
-      version: typeof d.version === "number" && Number.isFinite(d.version) ? d.version : 1,
-      fileType: cleanString(d.fileType, 64) || "Print-Ready File",
-      fileSize: cleanString(d.fileSize, 32) || "",
+      version: typeof d.version === 'number' && Number.isFinite(d.version) ? d.version : 1,
+      fileType: cleanString(d.fileType, 64) || 'Print-Ready File',
+      fileSize: cleanString(d.fileSize, 32) || '',
       uploadedAt: parseSyncTimestamp(d.uploadedAt, new Date().toISOString()),
     };
     const notes = cleanString(d.notes, 500);
@@ -600,25 +588,25 @@ export function sanitizeActivityHistoryForClient(rawHistory: unknown): unknown[]
   if (!Array.isArray(rawHistory)) return [];
   return rawHistory
     .filter((entry) => {
-      if (!entry || typeof entry !== "object") return false;
+      if (!entry || typeof entry !== 'object') return false;
       const record = entry as Record<string, unknown>;
-      const action = typeof record.action === "string" ? record.action : "";
-      const eventKey = typeof record.eventKey === "string" ? record.eventKey : "";
-      if (action === "Internal Notes Updated" || eventKey.startsWith("internal_")) {
+      const action = typeof record.action === 'string' ? record.action : '';
+      const eventKey = typeof record.eventKey === 'string' ? record.eventKey : '';
+      if (action === 'Internal Notes Updated' || eventKey.startsWith('internal_')) {
         return false;
       }
       return true;
     })
     .map((entry) => {
       const record = entry as Record<string, unknown>;
-      if (record.actorRole === "client") {
+      if (record.actorRole === 'client') {
         return entry;
       }
       const { actorEmail: _stripAdminEmail, ...rest } = record;
-      if (typeof rest.details === "string") {
+      if (typeof rest.details === 'string') {
         rest.details = rest.details.replace(
           /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g,
-          "Studio Admin"
+          'Studio Admin'
         );
       }
       return rest;
@@ -629,38 +617,38 @@ export function buildNewClientBriefFromAdminOrder(
   orderData: Record<string, unknown>,
   orderId: string,
   nowIso = new Date().toISOString(),
-  syncToken = createSyncToken("admin_sync")
+  syncToken = createSyncToken('admin_sync')
 ): Record<string, unknown> | null {
-  if (orderData.lastSyncedBy === "client_sync") {
+  if (orderData.lastSyncedBy === 'client_sync') {
     return null;
   }
 
   const createdAt = parseSyncTimestamp(orderData.createdAt, nowIso);
   const updatedAt = parseSyncTimestamp(orderData.updatedAt, createdAt);
-  const paymentStatus = cleanString(orderData.paymentStatus, 32) || "Unquoted";
+  const paymentStatus = cleanString(orderData.paymentStatus, 32) || 'Unquoted';
   const paymentCleared = isClearedPaymentStatus(paymentStatus);
   const downloadUnlocked = isOrderDownloadUnlocked(orderData);
   const normalizedStatus = normalizeOrderStatus(orderData.status);
   const safeStatus =
     !paymentCleared &&
-    (normalizedStatus === "In Progress" ||
-      normalizedStatus === "Delivered" ||
-      normalizedStatus === "In Revision" ||
-      normalizedStatus === "Completed")
-      ? paymentStatus === "Pending Payment"
-        ? "Payment Pending"
-        : "Under Review"
+    (normalizedStatus === 'In Progress' ||
+      normalizedStatus === 'Delivered' ||
+      normalizedStatus === 'In Revision' ||
+      normalizedStatus === 'Completed')
+      ? paymentStatus === 'Pending Payment'
+        ? 'Payment Pending'
+        : 'Under Review'
       : normalizedStatus;
 
   const briefDoc: Record<string, unknown> = {
     orderNumber:
       cleanString(orderData.orderNumber, 32) ||
       `PRA-${orderId.substring(0, 4).toUpperCase()}`,
-    clientName: cleanString(orderData.clientName, 100) || "Client",
+    clientName: cleanString(orderData.clientName, 100) || 'Client',
     clientEmail: cleanString(orderData.clientEmail, 128).toLowerCase(),
     clientCompany: cleanString(orderData.clientCompany, 128),
     clientPhone: cleanString(orderData.clientPhone, 32),
-    designName: cleanString(orderData.designName, 128) || "Untitled Artwork",
+    designName: cleanString(orderData.designName, 128) || 'Untitled Artwork',
     serviceType: cleanString(orderData.serviceType, 64),
     printMethod: cleanString(orderData.printMethod, 64),
     dimensions: cleanString(orderData.dimensions, 64),
@@ -675,14 +663,14 @@ export function buildNewClientBriefFromAdminOrder(
       : [],
     status: safeStatus,
     quoteAmount:
-      typeof orderData.quoteAmount === "number" && Number.isFinite(orderData.quoteAmount)
+      typeof orderData.quoteAmount === 'number' && Number.isFinite(orderData.quoteAmount)
         ? orderData.quoteAmount
         : 0,
     amount:
-      typeof orderData.quoteAmount === "number" && Number.isFinite(orderData.quoteAmount)
+      typeof orderData.quoteAmount === 'number' && Number.isFinite(orderData.quoteAmount)
         ? orderData.quoteAmount
         : 0,
-    currency: cleanString(orderData.currency, 8) || "USD",
+    currency: cleanString(orderData.currency, 8) || 'USD',
     quoteBreakdown: cleanString(orderData.quoteBreakdown, 1000),
     paymentLink: cleanString(orderData.paymentLink, 2048),
     paymentUrl: cleanString(orderData.paymentLink || orderData.paymentUrl, 2048),
@@ -694,7 +682,7 @@ export function buildNewClientBriefFromAdminOrder(
         ? orderData.deliverables
         : [],
     proofUrl: cleanString(orderData.proofUrl, 2048),
-    finalFilesUrl: downloadUnlocked ? cleanString(orderData.finalFilesUrl, 2048) : "",
+    finalFilesUrl: downloadUnlocked ? cleanString(orderData.finalFilesUrl, 2048) : '',
     watermarkedProofUrl: cleanString(orderData.watermarkedProofUrl, 2048),
     finalPrintReadyUrls:
       downloadUnlocked && Array.isArray(orderData.finalPrintReadyUrls)
@@ -708,7 +696,7 @@ export function buildNewClientBriefFromAdminOrder(
     sourceOrderId: orderId,
     createdAt,
     updatedAt,
-    lastSyncedBy: "admin_sync",
+    lastSyncedBy: 'admin_sync',
     _syncToken: syncToken,
   };
 
@@ -749,7 +737,7 @@ export function buildNewClientBriefFromAdminOrder(
   if (orderData.paymentVerifiedAt) {
     briefDoc.paymentVerifiedAt = parseSyncTimestamp(orderData.paymentVerifiedAt, nowIso);
   }
-  if (orderData.clientNotification && typeof orderData.clientNotification === "object") {
+  if (orderData.clientNotification && typeof orderData.clientNotification === 'object') {
     briefDoc.clientNotification = orderData.clientNotification;
   }
 
@@ -757,53 +745,53 @@ export function buildNewClientBriefFromAdminOrder(
 }
 
 const ADMIN_TO_CLIENT_SYNC_FIELDS = [
-  "orderNumber",
-  "designName",
-  "briefInstructions",
-  "numberOfItems",
-  "artworkComplexity",
-  "turnaroundUrgency",
-  "deliveryTime",
-  "numberOfRevisions",
-  "deliveryRevisionsUnlocked",
-  "status",
-  "quoteAmount",
-  "amount",
-  "currency",
-  "quoteBreakdown",
-  "paymentLink",
-  "paymentUrl",
-  "paymentInstructions",
-  "paymentStatus",
-  "paymentRequestedAt",
-  "paymentVerifiedAt",
-  "reviewNotes",
-  "clientReviewUpdate",
-  "reviewRecordedAt",
-  "deliverables",
-  "proofUrl",
-  "finalFilesUrl",
-  "watermarkedProofUrl",
-  "finalPrintReadyUrls",
-  "proofReadyAt",
-  "revisionHistory",
-  "activityHistory",
-  "clientNotification",
-  "acceptedAt",
-  "clientAcceptanceNotes",
-  "clientFeedback",
+  'orderNumber',
+  'designName',
+  'briefInstructions',
+  'numberOfItems',
+  'artworkComplexity',
+  'turnaroundUrgency',
+  'deliveryTime',
+  'numberOfRevisions',
+  'deliveryRevisionsUnlocked',
+  'status',
+  'quoteAmount',
+  'amount',
+  'currency',
+  'quoteBreakdown',
+  'paymentLink',
+  'paymentUrl',
+  'paymentInstructions',
+  'paymentStatus',
+  'paymentRequestedAt',
+  'paymentVerifiedAt',
+  'reviewNotes',
+  'clientReviewUpdate',
+  'reviewRecordedAt',
+  'deliverables',
+  'proofUrl',
+  'finalFilesUrl',
+  'watermarkedProofUrl',
+  'finalPrintReadyUrls',
+  'proofReadyAt',
+  'revisionHistory',
+  'activityHistory',
+  'clientNotification',
+  'acceptedAt',
+  'clientAcceptanceNotes',
+  'clientFeedback',
 ] as const;
 
-export const DELETE_FIELD_SENTINEL = "__SYNC_DELETE_FIELD__";
+export const DELETE_FIELD_SENTINEL = '__SYNC_DELETE_FIELD__';
 
 export function buildClientBriefUpdateFromAdminOrder(
   newOrder: Record<string, unknown>,
   oldOrder: Record<string, unknown>,
   existingBrief: Record<string, unknown>,
   nowIso = new Date().toISOString(),
-  syncToken = createSyncToken("admin_sync")
+  syncToken = createSyncToken('admin_sync')
 ): Record<string, unknown> | null {
-  if (isSyncEcho(newOrder, oldOrder, "client_sync")) {
+  if (isSyncEcho(newOrder, oldOrder, 'client_sync')) {
     return null;
   }
 
@@ -819,8 +807,7 @@ export function buildClientBriefUpdateFromAdminOrder(
       continue;
     }
 
-    // Strictly gate original deliverables & final URLs until BOTH Paid/Waived AND Accepted/Completed
-    if (field === "deliverables" || field === "finalPrintReadyUrls") {
+    if (field === 'deliverables' || field === 'finalPrintReadyUrls') {
       const targetVal = downloadUnlocked ? newOrder[field] : [];
       if (JSON.stringify(targetVal) !== JSON.stringify(existingBrief[field] ?? [])) {
         updatePayload[field] = targetVal;
@@ -828,15 +815,15 @@ export function buildClientBriefUpdateFromAdminOrder(
       continue;
     }
 
-    if (field === "finalFilesUrl") {
-      const targetVal = downloadUnlocked ? cleanString(newOrder[field], 2048) : "";
-      if (targetVal !== (existingBrief[field] ?? "")) {
+    if (field === 'finalFilesUrl') {
+      const targetVal = downloadUnlocked ? cleanString(newOrder[field], 2048) : '';
+      if (targetVal !== (existingBrief[field] ?? '')) {
         updatePayload[field] = targetVal;
       }
       continue;
     }
 
-    if (field === "activityHistory") {
+    if (field === 'activityHistory') {
       const sanitized = sanitizeActivityHistoryForClient(newOrder.activityHistory);
       if (JSON.stringify(sanitized) !== JSON.stringify(existingBrief.activityHistory ?? [])) {
         updatePayload.activityHistory = sanitized;
@@ -845,12 +832,12 @@ export function buildClientBriefUpdateFromAdminOrder(
     }
 
     if (
-      field === "status" &&
+      field === 'status' &&
       !paymentCleared &&
-      (newOrder.status === "In Progress" ||
-        newOrder.status === "Delivered" ||
-        newOrder.status === "In Revision" ||
-        newOrder.status === "Completed") &&
+      (newOrder.status === 'In Progress' ||
+        newOrder.status === 'Delivered' ||
+        newOrder.status === 'In Revision' ||
+        newOrder.status === 'Completed') &&
       existingBrief.status !== newOrder.status
     ) {
       continue;
@@ -861,7 +848,6 @@ export function buildClientBriefUpdateFromAdminOrder(
     }
   }
 
-  // Always sync non-URL deliverable summaries and explicit downloadUnlocked boolean
   const nextSummaries = buildDeliverableSummaries(newOrder.deliverables);
   if (JSON.stringify(nextSummaries) !== JSON.stringify(existingBrief.deliverableSummaries ?? [])) {
     updatePayload.deliverableSummaries = nextSummaries;
@@ -875,7 +861,7 @@ export function buildClientBriefUpdateFromAdminOrder(
   }
 
   updatePayload.updatedAt = nowIso;
-  updatePayload.lastSyncedBy = "admin_sync";
+  updatePayload.lastSyncedBy = 'admin_sync';
   updatePayload._syncToken = syncToken;
   return updatePayload;
 }
@@ -888,7 +874,7 @@ export function normalizeSyncedMessage(
   syncToken = createSyncToken(syncedBy)
 ): Record<string, unknown> | null {
   const ignoreSource: SyncActor =
-    syncedBy === "client_sync" ? "admin_sync" : "client_sync";
+    syncedBy === 'client_sync' ? 'admin_sync' : 'client_sync';
   if (msgData.lastSyncedBy === ignoreSource) {
     return null;
   }
@@ -897,21 +883,23 @@ export function normalizeSyncedMessage(
     msgData.content ?? msgData.text ?? msgData.message ?? msgData.body,
     2000
   );
-  const rawRole =
-    cleanString(msgData.senderRole ?? msgData.role ?? msgData.senderType, 32).toLowerCase();
+  const rawRole = cleanString(
+    msgData.senderRole ?? msgData.role ?? msgData.senderType,
+    32
+  ).toLowerCase();
   const senderRole =
-    rawRole === "admin" || rawRole === "client"
+    rawRole === 'admin' || rawRole === 'client'
       ? rawRole
-      : syncedBy === "admin_sync"
-      ? "admin"
-      : "client";
+      : syncedBy === 'admin_sync'
+      ? 'admin'
+      : 'client';
   const senderId = cleanString(
     msgData.senderUid || msgData.senderId || msgData.uid || msgData.userId,
     128
   );
   const senderName =
     cleanString(msgData.senderName || msgData.name, 100) ||
-    (senderRole === "admin" ? "Press Ready Studio Admin" : "Client");
+    (senderRole === 'admin' ? 'Press Ready Studio Admin' : 'Client');
   const senderEmail = cleanString(msgData.senderEmail || msgData.email, 128).toLowerCase();
   const clientEmail = cleanString(msgData.clientEmail, 128).toLowerCase();
   const attachments = Array.isArray(msgData.attachments)
@@ -925,19 +913,19 @@ export function normalizeSyncedMessage(
   );
   const hasGenericRead = msgData.read === true || msgData.isRead === true;
   const readByAdmin =
-    typeof msgData.readByAdmin === "boolean"
+    typeof msgData.readByAdmin === 'boolean'
       ? msgData.readByAdmin
-      : senderRole === "admin"
+      : senderRole === 'admin'
       ? true
       : hasGenericRead;
   const readByClient =
-    typeof msgData.readByClient === "boolean"
+    typeof msgData.readByClient === 'boolean'
       ? msgData.readByClient
-      : senderRole === "client"
+      : senderRole === 'client'
       ? true
       : hasGenericRead;
 
-  const normalized: Record<string, unknown> = {
+  return {
     orderId,
     senderId,
     senderUid: senderId,
@@ -952,13 +940,11 @@ export function normalizeSyncedMessage(
     files: attachments,
     readByAdmin,
     readByClient,
-    read: senderRole === "admin" ? readByClient : readByAdmin,
+    read: senderRole === 'admin' ? readByClient : readByAdmin,
     createdAt,
     timestamp: createdAt,
     sentAt: createdAt,
     lastSyncedBy: syncedBy,
     _syncToken: syncToken,
   };
-
-  return normalized;
 }

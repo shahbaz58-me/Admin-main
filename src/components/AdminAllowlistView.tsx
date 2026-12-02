@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   ShieldCheck,
   UserPlus,
@@ -8,19 +8,22 @@ import {
   AlertTriangle,
   Key,
   Database,
-  Mail,
 } from 'lucide-react';
-import { collection, onSnapshot, doc, setDoc, deleteDoc } from 'firebase/firestore';
-import { db, PRIMARY_ADMIN_EMAIL, handleFirestoreError, OperationType } from '../lib/firebase';
-import { isMixedCaseEmailId, normalizeEmail, validateAdminInviteInput } from '../lib/validation';
+import { requireSupabase, supabase } from '../lib/supabase';
+import { SUPER_ADMIN_EMAIL } from '../lib/adminAuth';
+import { normalizeEmail, validateAdminInviteInput } from '../lib/validation';
 import { useAuth } from '../context/AuthContext';
 import { AdminUser } from '../types';
 import { ConfirmDialog } from './ConfirmDialog';
 
+interface SupabaseAdminEntry extends AdminUser {
+  username?: string;
+  isActive: boolean;
+}
+
 export const AdminAllowlistView: React.FC = () => {
   const { user, adminEmail } = useAuth();
-  const [admins, setAdmins] = useState<AdminUser[]>([]);
-  const [invites, setInvites] = useState<AdminUser[]>([]);
+  const [admins, setAdmins] = useState<SupabaseAdminEntry[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [newEmail, setNewEmail] = useState('');
@@ -30,70 +33,82 @@ export const AdminAllowlistView: React.FC = () => {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const [revokeTarget, setRevokeTarget] = useState<{
-    collectionName: 'admins' | 'adminInvites';
     id: string;
     email: string;
   } | null>(null);
   const [revoking, setRevoking] = useState(false);
 
-  useEffect(() => {
-    const unsubAdmins = onSnapshot(
-      collection(db, 'admins'),
-      (snapshot) => {
-        const list: AdminUser[] = [];
-        snapshot.forEach((d) => {
-          const data = d.data();
-          list.push({
-            id: d.id,
-            email: data.email || '',
-            role: data.role || 'admin',
-            addedAt: data.addedAt || '',
-            addedBy: data.addedBy || 'System',
-          });
-        });
-        setAdmins(list);
-        setLoading(false);
-      },
-      (err) => {
-        setLoading(false);
-        try {
-          handleFirestoreError(err, OperationType.LIST, 'admins');
-        } catch {
-          // Logged
-        }
-      }
-    );
+  const loadDirectory = useCallback(async () => {
+    if (!supabase) {
+      setAdmins([]);
+      setLoading(false);
+      return;
+    }
 
-    const unsubInvites = onSnapshot(
-      collection(db, 'adminInvites'),
-      (snapshot) => {
-        const list: AdminUser[] = [];
-        snapshot.forEach((d) => {
-          const data = d.data();
-          list.push({
-            id: d.id,
-            email: data.email || d.id,
-            role: data.role || 'admin',
-            addedAt: data.addedAt || '',
-            addedBy: data.addedBy || 'System',
-          });
-        });
-        setInvites(list);
-      },
-      (err) => {
-        try {
-          handleFirestoreError(err, OperationType.LIST, 'adminInvites');
-        } catch {
-          // Logged
-        }
-      }
-    );
+    try {
+      const [{ data: adminRows, error: adminErr }, { data: profileRows, error: profileErr }] =
+        await Promise.all([
+          supabase.from('admins').select('*').order('created_at', { ascending: true }),
+          supabase
+            .from('profiles')
+            .select('id, email, role, created_at')
+            .eq('role', 'admin')
+            .order('created_at', { ascending: true }),
+        ]);
 
-    return () => {
-      unsubAdmins();
-      unsubInvites();
-    };
+      if (adminErr) throw adminErr;
+      if (profileErr) throw profileErr;
+
+      const profileById = new Map<string, { email: string; role: string; created_at: string }>();
+      (profileRows ?? []).forEach((p) => {
+        profileById.set(p.id, { email: p.email, role: p.role, created_at: p.created_at });
+      });
+
+      const merged = new Map<string, SupabaseAdminEntry>();
+
+      (adminRows ?? []).forEach((row) => {
+        const linkedProfile = row.user_id ? profileById.get(row.user_id) : undefined;
+        const resolvedRole: AdminUser['role'] =
+          row.role === 'superadmin' || row.role === 'designer' ? row.role : 'admin';
+        const resolvedEmail =
+          linkedProfile?.email ||
+          (row.username?.toLowerCase() === 'pressadmin' ? SUPER_ADMIN_EMAIL : row.username || row.id);
+
+        merged.set(row.user_id || row.id, {
+          id: row.user_id || row.id,
+          email: resolvedEmail,
+          username: row.username || undefined,
+          role: resolvedRole,
+          addedAt: row.created_at || '',
+          addedBy: 'Supabase Admin Setup',
+          isActive: row.is_active !== false,
+        });
+      });
+
+      (profileRows ?? []).forEach((p) => {
+        if (!merged.has(p.id)) {
+          merged.set(p.id, {
+            id: p.id,
+            email: p.email,
+            role: p.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() ? 'superadmin' : 'admin',
+            addedAt: p.created_at,
+            addedBy: 'Supabase Profiles',
+            isActive: true,
+          });
+        }
+      });
+
+      setAdmins(Array.from(merged.values()));
+    } catch (err) {
+      console.warn('Could not load Supabase admin directory:', err);
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void loadDirectory();
+  }, [loadDirectory]);
 
   const handleAddAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -103,7 +118,7 @@ export const AdminAllowlistView: React.FC = () => {
     const validation = validateAdminInviteInput({
       email: newEmail,
       role: newRole,
-      primaryAdminEmail: PRIMARY_ADMIN_EMAIL,
+      primaryAdminEmail: SUPER_ADMIN_EMAIL,
       addedBy: adminEmail || 'Super Admin',
     });
 
@@ -114,12 +129,55 @@ export const AdminAllowlistView: React.FC = () => {
 
     setAdding(true);
     try {
-      await setDoc(doc(db, 'adminInvites', validation.docId), validation.record);
+      const client = requireSupabase();
+      const targetEmail = validation.docId;
+
+      const { data: profile, error: lookupError } = await client
+        .from('profiles')
+        .select('id, email, role')
+        .eq('email', targetEmail)
+        .maybeSingle();
+
+      if (lookupError) {
+        throw lookupError;
+      }
+
+      if (!profile) {
+        setErrorMsg(
+          `No registered account found for ${targetEmail}. Provision the Supabase Auth user first, then assign admin access.`
+        );
+        return;
+      }
+
+      const { error: updateProfileErr } = await client
+        .from('profiles')
+        .update({ role: 'admin', updated_at: new Date().toISOString() })
+        .eq('id', profile.id);
+
+      if (updateProfileErr) {
+        throw updateProfileErr;
+      }
+
+      const { error: upsertAdminErr } = await client.from('admins').upsert(
+        {
+          user_id: profile.id,
+          username: targetEmail.split('@')[0],
+          role: validation.record.role,
+          is_active: true,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' }
+      );
+
+      if (upsertAdminErr) {
+        throw upsertAdminErr;
+      }
 
       setSuccessMsg(
-        `Allowlist invitation saved for ${validation.docId}. When they sign in with Google, their account will automatically authenticate as ${validation.record.role}.`
+        `Granted ${validation.record.role} access for ${targetEmail} in Supabase.`
       );
       setNewEmail('');
+      await loadDirectory();
     } catch (err) {
       console.error(err);
       setErrorMsg(err instanceof Error ? err.message : 'Failed to grant admin access.');
@@ -133,7 +191,7 @@ export const AdminAllowlistView: React.FC = () => {
     setErrorMsg(null);
     setSuccessMsg(null);
 
-    if (normalizeEmail(revokeTarget.email) === normalizeEmail(PRIMARY_ADMIN_EMAIL)) {
+    if (normalizeEmail(revokeTarget.email) === normalizeEmail(SUPER_ADMIN_EMAIL)) {
       setErrorMsg('Cannot remove the primary Super Admin.');
       setRevokeTarget(null);
       return;
@@ -141,17 +199,23 @@ export const AdminAllowlistView: React.FC = () => {
 
     setRevoking(true);
     try {
-      await deleteDoc(doc(db, revokeTarget.collectionName, revokeTarget.id));
-      // Also clean up matching invite if removing active UID record
-      if (revokeTarget.collectionName === 'admins' && revokeTarget.email) {
-        try {
-          await deleteDoc(doc(db, 'adminInvites', normalizeEmail(revokeTarget.email)));
-        } catch {
-          // Ignore if no invite doc exists
-        }
-      }
+      const client = requireSupabase();
+
+      await client
+        .from('admins')
+        .update({ is_active: false, updated_at: new Date().toISOString() })
+        .eq('user_id', revokeTarget.id);
+
+      const { error: profileErr } = await client
+        .from('profiles')
+        .update({ role: 'client', updated_at: new Date().toISOString() })
+        .eq('id', revokeTarget.id);
+
+      if (profileErr) throw profileErr;
+
       setSuccessMsg(`Revoked admin access for ${revokeTarget.email}.`);
       setRevokeTarget(null);
+      await loadDirectory();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to revoke access.');
     } finally {
@@ -169,13 +233,13 @@ export const AdminAllowlistView: React.FC = () => {
             </div>
             <div>
               <h2 className="text-sm font-semibold text-[#1D1D1F] flex items-center gap-2.5">
-                <span>Server Security & Admin Allowlist</span>
+                <span>Server Security &amp; Admin Allowlist</span>
                 <span className="text-[11px] px-2.5 py-0.5 rounded-full font-mono font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">
-                  Zero-Trust Rules Active
+                  Zero-Trust RLS Active
                 </span>
               </h2>
               <p className="text-xs text-[#86868B] mt-0.5">
-                Admin privileges and payment controls are enforced inside Firestore and Storage security rules, never relying on client UI hiding.
+                Admin privileges and payment controls are enforced inside Supabase Row Level Security (RLS), Edge Functions, and private Storage policies.
               </p>
             </div>
           </div>
@@ -185,30 +249,30 @@ export const AdminAllowlistView: React.FC = () => {
           <div className="p-4 bg-[#F5F5F7]/50 border border-black/[0.06] rounded-xl">
             <div className="flex items-center gap-2 font-semibold text-[#1D1D1F]">
               <Key className="w-3.5 h-3.5 text-emerald-600" />
-              <span>Verified Email Tokens</span>
+              <span>Protected Edge Auth</span>
             </div>
             <p className="text-[11px] text-[#86868B] mt-1 leading-relaxed">
-              Firestore and Storage rules require <code className="text-emerald-800 font-mono font-medium">email_verified == true</code>.
+              Sign-ins verify via <code className="text-emerald-800 font-mono font-medium">admin-login</code>, <code className="text-emerald-800 font-mono font-medium">is_admin()</code>, and <code className="text-emerald-800 font-mono font-medium">profiles.role</code>.
             </p>
           </div>
 
           <div className="p-4 bg-[#F5F5F7]/50 border border-black/[0.06] rounded-xl">
             <div className="flex items-center gap-2 font-semibold text-[#1D1D1F]">
               <Database className="w-3.5 h-3.5 text-sky-600" />
-              <span>Payment & Status Locks</span>
+              <span>Payment &amp; Status Locks</span>
             </div>
             <p className="text-[11px] text-[#86868B] mt-1 leading-relaxed">
-              Clients can never modify <code className="text-[#1D1D1F] font-mono font-medium">paymentStatus</code>, fees, or payment links.
+              Clients can never modify <code className="text-[#1D1D1F] font-mono font-medium">payment_status</code>, fees, or payment links.
             </p>
           </div>
 
           <div className="p-4 bg-[#F5F5F7]/50 border border-black/[0.06] rounded-xl">
             <div className="flex items-center gap-2 font-semibold text-[#1D1D1F]">
               <Lock className="w-3.5 h-3.5 text-emerald-600" />
-              <span>Client & File Isolation</span>
+              <span>Client &amp; Bucket Isolation</span>
             </div>
             <p className="text-[11px] text-[#86868B] mt-1 leading-relaxed">
-              Clients only access their own orders and deliverables; Storage writes are admin-only.
+              Clients only access their own briefs; <code className="font-mono">deliverables</code> writes are restricted to admins.
             </p>
           </div>
         </div>
@@ -222,13 +286,13 @@ export const AdminAllowlistView: React.FC = () => {
           </div>
           <div>
             <div className="flex items-center gap-2.5">
-              <span className="text-xs font-semibold text-[#1D1D1F] font-mono">{PRIMARY_ADMIN_EMAIL}</span>
+              <span className="text-xs font-semibold text-[#1D1D1F] font-mono">{SUPER_ADMIN_EMAIL}</span>
               <span className="text-[11px] px-2 py-0.5 rounded-full font-medium bg-[#1D1D1F] text-white">
                 Primary Super Admin
               </span>
             </div>
             <p className="text-[11px] text-[#86868B] mt-0.5">
-              Root administrator enforced in <code className="text-[#1D1D1F] font-mono font-medium">firestore.rules</code> and <code className="text-[#1D1D1F] font-mono font-medium">storage.rules</code>.
+              Root administrator enforced via <code className="text-[#1D1D1F] font-mono font-medium">public.admins</code>, <code className="text-[#1D1D1F] font-mono font-medium">public.profiles</code>, and Supabase RLS.
             </p>
           </div>
         </div>
@@ -244,10 +308,10 @@ export const AdminAllowlistView: React.FC = () => {
         <div>
           <h3 className="text-sm font-semibold text-[#1D1D1F] flex items-center gap-2">
             <UserPlus className="w-4 h-4 text-emerald-600" />
-            <span>Invite Admin or Pre-Press Designer</span>
+            <span>Assign Admin or Pre-Press Designer Role</span>
           </h3>
           <p className="text-xs text-[#86868B] mt-0.5">
-            Invitations are stored in <code className="font-mono">/adminInvites/&#123;email&#125;</code> and checked directly by Firestore rules when that account signs in.
+            Promotes an existing Supabase Auth profile and records an active entry in <code className="font-mono">public.admins</code>.
           </p>
         </div>
 
@@ -267,7 +331,7 @@ export const AdminAllowlistView: React.FC = () => {
             className="px-3.5 py-2 text-xs bg-[#F5F5F7] border border-black/[0.08] rounded-xl text-[#1D1D1F] font-medium focus:outline-none focus:bg-white focus:ring-2 focus:ring-black/10 transition-all"
           >
             <option value="admin">Admin (Full Access)</option>
-            <option value="designer">Pre-Press Designer (Art & Deliverables)</option>
+            <option value="designer">Pre-Press Designer (Art &amp; Deliverables)</option>
           </select>
 
           <button
@@ -293,52 +357,65 @@ export const AdminAllowlistView: React.FC = () => {
         )}
       </div>
 
-      {/* Invited Emails Directory */}
+      {/* Active UID Admins Directory */}
       <div className="bg-white border border-black/[0.06] rounded-2xl overflow-hidden shadow-[0_2px_8px_rgba(0,0,0,0.02)]">
         <div className="px-5 py-3 border-b border-black/[0.04] flex items-center justify-between bg-black/[0.02]">
-          <span className="text-xs font-semibold text-[#1D1D1F] flex items-center gap-2">
-            <Mail className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Email Allowlist Invitations ({invites.length})</span>
+          <span className="text-xs font-semibold text-[#1D1D1F]">
+            Active Authenticated Admins ({loading ? '...' : admins.filter((a) => a.isActive).length})
           </span>
-          <span className="text-[11px] text-[#86868B] font-mono">Collection: /adminInvites</span>
+          <span className="text-[11px] text-[#86868B] font-mono">Tables: public.admins &amp; profiles</span>
         </div>
 
-        {invites.length === 0 ? (
+        {admins.length === 0 && !loading ? (
           <div className="p-6 text-center text-xs text-[#86868B]">
-            No additional team email invitations added yet.
+            No admin directory entries returned.
           </div>
         ) : (
           <div className="divide-y divide-black/[0.04]">
-            {invites.map((inv) => {
-              const hasMixedCase = isMixedCaseEmailId(inv.id, inv.email);
+            {admins.map((admin) => {
+              const isPrimary =
+                admin.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() ||
+                admin.username?.toLowerCase() === 'pressadmin';
+              const isSelf = user?.uid === admin.id;
               return (
-                <div key={inv.id} className="p-4 flex items-center justify-between gap-3">
+                <div key={admin.id} className="p-4 flex items-center justify-between">
                   <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-semibold text-[#1D1D1F] font-mono">{inv.email}</span>
-                      {hasMixedCase && (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-amber-50 text-amber-800 border border-amber-200">
-                          Legacy mixed-case ID ({inv.id})
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-[#1D1D1F] font-mono">
+                        {admin.email}
+                      </span>
+                      {admin.username && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full font-mono bg-slate-100 text-slate-700">
+                          @{admin.username}
+                        </span>
+                      )}
+                      {!admin.isActive && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-rose-50 text-rose-700 border border-rose-200">
+                          Disabled
                         </span>
                       )}
                     </div>
                     <div className="text-[11px] text-[#86868B] mt-0.5">
-                      Invited {inv.addedAt ? new Date(inv.addedAt).toLocaleDateString() : 'Recently'} by {inv.addedBy}
+                      UID: <span className="font-mono">{admin.id}</span> · Added{' '}
+                      {admin.addedAt ? new Date(admin.addedAt).toLocaleDateString() : 'Recently'}
                     </div>
                   </div>
+
                   <div className="flex items-center gap-3">
-                    <span className="text-[11px] px-2.5 py-0.5 rounded-full font-mono font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">
-                      {inv.role}
+                    <span className="text-[11px] px-2.5 py-0.5 rounded-full font-mono font-medium bg-black/[0.04] text-[#1D1D1F] border border-black/[0.06]">
+                      {admin.role}
                     </span>
-                    <button
-                      onClick={() =>
-                        setRevokeTarget({ collectionName: 'adminInvites', id: inv.id, email: inv.email })
-                      }
-                      className="p-1.5 text-[#86868B] hover:text-rose-600 rounded-lg transition-colors cursor-pointer"
-                      title="Revoke Invitation"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {!isPrimary && !isSelf && admin.isActive && (
+                      <button
+                        onClick={() =>
+                          setRevokeTarget({ id: admin.id, email: admin.email })
+                        }
+                        className="p-1.5 text-[#86868B] hover:text-rose-600 rounded-lg transition-colors cursor-pointer"
+                        title="Revoke Admin Access"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -347,55 +424,10 @@ export const AdminAllowlistView: React.FC = () => {
         )}
       </div>
 
-      {/* Active UID Admins Directory */}
-      <div className="bg-white border border-black/[0.06] rounded-2xl overflow-hidden shadow-[0_2px_8px_rgba(0,0,0,0.02)]">
-        <div className="px-5 py-3 border-b border-black/[0.04] flex items-center justify-between bg-black/[0.02]">
-          <span className="text-xs font-semibold text-[#1D1D1F]">
-            Active Authenticated Admins ({loading ? '...' : admins.length})
-          </span>
-          <span className="text-[11px] text-[#86868B] font-mono">Collection: /admins</span>
-        </div>
-
-        <div className="divide-y divide-black/[0.04]">
-          {admins.map((admin) => {
-            const isPrimary = admin.email.toLowerCase() === PRIMARY_ADMIN_EMAIL.toLowerCase();
-            const isSelf = user?.uid === admin.id;
-            return (
-              <div key={admin.id} className="p-4 flex items-center justify-between">
-                <div>
-                  <div className="text-xs font-semibold text-[#1D1D1F] font-mono">{admin.email}</div>
-                  <div className="text-[11px] text-[#86868B] mt-0.5">
-                    UID: <span className="font-mono">{admin.id}</span> · Added{' '}
-                    {admin.addedAt ? new Date(admin.addedAt).toLocaleDateString() : 'Recently'}
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-3">
-                  <span className="text-[11px] px-2.5 py-0.5 rounded-full font-mono font-medium bg-black/[0.04] text-[#1D1D1F] border border-black/[0.06]">
-                    {admin.role}
-                  </span>
-                  {!isPrimary && !isSelf && (
-                    <button
-                      onClick={() =>
-                        setRevokeTarget({ collectionName: 'admins', id: admin.id, email: admin.email })
-                      }
-                      className="p-1.5 text-[#86868B] hover:text-rose-600 rounded-lg transition-colors cursor-pointer"
-                      title="Revoke Admin Access"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
       <ConfirmDialog
         open={Boolean(revokeTarget)}
         title="Revoke Administrator Access?"
-        description={`Are you sure you want to remove admin authorization for ${revokeTarget?.email || ''}? They will immediately lose Firestore and Storage admin permissions.`}
+        description={`Are you sure you want to remove admin authorization for ${revokeTarget?.email || ''}? They will immediately lose Supabase admin permissions.`}
         confirmLabel="Revoke Access"
         variant="danger"
         busy={revoking}

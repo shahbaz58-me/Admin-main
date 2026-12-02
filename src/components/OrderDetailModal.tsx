@@ -47,7 +47,12 @@ import {
   validatePaymentRequestInput,
   validatePaymentVerification,
 } from '../lib/validation';
-import { getAuthorizedOrderFileBlobUrl, uploadOrderFile } from '../lib/firebase';
+import {
+  STORAGE_BUCKET_BRIEF_REFERENCES,
+  STORAGE_BUCKET_DELIVERABLES,
+  getAuthorizedOrderFileUrl,
+  uploadOrderStorageFile,
+} from '../lib/supabaseStorage';
 import { useAuth } from '../context/AuthContext';
 import { useOrders } from '../context/OrderContext';
 import { useOrderMessages } from '../hooks/useOrderMessages';
@@ -176,7 +181,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     setConfirmAction(null);
   }, [order.id]);
 
-  // Keep payment inputs synced when Firestore payment fields update
+  // Keep payment inputs synced when Supabase brief payment fields update
   useEffect(() => {
     setProjectFee(order.quoteAmount ? String(order.quoteAmount) : '');
     setCurrency(order.currency || 'USD');
@@ -193,7 +198,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     order.paymentReference,
   ]);
 
-  // Keep Delivery Time & Revisions synced when Firestore updates
+  // Keep Delivery Time & Revisions synced when Supabase brief updates
   useEffect(() => {
     setDeliveryTime(order.turnaroundUrgency || '');
     setRevisionsCount(
@@ -231,12 +236,15 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     };
   }, [order.id]);
 
-  const openAuthorizedPreview = async (file: {
-    name: string;
-    url: string;
-    fileType?: string;
-    storagePath?: string;
-  }) => {
+  const openAuthorizedPreview = async (
+    file: {
+      name: string;
+      url: string;
+      fileType?: string;
+      storagePath?: string;
+    },
+    bucket: string = STORAGE_BUCKET_DELIVERABLES
+  ) => {
     if (activePreviewBlobUrlRef.current) {
       URL.revokeObjectURL(activePreviewBlobUrlRef.current);
       activePreviewBlobUrlRef.current = null;
@@ -244,17 +252,16 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
     if (isValidOrderStoragePath(file.storagePath)) {
       try {
-        const blobUrl = await getAuthorizedOrderFileBlobUrl(file.storagePath!);
-        activePreviewBlobUrlRef.current = blobUrl;
+        const signedUrl = await getAuthorizedOrderFileUrl(file.storagePath!, bucket);
         setPreviewFile({
           name: file.name,
-          url: blobUrl,
+          url: signedUrl,
           fileType: file.fileType,
-          isBlobUrl: true,
+          isBlobUrl: false,
         });
         return;
       } catch {
-        // Fall back to verified HTTPS URL if Storage SDK CORS/bucket check fails
+        // Fall back to verified HTTPS URL if signed URL generation fails
       }
     }
 
@@ -273,17 +280,21 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     setPreviewFile(null);
   };
 
-  const downloadAdminDeliverable = async (file: DeliverableFile) => {
+  const downloadAuthorizedFile = async (
+    file: { name: string; url: string; storagePath?: string },
+    bucket: string = STORAGE_BUCKET_DELIVERABLES
+  ) => {
     if (isValidOrderStoragePath(file.storagePath)) {
       try {
-        const blobUrl = await getAuthorizedOrderFileBlobUrl(file.storagePath!);
+        const signedUrl = await getAuthorizedOrderFileUrl(file.storagePath!, bucket);
         const a = document.createElement('a');
-        a.href = blobUrl;
+        a.href = signedUrl;
         a.download = file.name;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
         return;
       } catch {
         // Fall back to verified HTTPS URL
@@ -300,7 +311,11 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
       document.body.removeChild(a);
       return;
     }
-    showError('No valid download link found for this deliverable.');
+    showError('No valid download link found for this file.');
+  };
+
+  const downloadAdminDeliverable = async (file: DeliverableFile) => {
+    await downloadAuthorizedFile(file, STORAGE_BUCKET_DELIVERABLES);
   };
 
   const isCompleted = order.status === 'Completed';
@@ -540,14 +555,14 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
       for (let i = 0; i < queuedFiles.length; i++) {
         const file = queuedFiles[i];
-        const uploaded = await uploadOrderFile(
+        const uploaded = await uploadOrderStorageFile(
           order.id,
           'deliverables',
           file,
           (pct) => {
             setDeliveryUploadProgress((prev) => ({ ...prev, [i]: pct }));
           },
-          parentCol
+          STORAGE_BUCKET_DELIVERABLES
         );
         const fileType = inferDeliverableFileType(file.name);
         const fileSize = formatFileSize(uploaded.sizeBytes);
@@ -1051,6 +1066,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                   <div className="divide-y divide-black/[0.05] border border-black/[0.06] rounded-xl bg-white overflow-hidden">
                     {order.referenceFiles.map((file) => {
                       const safeUrl = isSafeExternalUrl(file.url);
+                      const hasStoragePath = isValidOrderStoragePath(file.storagePath);
                       return (
                         <div
                           key={file.id}
@@ -1068,28 +1084,43 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                             </div>
                           </div>
 
-                          {safeUrl ? (
+                          {safeUrl || hasStoragePath ? (
                             <div className="flex items-center gap-2 shrink-0">
                               {(isImageFile(file.name, file.fileType) ||
                                 isPdfFile(file.name, file.fileType)) && (
                                 <button
                                   type="button"
-                                  onClick={() => openAuthorizedPreview(file)}
+                                  onClick={() =>
+                                    openAuthorizedPreview(file, STORAGE_BUCKET_BRIEF_REFERENCES)
+                                  }
                                   className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg transition-colors cursor-pointer"
                                 >
                                   <Eye className="w-3.5 h-3.5" />
                                   <span>Preview</span>
                                 </button>
                               )}
-                              <a
-                                href={file.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors"
-                              >
-                                <Download className="w-3.5 h-3.5" />
-                                <span>Open</span>
-                              </a>
+                              {safeUrl ? (
+                                <a
+                                  href={file.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>Open</span>
+                                </a>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    downloadAuthorizedFile(file, STORAGE_BUCKET_BRIEF_REFERENCES)
+                                  }
+                                  className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>Open</span>
+                                </button>
+                              )}
                             </div>
                           ) : (
                             <span className="text-xs text-rose-600 font-medium">Invalid URL</span>
@@ -1999,7 +2030,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                   <span className="font-semibold text-[#1D1D1F]">Order Chat: {order.clientName}</span>
                   <span className="text-[#86868B]">({order.clientEmail})</span>
                 </div>
-                <div className="text-[11px] text-[#86868B] font-medium">Real-time Firestore</div>
+                <div className="text-[11px] text-[#86868B] font-medium">Real-time Supabase</div>
               </div>
 
               <div className="flex-1 p-5 overflow-y-auto space-y-3 bg-[#F5F5F7]/40">
@@ -2229,7 +2260,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
         title="Remove Deliverable File?"
         description={`Delete "${
           confirmAction?.type === 'remove_deliverable' ? confirmAction.deliverable.name : ''
-        }" from Firestore and Firebase Storage?`}
+        }" from Supabase Database and Storage?`}
         confirmLabel="Delete Deliverable"
         variant="danger"
         busy={actionBusy}

@@ -1,4 +1,4 @@
-import { Order, OrderStatus, PaymentStatus, ReferenceFile } from '../types';
+import { CurrencyCode, Order, OrderStatus, PaymentStatus, ReferenceFile } from '../types';
 import type { AdminBriefRow } from './supabaseWorkflow';
 import {
   appendActivityEvent,
@@ -365,11 +365,11 @@ export function mapSupabaseBriefToOrder(row: AdminBriefRow): Order {
   };
 }
 
-export function mapFirestoreDocToOrder(docSnap: {
+export function mapRecordToOrder(record: {
   id: string;
   data: () => Record<string, unknown>;
 }): Order {
-  const data = docSnap.data();
+  const data = record.data();
   const createdAt = parseIsoTimestamp(
     data.createdAt ?? data.submittedAt ?? data.created_at ?? data.timestamp
   );
@@ -390,11 +390,11 @@ export function mapFirestoreDocToOrder(docSnap: {
       : undefined;
 
   return {
-    id: docSnap.id,
+    id: record.id,
     orderNumber:
       (typeof data.orderNumber === 'string' && data.orderNumber) ||
       (typeof data.briefNumber === 'string' && data.briefNumber) ||
-      `PRA-${docSnap.id.substring(0, 4).toUpperCase()}`,
+      `PRA-${record.id.substring(0, 4).toUpperCase()}`,
     clientName:
       (typeof data.clientName === 'string' && data.clientName) ||
       (typeof data.name === 'string' && data.name) ||
@@ -511,9 +511,9 @@ export function mapFirestoreDocToOrder(docSnap: {
     paymentInstructions:
       typeof data.paymentInstructions === 'string' ? data.paymentInstructions : '',
     paymentStatus:
-      (typeof data.paymentStatus === 'string' && data.paymentStatus
+      typeof data.paymentStatus === 'string' && data.paymentStatus
         ? (data.paymentStatus as Order['paymentStatus'])
-        : 'Unquoted'),
+        : 'Unquoted',
     paymentRequestedAt: data.paymentRequestedAt
       ? parseIsoTimestamp(data.paymentRequestedAt, '')
       : undefined,
@@ -593,21 +593,41 @@ export interface BuildNewBriefPayloadParams {
   orderId: string;
   orderData: Partial<Order>;
   existingOrders: Array<Pick<Order, 'orderNumber' | 'clientEmail' | 'clientUid'>>;
-  adminEmail?: string | null;
+  fallbackClientId?: string;
   now?: string;
 }
 
-export function buildNewBriefFirestorePayload({
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function buildNewBriefSupabasePayload({
   orderId,
   orderData,
   existingOrders,
-  adminEmail,
+  fallbackClientId = '',
   now = new Date().toISOString(),
 }: BuildNewBriefPayloadParams): {
   orderNumber: string;
   initialStatus: OrderStatus;
   initialPaymentStatus: PaymentStatus;
   documentData: Record<string, unknown>;
+  briefInsert: {
+    id: string;
+    order_number: string;
+    client_id: string;
+    client_name: string;
+    client_email: string;
+    status: OrderStatus;
+    payment_status: PaymentStatus;
+    quote_amount: number;
+    currency: CurrencyCode;
+    delivery_time: string | null;
+    number_of_revisions: number | null;
+    payment_link: string | null;
+    payment_instructions: string | null;
+    created_at: string;
+    updated_at: string;
+    brief_data: Record<string, unknown>;
+  };
 } {
   const specsCheck = validateBriefSpecsInput({
     numberOfItems: orderData.numberOfItems,
@@ -790,11 +810,34 @@ export function buildNewBriefFirestorePayload({
     documentData.userId = matchedClientUid;
   }
 
+  const resolvedClientUuid = UUID_REGEX.test(matchedClientUid)
+    ? matchedClientUid
+    : fallbackClientId;
+
   return {
     orderNumber,
     initialStatus,
     initialPaymentStatus,
     documentData,
+    briefInsert: {
+      id: orderId,
+      order_number: orderNumber,
+      client_id: resolvedClientUuid,
+      client_name: clientName,
+      client_email: clientEmail,
+      status: initialStatus,
+      payment_status: initialPaymentStatus,
+      quote_amount: quoteCheck.value,
+      currency,
+      delivery_time: turnaroundUrgency || null,
+      number_of_revisions: revCheck.value,
+      payment_link: cleanPaymentLink || null,
+      payment_instructions: orderData.paymentInstructions || null,
+      created_at: now,
+      updated_at: now,
+      brief_data: documentData,
+    },
   };
 }
+
 

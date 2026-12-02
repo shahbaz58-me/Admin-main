@@ -190,7 +190,7 @@ export function useOrderMessages(
           sender_name: (user.displayName || 'Press Ready Studio Admin').slice(0, 100),
           content: trimmedContent,
           kind: 'text',
-          attachments: attachments as unknown as Json,
+          attachments: attachments as unknown as NonNullable<Json>,
           admin_read_at: new Date().toISOString(),
           client_read_at: null,
         });

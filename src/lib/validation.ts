@@ -189,7 +189,7 @@ export function validateAdminInviteInput(input: AdminInviteDocInput):
   | { valid: false; error: string } {
   const normalizedEmail = normalizeEmail(input.email);
   if (!isLowercaseEmailId(normalizedEmail)) {
-    return { valid: false, error: 'Please enter a valid Google account email address.' };
+    return { valid: false, error: 'Please enter a valid account email address.' };
   }
   if (normalizedEmail === normalizeEmail(input.primaryAdminEmail)) {
     return { valid: false, error: 'Primary Super Admin is already permanently authorized.' };
@@ -282,8 +282,13 @@ export function isValidOrderStoragePath(storagePath: string | undefined | null):
   if (!storagePath || typeof storagePath !== 'string') return false;
   const trimmed = storagePath.trim();
   if (!trimmed || trimmed.includes('..')) return false;
-  return /^(briefs|orders)\/[a-zA-Z0-9_-]{1,128}\/(deliverables|proofs|references|attachments)\/[a-zA-Z0-9._-]{1,256}$/.test(
-    trimmed
+  return (
+    /^(briefs|orders)\/[a-zA-Z0-9_-]{1,128}\/(deliverables|proofs|references|attachments)\/[a-zA-Z0-9._-]{1,256}$/.test(
+      trimmed
+    ) ||
+    /^[0-9a-fA-F-]{36}\/(deliverables|proofs|references|attachments)\/[a-zA-Z0-9._-]{1,256}$/.test(
+      trimmed
+    )
   );
 }
 
@@ -506,7 +511,7 @@ export function resolveOpenRevisions(
 }
 
 /**
- * Builds deterministic Firestore document IDs for notifications to prevent duplicates
+ * Builds deterministic notification IDs to prevent duplicates
  * across retries or duplicate snapshots.
  */
 export function buildNotificationDocId(

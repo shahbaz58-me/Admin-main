@@ -1,16 +1,12 @@
 import express from 'express';
 import path from 'path';
 import { pathToFileURL } from 'url';
-import { initializeApp, getApps, getApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-import { FieldValue, getFirestore } from 'firebase-admin/firestore';
-import { getStorage } from 'firebase-admin/storage';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
   appendActivityEvent,
   appendDeliverablesUnique,
   canEditDeliveryAndRevisions,
   formatCurrency,
-  getAdminInviteLookupId,
   inferDeliverableFileNameFromUrl,
   inferDeliverableFileType,
   isPaymentCleared,
@@ -19,7 +15,6 @@ import {
   isValidHttpsUrl,
   isValidOrderStoragePath,
   normalizeCurrency,
-  normalizeEmail,
   normalizeOrderStatus,
   resolveOpenRevisions,
   validateDeliverablesAndProofInput,
@@ -35,24 +30,28 @@ import {
 import {
   buildDeliverableSummaries,
   sanitizeActivityHistoryForClient,
-} from './functions/src/syncMappers.ts';
+} from './src/lib/syncMappers.ts';
 import {
   DEFAULT_PORTAL_URL,
   buildStatusNotificationEmail,
   resolveEmailNotificationStage,
   sendEmailViaEmailJS,
   sendEmailViaSendGrid,
-} from './functions/src/statusEmailNotifier.ts';
-import type { ActivityLogEntry, DeliverableFile, Order, OrderStatus, PaymentStatus, RevisionHistoryEntry } from './src/types/index.ts';
+} from './src/lib/statusEmailNotifier.ts';
+import { STORAGE_BUCKET_DELIVERABLES } from './src/lib/supabaseStorage.ts';
+import type {
+  ActivityLogEntry,
+  CurrencyCode,
+  DeliverableFile,
+  OrderStatus,
+  PaymentStatus,
+  RevisionHistoryEntry,
+} from './src/types/index.ts';
 
 export const PRIMARY_ADMIN_EMAIL = 'txrespect6@gmail.com';
-export const SHARED_DATABASE_ID = 'ai-studio-7913c6fb-2aa9-4386-acf7-210eb4b17b26';
-export const ADMIN_DATABASE_ID = SHARED_DATABASE_ID;
-const STORAGE_BUCKET = 'round-benefit-5zp2g.firebasestorage.app';
-
-const firebaseAdminApp = getApps().length
-  ? getApp()
-  : initializeApp({ projectId: 'round-benefit-5zp2g', storageBucket: STORAGE_BUCKET });
+export const SUPABASE_PROJECT_ID = 'gjafmjbsnkkoofxhybky';
+export const DEFAULT_SUPABASE_URL = 'https://gjafmjbsnkkoofxhybky.supabase.co';
+export const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_a-_vh2tKHtGhP6qY2Wh0BA_R7_KV297';
 
 export interface DecodedTokenClaims {
   uid: string;
@@ -60,25 +59,276 @@ export interface DecodedTokenClaims {
   email_verified?: boolean;
 }
 
-export interface ServerDocRefLike {
+export interface ServerBriefRecord {
   id: string;
-  get: () => Promise<AdminLookupDocSnapshot>;
-  update: (data: Record<string, unknown>) => Promise<unknown>;
-  set: (data: Record<string, unknown>, options?: { merge?: boolean }) => Promise<unknown>;
+  orderNumber: string;
+  clientId: string;
+  clientName: string;
+  clientEmail: string;
+  designName: string;
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+  quoteAmount: number;
+  currency: CurrencyCode;
+  deliveryTime: string;
+  numberOfRevisions: number | null;
+  paymentLink: string;
+  paymentInstructions: string;
+  acceptedAt: string | null;
+  revisionNote: string;
+  revisionsUsed: number;
+  adminNotes: string;
+  paymentVerifiedAt: string | null;
+  paymentVerifiedBy: string | null;
+  briefData: Record<string, unknown>;
 }
 
-export interface ServerFirestoreLike extends AdminLookupFirestore {
-  collection: (name: string) => {
-    doc: (id: string) => ServerDocRefLike;
-  };
+export interface ServerBriefUpdatePatch {
+  columns?: Record<string, unknown>;
+  briefDataPatch?: Record<string, unknown>;
+  briefDataDeleteKeys?: string[];
+}
+
+export interface ServerDataAdapter {
+  isAdminUser: (uid: string, email: string) => Promise<boolean>;
+  getBriefById: (orderId: string) => Promise<ServerBriefRecord | null>;
+  updateBrief: (orderId: string, patch: ServerBriefUpdatePatch) => Promise<void>;
+  createNotification: (input: {
+    recipientId?: string;
+    type: 'new_brief' | 'new_message' | 'revision_requested' | 'payment_made' | 'status_change' | 'order_completed';
+    title: string;
+    body: string;
+    briefId: string | null;
+  }) => Promise<void>;
+  getSignedDownloadUrl?: (storagePath: string, bucket?: string) => Promise<string>;
 }
 
 export interface ServerDependencies {
-  verifyIdToken?: (token: string) => Promise<DecodedTokenClaims>;
-  isFirestoreAdmin?: (uid: string, email: string) => Promise<boolean>;
+  verifyAccessToken?: (token: string) => Promise<DecodedTokenClaims>;
+  isSupabaseAdmin?: (uid: string, email: string) => Promise<boolean>;
   allowedAdminEmails?: string[];
-  adminDb?: ServerFirestoreLike;
+  dataAdapter?: ServerDataAdapter;
   getSignedDownloadUrl?: (storagePath: string) => Promise<string>;
+}
+
+function getSupabaseServerConfig() {
+  const url = (
+    process.env.SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    DEFAULT_SUPABASE_URL
+  ).replace(/\/+$/, '');
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const anonKey = (
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    DEFAULT_SUPABASE_ANON_KEY
+  ).trim();
+  return { url, serviceRoleKey, anonKey };
+}
+
+function createServerSupabaseClient(bearerToken?: string): SupabaseClient {
+  const { url, serviceRoleKey, anonKey } = getSupabaseServerConfig();
+  const key = serviceRoleKey || anonKey;
+  if (!url || !key) {
+    throw Object.assign(new Error('Supabase server credentials are not configured.'), {
+      code: 'SERVER_IAM_NOT_CONFIGURED',
+    });
+  }
+  return createClient(url, key, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+    ...(bearerToken && !serviceRoleKey
+      ? {
+          global: {
+            headers: {
+              Authorization: `Bearer ${bearerToken}`,
+            },
+          },
+        }
+      : {}),
+  });
+}
+
+function mapBriefRowToServerRecord(row: Record<string, unknown>): ServerBriefRecord {
+  const briefData =
+    row.brief_data && typeof row.brief_data === 'object' && !Array.isArray(row.brief_data)
+      ? ({ ...(row.brief_data as Record<string, unknown>) } as Record<string, unknown>)
+      : {};
+
+  const designName =
+    (typeof briefData.designName === 'string' && briefData.designName.trim()) ||
+    (typeof briefData.artworkTitle === 'string' && briefData.artworkTitle.trim()) ||
+    (typeof briefData.title === 'string' && briefData.title.trim()) ||
+    'Artwork Brief';
+
+  return {
+    id: String(row.id || ''),
+    orderNumber:
+      (typeof row.order_number === 'string' && row.order_number.trim()) ||
+      (typeof briefData.orderNumber === 'string' && briefData.orderNumber.trim()) ||
+      String(row.id || ''),
+    clientId: typeof row.client_id === 'string' ? row.client_id : '',
+    clientName: typeof row.client_name === 'string' && row.client_name.trim() ? row.client_name : 'Client',
+    clientEmail:
+      typeof row.client_email === 'string' ? row.client_email.trim().toLowerCase() : '',
+    designName,
+    status: normalizeOrderStatus(row.status ?? briefData.status),
+    paymentStatus: (typeof row.payment_status === 'string' && row.payment_status
+      ? row.payment_status
+      : typeof briefData.paymentStatus === 'string' && briefData.paymentStatus
+      ? briefData.paymentStatus
+      : 'Unquoted') as PaymentStatus,
+    quoteAmount: Number(row.quote_amount ?? briefData.quoteAmount ?? 0),
+    currency: normalizeCurrency(row.currency ?? briefData.currency),
+    deliveryTime:
+      (typeof row.delivery_time === 'string' && row.delivery_time) ||
+      (typeof briefData.turnaroundUrgency === 'string' ? briefData.turnaroundUrgency : ''),
+    numberOfRevisions:
+      typeof row.number_of_revisions === 'number'
+        ? row.number_of_revisions
+        : typeof briefData.numberOfRevisions === 'number'
+        ? briefData.numberOfRevisions
+        : null,
+    paymentLink:
+      (typeof row.payment_link === 'string' && row.payment_link) ||
+      (typeof briefData.paymentLink === 'string' ? briefData.paymentLink : ''),
+    paymentInstructions:
+      (typeof row.payment_instructions === 'string' && row.payment_instructions) ||
+      (typeof briefData.paymentInstructions === 'string' ? briefData.paymentInstructions : ''),
+    acceptedAt:
+      typeof row.accepted_at === 'string' && row.accepted_at.trim()
+        ? row.accepted_at
+        : typeof briefData.acceptedAt === 'string' && briefData.acceptedAt.trim()
+        ? briefData.acceptedAt
+        : null,
+    revisionNote:
+      (typeof row.revision_note === 'string' && row.revision_note) ||
+      (typeof briefData.revisionNotes === 'string' ? briefData.revisionNotes : ''),
+    revisionsUsed: typeof row.revisions_used === 'number' ? row.revisions_used : 0,
+    adminNotes: typeof row.admin_notes === 'string' ? row.admin_notes : '',
+    paymentVerifiedAt:
+      typeof row.payment_verified_at === 'string' ? row.payment_verified_at : null,
+    paymentVerifiedBy:
+      typeof row.payment_verified_by === 'string' ? row.payment_verified_by : null,
+    briefData,
+  };
+}
+
+function createDefaultSupabaseDataAdapter(bearerToken?: string): ServerDataAdapter {
+  const client = createServerSupabaseClient(bearerToken);
+
+  return {
+    async isAdminUser(uid: string, email: string): Promise<boolean> {
+      if (!uid || !email) return false;
+      try {
+        const [{ data: profile }, { data: adminRecord }] = await Promise.all([
+          client.from('profiles').select('role').eq('id', uid).maybeSingle(),
+          client.from('admins').select('is_active, role').eq('user_id', uid).maybeSingle(),
+        ]);
+
+        if (profile && String(profile.role || '').trim().toLowerCase() === 'admin') {
+          if (!adminRecord || adminRecord.is_active !== false) {
+            return true;
+          }
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    },
+
+    async getBriefById(orderId: string): Promise<ServerBriefRecord | null> {
+      const { data, error } = await client
+        .from('briefs')
+        .select('*')
+        .eq('id', orderId)
+        .maybeSingle();
+
+      if (error) {
+        throw error;
+      }
+      if (!data) return null;
+      return mapBriefRowToServerRecord(data as Record<string, unknown>);
+    },
+
+    async updateBrief(orderId: string, patch: ServerBriefUpdatePatch): Promise<void> {
+      const { data: existingRow, error: fetchError } = await client
+        .from('briefs')
+        .select('brief_data')
+        .eq('id', orderId)
+        .single();
+
+      if (fetchError) {
+        throw fetchError;
+      }
+
+      const nextBriefData =
+        existingRow?.brief_data &&
+        typeof existingRow.brief_data === 'object' &&
+        !Array.isArray(existingRow.brief_data)
+          ? ({ ...(existingRow.brief_data as Record<string, unknown>) } as Record<string, unknown>)
+          : {};
+
+      if (patch.briefDataPatch) {
+        Object.assign(nextBriefData, patch.briefDataPatch);
+      }
+      if (patch.briefDataDeleteKeys) {
+        for (const key of patch.briefDataDeleteKeys) {
+          delete nextBriefData[key];
+        }
+      }
+
+      const { error: updateError } = await client
+        .from('briefs')
+        .update({
+          ...(patch.columns || {}),
+          brief_data: nextBriefData,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', orderId);
+
+      if (updateError) {
+        throw updateError;
+      }
+    },
+
+    async createNotification(input): Promise<void> {
+      let recipientId = input.recipientId || '';
+      if (!recipientId) {
+        const { data: adminProfile } = await client
+          .from('profiles')
+          .select('id')
+          .eq('role', 'admin')
+          .limit(1)
+          .maybeSingle();
+        recipientId = adminProfile?.id || '';
+      }
+      if (!recipientId) return;
+
+      const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      await client.from('notifications').insert({
+        recipient_id: recipientId,
+        brief_id: input.briefId && UUID_REGEX.test(input.briefId) ? input.briefId : null,
+        type: input.type,
+        title: input.title.slice(0, 128),
+        body: input.body.slice(0, 500),
+        read_at: null,
+      });
+    },
+
+    async getSignedDownloadUrl(
+      storagePath: string,
+      bucket = STORAGE_BUCKET_DELIVERABLES
+    ): Promise<string> {
+      const { data, error } = await client.storage.from(bucket).createSignedUrl(storagePath, 300);
+      if (error || !data?.signedUrl) {
+        throw error || new Error('Could not mint signed download URL.');
+      }
+      return data.signedUrl;
+    },
+  };
 }
 
 export function resolveAllowedAdminEmails(extraEmails?: string[]): Set<string> {
@@ -102,97 +352,18 @@ export function resolveAllowedAdminEmails(extraEmails?: string[]): Set<string> {
   return allowed;
 }
 
-export interface AdminLookupDocSnapshot {
-  exists: boolean;
-  id?: string;
-  data?: () => Record<string, unknown> | undefined;
-}
-
-export interface AdminLookupFirestore {
-  collection: (name: string) => {
-    doc: (id: string) => {
-      get: () => Promise<AdminLookupDocSnapshot>;
-    };
-  };
-}
-
-export async function checkFirestoreAdminRecord(
-  adminDb: AdminLookupFirestore,
-  uid: string,
-  email: string
-): Promise<boolean> {
-  const normalizedEmail = getAdminInviteLookupId(email);
-  if (!uid || !normalizedEmail) {
-    return false;
-  }
-
-  const [adminDoc, inviteDoc] = await Promise.all([
-    adminDb.collection('admins').doc(uid).get(),
-    adminDb.collection('adminInvites').doc(normalizedEmail).get(),
-  ]);
-
-  if (adminDoc.exists) {
-    const adminData = adminDoc.data?.();
-    const role = adminData?.role;
-    if (role === 'superadmin' || role === 'admin' || role === 'designer') {
-      return true;
-    }
-  }
-
-  if (inviteDoc.exists) {
-    const inviteData = inviteDoc.data?.();
-    const inviteRole = inviteData?.role;
-    const inviteEmail = typeof inviteData?.email === 'string' ? normalizeEmail(inviteData.email) : '';
-    if (
-      (inviteRole === 'admin' || inviteRole === 'designer') &&
-      (!inviteEmail || inviteEmail === normalizedEmail)
-    ) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-function getDefaultAdminDb(): ServerFirestoreLike {
-  return getFirestore(firebaseAdminApp, ADMIN_DATABASE_ID) as unknown as ServerFirestoreLike;
-}
-
 function isIamOrCredentialsError(err: unknown): boolean {
   const code = (err as { code?: unknown })?.code;
   const msg = err instanceof Error ? err.message : String(err);
   return (
-    code === 7 ||
-    code === 16 ||
-    code === 'permission-denied' ||
-    msg.includes('PERMISSION_DENIED') ||
-    msg.includes('UNAUTHENTICATED') ||
-    msg.includes('does not have permission') ||
-    msg.includes('Could not load the default credentials') ||
-    msg.includes('Could not refresh access token') ||
-    msg.includes('Unable to detect a Project Id') ||
-    msg.includes('iam.serviceAccounts.signBlob')
+    code === 'SERVER_IAM_NOT_CONFIGURED' ||
+    code === '42501' ||
+    code === 'PGRST301' ||
+    msg.includes('permission denied') ||
+    msg.includes('row-level security') ||
+    msg.includes('not configured') ||
+    msg.includes('JWT')
   );
-}
-
-async function defaultIsFirestoreAdmin(uid: string, email: string): Promise<boolean> {
-  try {
-    const adminDb = getDefaultAdminDb();
-    return await checkFirestoreAdminRecord(adminDb, uid, email);
-  } catch {
-    return false;
-  }
-}
-
-async function resolveDefaultSignedDownloadUrl(storagePath: string): Promise<string> {
-  const bucket = getStorage(firebaseAdminApp).bucket(STORAGE_BUCKET);
-  const file = bucket.file(storagePath);
-  const [signedUrl] = await file.getSignedUrl({
-    version: 'v4',
-    action: 'read',
-    expires: Date.now() + 5 * 60 * 1000,
-  });
-  return signedUrl;
 }
 
 function escapeHtml(value: string): string {
@@ -269,31 +440,43 @@ export function validateInvitationPayload(
   };
 }
 
+async function defaultVerifySupabaseAccessToken(token: string): Promise<DecodedTokenClaims> {
+  const client = createServerSupabaseClient(token);
+  const { data, error } = await client.auth.getUser(token);
+  if (error || !data?.user) {
+    throw new Error(error?.message || 'Invalid or expired Supabase access token.');
+  }
+  return {
+    uid: data.user.id,
+    email: data.user.email || undefined,
+    email_verified: Boolean(data.user.email_confirmed_at || data.user.confirmed_at || data.user.email),
+  };
+}
+
 async function verifyBearerTokenClaims(
   req: express.Request,
   res: express.Response,
   deps: ServerDependencies = {}
-): Promise<DecodedTokenClaims | null> {
+): Promise<{ claims: DecodedTokenClaims; bearerToken: string } | null> {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
   if (!token) {
     res.status(401).json({
       success: false,
-      error: 'Missing Bearer Firebase ID token.',
+      error: 'Missing Bearer Supabase access token.',
     });
     return null;
   }
 
   let decoded: DecodedTokenClaims;
   try {
-    const verifyFn =
-      deps.verifyIdToken || ((idToken: string) => getAuth(firebaseAdminApp).verifyIdToken(idToken));
+    const verifyFn = deps.verifyAccessToken || defaultVerifySupabaseAccessToken;
     decoded = await verifyFn(token);
   } catch {
     res.status(401).json({
       success: false,
-      error: 'Invalid or expired Firebase ID token.',
+      error: 'Invalid or expired Supabase access token.',
     });
     return null;
   }
@@ -307,39 +490,37 @@ async function verifyBearerTokenClaims(
     return null;
   }
 
-  return { ...decoded, email };
+  return {
+    claims: { ...decoded, email },
+    bearerToken: token,
+  };
 }
 
 async function isAuthorizedAdmin(
-  decoded: DecodedTokenClaims,
+  claims: DecodedTokenClaims,
+  adapter: ServerDataAdapter,
   deps: ServerDependencies = {}
 ): Promise<boolean> {
-  const email = (decoded.email || '').trim().toLowerCase();
+  const email = (claims.email || '').trim().toLowerCase();
   if (!email) return false;
   const allowedEmails = resolveAllowedAdminEmails(deps.allowedAdminEmails);
   if (allowedEmails.has(email)) return true;
-  if (deps.isFirestoreAdmin) {
-    return deps.isFirestoreAdmin(decoded.uid, email);
+  if (deps.isSupabaseAdmin) {
+    return deps.isSupabaseAdmin(claims.uid, email);
   }
-  if (deps.adminDb) {
-    try {
-      return await checkFirestoreAdminRecord(deps.adminDb, decoded.uid, email);
-    } catch {
-      return false;
-    }
-  }
-  return defaultIsFirestoreAdmin(decoded.uid, email);
+  return adapter.isAdminUser(claims.uid, email);
 }
 
 async function verifyBearerAdminToken(
   req: express.Request,
   res: express.Response,
   deps: ServerDependencies = {}
-): Promise<DecodedTokenClaims | null> {
-  const decoded = await verifyBearerTokenClaims(req, res, deps);
-  if (!decoded) return null;
+): Promise<{ claims: DecodedTokenClaims; adapter: ServerDataAdapter } | null> {
+  const verified = await verifyBearerTokenClaims(req, res, deps);
+  if (!verified) return null;
 
-  const authorized = await isAuthorizedAdmin(decoded, deps);
+  const adapter = deps.dataAdapter || createDefaultSupabaseDataAdapter(verified.bearerToken);
+  const authorized = await isAuthorizedAdmin(verified.claims, adapter, deps);
   if (!authorized) {
     res.status(403).json({
       success: false,
@@ -348,34 +529,7 @@ async function verifyBearerAdminToken(
     return null;
   }
 
-  return decoded;
-}
-
-async function loadOrderDocument(
-  adminDb: ServerFirestoreLike,
-  orderId: string
-): Promise<{ ref: ServerDocRefLike; data: Record<string, unknown>; collectionName: 'orders' | 'briefs' } | null> {
-  const briefsRef = adminDb.collection('briefs').doc(orderId);
-  const briefsSnap = await briefsRef.get();
-  if (briefsSnap.exists) {
-    return {
-      ref: briefsRef,
-      data: (briefsSnap.data?.() || {}) as Record<string, unknown>,
-      collectionName: 'briefs',
-    };
-  }
-
-  const ordersRef = adminDb.collection('orders').doc(orderId);
-  const ordersSnap = await ordersRef.get();
-  if (ordersSnap.exists) {
-    return {
-      ref: ordersRef,
-      data: (ordersSnap.data?.() || {}) as Record<string, unknown>,
-      collectionName: 'orders',
-    };
-  }
-
-  return null;
+  return { claims: verified.claims, adapter };
 }
 
 function isValidOrderIdParam(orderId: string): boolean {
@@ -384,96 +538,15 @@ function isValidOrderIdParam(orderId: string): boolean {
 
 function isCallerOrderOwner(
   claims: DecodedTokenClaims,
-  orderData: Record<string, unknown>
+  brief: ServerBriefRecord
 ): boolean {
-  const clientEmail =
-    typeof orderData.clientEmail === 'string'
-      ? orderData.clientEmail.trim().toLowerCase()
-      : typeof orderData.email === 'string'
-      ? orderData.email.trim().toLowerCase()
-      : '';
-  const clientUid =
-    typeof orderData.clientUid === 'string'
-      ? orderData.clientUid.trim()
-      : typeof orderData.userId === 'string'
-      ? orderData.userId.trim()
-      : typeof orderData.uid === 'string'
-      ? orderData.uid.trim()
-      : '';
+  const briefEmail = brief.clientEmail.trim().toLowerCase();
+  const briefUid = brief.clientId.trim();
 
   return (
-    Boolean(claims.email && clientEmail && claims.email === clientEmail) ||
-    Boolean(claims.uid && clientUid && claims.uid === clientUid)
+    Boolean(claims.email && briefEmail && claims.email === briefEmail) ||
+    Boolean(claims.uid && briefUid && claims.uid === briefUid)
   );
-}
-
-function stripDeliverablesForClient(deliverables: DeliverableFile[]): Array<Record<string, unknown>> {
-  return deliverables.map((item) => {
-    const { storagePath: _sp, uploadedBy: _ub, ...rest } = item;
-    return {
-      ...rest,
-      uploadedBy: 'Press Ready Studio',
-    };
-  });
-}
-
-async function mirrorPrivateAdminOrderFields(
-  adminDb: ServerFirestoreLike,
-  orderId: string,
-  sourceData: Record<string, unknown>,
-  fields: Record<string, unknown>,
-  now: string
-) {
-  const clientEmail =
-    typeof sourceData.clientEmail === 'string'
-      ? sourceData.clientEmail.trim().toLowerCase()
-      : typeof sourceData.email === 'string'
-      ? sourceData.email.trim().toLowerCase()
-      : '';
-  await adminDb
-    .collection('orders')
-    .doc(orderId)
-    .set(
-      {
-        ...fields,
-        orderNumber: String(sourceData.orderNumber || sourceData.briefNumber || orderId),
-        clientEmail,
-        clientName: String(sourceData.clientName || sourceData.name || 'Client'),
-        designName: String(sourceData.designName || sourceData.artworkTitle || 'Artwork Brief'),
-        updatedAt: now,
-        lastSyncedBy: 'admin_panel',
-      },
-      { merge: true }
-    );
-}
-
-async function writeServerAdminNotification(
-  adminDb: ServerFirestoreLike,
-  params: {
-    docId: string;
-    type: 'new_brief' | 'new_message' | 'revision_requested' | 'payment_made' | 'status_change' | 'order_completed';
-    title: string;
-    message: string;
-    orderId: string;
-    orderNumber: string;
-  }
-) {
-  const safeId = params.docId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
-  await adminDb
-    .collection('notifications')
-    .doc(safeId)
-    .set(
-      {
-        type: params.type,
-        title: params.title.slice(0, 128),
-        message: params.message.slice(0, 500),
-        orderId: params.orderId.slice(0, 128),
-        orderNumber: params.orderNumber.slice(0, 32),
-        read: false,
-        createdAt: new Date().toISOString(),
-      },
-      { merge: false }
-    );
 }
 
 async function dispatchRealEmail(payload: InvitationPayload): Promise<
@@ -507,7 +580,7 @@ async function dispatchRealEmail(payload: InvitationPayload): Promise<
     payload.paymentLink
       ? `<p><strong>Payment Link:</strong> <a href="${escapeHtml(payload.paymentLink)}">${escapeHtml(payload.paymentLink)}</a></p>`
       : '',
-    `<p>Press Ready Art Studio</p>`,
+    '<p>Press Ready Art Studio</p>',
   ]
     .filter(Boolean)
     .join('');
@@ -574,7 +647,7 @@ async function dispatchRealEmail(payload: InvitationPayload): Promise<
     sent: false,
     statusCode: 503,
     error:
-      'Email provider is not configured. Missing SENDGRID_API_KEY (or MAILGUN_API_KEY + MAILGUN_DOMAIN) in environment variables. Brief created successfully in Firestore, but automated email dispatch is disabled until a provider is configured.',
+      'Email provider is not configured. Missing SENDGRID_API_KEY (or MAILGUN_API_KEY + MAILGUN_DOMAIN) in environment variables. Brief created successfully in Supabase, but automated email dispatch is disabled until a provider is configured.',
   };
 }
 
@@ -584,38 +657,37 @@ export function createApiApp(deps: ServerDependencies = {}) {
 
   // Protected synchronization architecture & capability status endpoint
   app.get('/api/sync/status', async (req, res) => {
-    const admin = await verifyBearerAdminToken(req, res, deps);
-    if (!admin) return;
+    const adminCtx = await verifyBearerAdminToken(req, res, deps);
+    if (!adminCtx) return;
 
     res.status(200).json({
       success: true,
-      architecture: 'single_database_shared_canonical',
-      databaseId: ADMIN_DATABASE_ID,
-      canonicalCollection: 'briefs',
-      legacyCollection: 'orders',
+      architecture: 'supabase_canonical',
+      projectId: SUPABASE_PROJECT_ID,
+      canonicalTable: 'briefs',
       checkedAt: new Date().toISOString(),
     });
   });
 
-  // Protected sync trigger endpoint
+  // Protected sync status refresh endpoint
   app.post('/api/sync/trigger', async (req, res) => {
-    const admin = await verifyBearerAdminToken(req, res, deps);
-    if (!admin) return;
+    const adminCtx = await verifyBearerAdminToken(req, res, deps);
+    if (!adminCtx) return;
 
     res.status(200).json({
       success: true,
-      architecture: 'single_database_shared_canonical',
-      databaseId: ADMIN_DATABASE_ID,
-      canonicalCollection: 'briefs',
+      architecture: 'supabase_canonical',
+      projectId: SUPABASE_PROJECT_ID,
+      canonicalTable: 'briefs',
       message:
-        'Single shared Firestore database architecture on ai-studio-7913c6fb-2aa9-4386-acf7-210eb4b17b26. Client Website and Admin Panel connect directly to canonical /briefs.',
+        'Supabase PostgreSQL canonical architecture active on project gjafmjbsnkkoofxhybky. Admin Panel connects directly to public.briefs and Supabase Storage.',
     });
   });
 
   // Privileged Step 3-4: Set price, delivery time, revision allowance, optional external payment link -> Payment Pending
   app.post(['/api/orders/:orderId/quote-update', '/api/briefs/:orderId/quote-update'], async (req, res) => {
-    const admin = await verifyBearerAdminToken(req, res, deps);
-    if (!admin) return;
+    const adminCtx = await verifyBearerAdminToken(req, res, deps);
+    if (!adminCtx) return;
 
     const { orderId } = req.params;
     if (!isValidOrderIdParam(orderId)) {
@@ -623,20 +695,14 @@ export function createApiApp(deps: ServerDependencies = {}) {
       return;
     }
 
-    const adminDb = deps.adminDb || getDefaultAdminDb();
     try {
-      const found = await loadOrderDocument(adminDb, orderId);
-      if (!found) {
+      const brief = await adminCtx.adapter.getBriefById(orderId);
+      if (!brief) {
         res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
         return;
       }
 
       const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-      const existingData = found.data;
-      const currentStatus = normalizeOrderStatus(existingData.status);
-      const currentPaymentStatus = (typeof existingData.paymentStatus === 'string'
-        ? existingData.paymentStatus
-        : 'Unquoted') as PaymentStatus;
       const amount = Number(raw.amount);
       const currency = normalizeCurrency(raw.currency);
       const paymentLink = typeof raw.paymentLink === 'string' ? raw.paymentLink.trim() : '';
@@ -647,7 +713,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
         amount,
         currency,
         paymentLink,
-        orderStatus: currentStatus,
+        orderStatus: brief.status,
         deliveryTime,
         numberOfRevisions,
       });
@@ -659,7 +725,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
       const dtCheck =
         deliveryTime !== undefined
           ? validateDeliveryTime(deliveryTime, false)
-          : ({ valid: true, value: String(existingData.turnaroundUrgency || '') } as const);
+          : ({ valid: true, value: brief.deliveryTime || '' } as const);
       if (dtCheck.valid === false) {
         res.status(400).json({ success: false, error: dtCheck.error });
         return;
@@ -668,29 +734,23 @@ export function createApiApp(deps: ServerDependencies = {}) {
       const revCheck =
         numberOfRevisions !== undefined
           ? validateNumberOfRevisions(numberOfRevisions)
-          : ({
-              valid: true,
-              value:
-                typeof existingData.numberOfRevisions === 'number'
-                  ? existingData.numberOfRevisions
-                  : null,
-            } as const);
+          : ({ valid: true, value: brief.numberOfRevisions } as const);
       if (revCheck.valid === false) {
         res.status(400).json({ success: false, error: revCheck.error });
         return;
       }
 
       const deliveryChanged =
-        deliveryTime !== undefined && dtCheck.value !== String(existingData.turnaroundUrgency || '');
+        deliveryTime !== undefined && dtCheck.value !== (brief.deliveryTime || '');
       const revisionsChanged =
         numberOfRevisions !== undefined &&
-        (revCheck.value ?? undefined) !== existingData.numberOfRevisions;
+        (revCheck.value ?? null) !== brief.numberOfRevisions;
 
       if (deliveryChanged || revisionsChanged) {
         const lockCheck = canEditDeliveryAndRevisions({
-          status: currentStatus,
-          paymentStatus: currentPaymentStatus,
-          deliveryRevisionsUnlocked: Boolean(existingData.deliveryRevisionsUnlocked),
+          status: brief.status,
+          paymentStatus: brief.paymentStatus,
+          deliveryRevisionsUnlocked: Boolean(brief.briefData.deliveryRevisionsUnlocked),
         });
         if (lockCheck.allowed === false) {
           res.status(409).json({ success: false, error: lockCheck.reason });
@@ -707,7 +767,6 @@ export function createApiApp(deps: ServerDependencies = {}) {
       }
 
       const now = new Date().toISOString();
-      const orderNumber = String(existingData.orderNumber || existingData.briefNumber || orderId);
       const formattedAmount = formatCurrency(amount, currency);
       const cleanInstructions =
         typeof raw.paymentInstructions === 'string' ? raw.paymentInstructions.trim().slice(0, 1000) : '';
@@ -720,7 +779,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
       if (revCheck.value !== null) summaryParts.push(`Revisions: ${revCheck.value}`);
 
       const updatedHistory = appendActivityEvent(
-        existingData.activityHistory as ActivityLogEntry[] | undefined,
+        brief.briefData.activityHistory as ActivityLogEntry[] | undefined,
         {
           eventKey: `payment_requested_${orderId}_${now}`,
           action: 'Quote & Payment Pending Updated',
@@ -730,15 +789,30 @@ export function createApiApp(deps: ServerDependencies = {}) {
             cleanReviewNotes ? ` Note: "${cleanReviewNotes}"` : ''
           }`,
           actorRole: 'admin',
-          actorEmail: admin.email,
+          actorEmail: adminCtx.claims.email,
           timestamp: now,
         }
       );
 
-      const isBrief = found.collectionName === 'briefs';
-      const updatePayload: Record<string, unknown> = {
-        quoteAmount: Math.round(amount * 100) / 100,
-        amount: Math.round(amount * 100) / 100,
+      const normalizedQuote = Math.round(amount * 100) / 100;
+      const columns: Record<string, unknown> = {
+        quote_amount: normalizedQuote,
+        currency,
+        payment_link: paymentLink || null,
+        payment_instructions: cleanInstructions || null,
+        payment_status: 'Pending Payment',
+        status: 'Payment Pending',
+      };
+      if (deliveryTime !== undefined) {
+        columns.delivery_time = dtCheck.value || null;
+      }
+      if (numberOfRevisions !== undefined) {
+        columns.number_of_revisions = revCheck.value;
+      }
+
+      const briefDataPatch: Record<string, unknown> = {
+        quoteAmount: normalizedQuote,
+        amount: normalizedQuote,
         currency,
         quoteBreakdown: cleanBreakdown,
         paymentLink,
@@ -746,46 +820,50 @@ export function createApiApp(deps: ServerDependencies = {}) {
         paymentInstructions: cleanInstructions,
         paymentStatus: 'Pending Payment',
         paymentRequestedAt: now,
-        paymentRequestedBy: isBrief ? 'Press Ready Studio' : admin.email || 'Admin',
+        paymentRequestedBy: 'Press Ready Studio',
         status: 'Payment Pending',
         clientNotification: {
           type: 'payment_pending',
-          title: `Quote ready for ${orderNumber}`,
+          title: `Quote ready for ${brief.orderNumber}`,
           message: `Price set to ${formattedAmount}. Status moved to Payment Pending.`,
           createdAt: now,
         },
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
       };
+      const briefDataDeleteKeys: string[] = [];
 
       if (deliveryTime !== undefined) {
-        updatePayload.turnaroundUrgency = dtCheck.value;
-        updatePayload.deliveryTime = dtCheck.value;
+        briefDataPatch.turnaroundUrgency = dtCheck.value;
+        briefDataPatch.deliveryTime = dtCheck.value;
       }
       if (numberOfRevisions !== undefined) {
-        updatePayload.numberOfRevisions =
-          revCheck.value !== null
-            ? revCheck.value
-            : deps.adminDb
-            ? null
-            : FieldValue.delete();
+        if (revCheck.value !== null) {
+          briefDataPatch.numberOfRevisions = revCheck.value;
+        } else {
+          briefDataDeleteKeys.push('numberOfRevisions');
+        }
       }
       if (cleanReviewNotes) {
-        updatePayload.reviewNotes = cleanReviewNotes;
-        updatePayload.clientReviewUpdate = cleanReviewNotes;
-        updatePayload.reviewRecordedAt = now;
-        updatePayload.reviewRecordedBy = isBrief ? 'Press Ready Studio' : admin.email || 'Admin';
+        briefDataPatch.reviewNotes = cleanReviewNotes;
+        briefDataPatch.clientReviewUpdate = cleanReviewNotes;
+        briefDataPatch.reviewRecordedAt = now;
+        briefDataPatch.reviewRecordedBy = 'Press Ready Studio';
       }
 
-      await found.ref.update(updatePayload);
-      await writeServerAdminNotification(adminDb, {
-        docId: `status_change_${orderId}_pay_req_${now}`,
+      await adminCtx.adapter.updateBrief(orderId, {
+        columns,
+        briefDataPatch,
+        briefDataDeleteKeys,
+      });
+
+      await adminCtx.adapter.createNotification({
+        recipientId: adminCtx.claims.uid,
         type: 'status_change',
-        title: `Order ${orderNumber} moved to Payment Pending`,
-        message: `Quote updated to ${formattedAmount}${paymentLink ? ' with external payment link' : ''}.`,
-        orderId,
-        orderNumber,
+        title: `Order ${brief.orderNumber} moved to Payment Pending`,
+        body: `Quote updated to ${formattedAmount}${paymentLink ? ' with external payment link' : ''}.`,
+        briefId: orderId,
       });
 
       res.status(200).json({
@@ -800,7 +878,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
         res.status(503).json({
           success: false,
           code: 'SERVER_IAM_NOT_CONFIGURED',
-          error: 'Server runtime lacks Cloud Datastore IAM permissions for direct Firestore writes.',
+          error: 'Server runtime lacks Supabase service permissions for quote update.',
         });
         return;
       }
@@ -813,8 +891,8 @@ export function createApiApp(deps: ServerDependencies = {}) {
 
   // Privileged Step 5-6: Manual admin payment verification -> Paid + In Progress
   app.post(['/api/orders/:orderId/verify-payment', '/api/briefs/:orderId/verify-payment'], async (req, res) => {
-    const admin = await verifyBearerAdminToken(req, res, deps);
-    if (!admin) return;
+    const adminCtx = await verifyBearerAdminToken(req, res, deps);
+    if (!adminCtx) return;
 
     const { orderId } = req.params;
     if (!isValidOrderIdParam(orderId)) {
@@ -822,25 +900,17 @@ export function createApiApp(deps: ServerDependencies = {}) {
       return;
     }
 
-    const adminDb = deps.adminDb || getDefaultAdminDb();
     try {
-      const found = await loadOrderDocument(adminDb, orderId);
-      if (!found) {
+      const brief = await adminCtx.adapter.getBriefById(orderId);
+      if (!brief) {
         res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
         return;
       }
 
-      const existingData = found.data;
-      const currentStatus = normalizeOrderStatus(existingData.status);
-      const currentPaymentStatus = (typeof existingData.paymentStatus === 'string'
-        ? existingData.paymentStatus
-        : 'Unquoted') as PaymentStatus;
-      const quoteAmount = Number(existingData.quoteAmount ?? existingData.amount ?? 0);
-
       const check = validatePaymentVerification({
-        status: currentStatus,
-        paymentStatus: currentPaymentStatus,
-        quoteAmount,
+        status: brief.status,
+        paymentStatus: brief.paymentStatus,
+        quoteAmount: brief.quoteAmount,
       });
       if (check.valid === false) {
         res.status(400).json({ success: false, error: check.error });
@@ -850,74 +920,54 @@ export function createApiApp(deps: ServerDependencies = {}) {
       const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
       const cleanRef =
         typeof raw.paymentReference === 'string' ? raw.paymentReference.trim().slice(0, 128) : '';
-      const currency = normalizeCurrency(existingData.currency);
-      const formattedAmount = formatCurrency(quoteAmount, currency);
-      const orderNumber = String(existingData.orderNumber || existingData.briefNumber || orderId);
+      const formattedAmount = formatCurrency(brief.quoteAmount, brief.currency);
       const now = new Date().toISOString();
 
-      const isBrief = found.collectionName === 'briefs';
       const updatedHistory = appendActivityEvent(
-        existingData.activityHistory as ActivityLogEntry[] | undefined,
+        brief.briefData.activityHistory as ActivityLogEntry[] | undefined,
         {
           eventKey: `payment_verified_${orderId}`,
           action: 'Payment Manually Verified',
-          details: isBrief
-            ? `Studio Admin verified ${formattedAmount} received. Order moved to In Progress and Delivery & Revisions locked.`
-            : `Admin ${admin.email || 'Studio Admin'} verified ${formattedAmount} received${
-                cleanRef ? ` (Ref: ${cleanRef})` : ''
-              }. Order moved to In Progress and Delivery & Revisions locked.`,
+          details: `Studio Admin verified ${formattedAmount} received${
+            cleanRef ? ` (Ref: ${cleanRef})` : ''
+          }. Order moved to In Progress and Delivery & Revisions locked.`,
           actorRole: 'admin',
-          actorEmail: admin.email,
+          actorEmail: adminCtx.claims.email,
           timestamp: now,
         }
       );
 
-      const verifyUpdatePayload: Record<string, unknown> = {
-        paymentStatus: 'Paid',
-        paymentVerifiedAt: now,
-        deliveryRevisionsUnlocked: false,
-        status: 'In Progress',
-        clientNotification: {
-          type: 'payment_verified',
-          title: `Payment verified for ${orderNumber}`,
-          message: `Payment of ${formattedAmount} confirmed. Artwork production is now In Progress.`,
-          createdAt: now,
+      await adminCtx.adapter.updateBrief(orderId, {
+        columns: {
+          payment_status: 'Paid',
+          payment_verified_at: now,
+          payment_verified_by: adminCtx.claims.email || 'Admin',
+          status: 'In Progress',
         },
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
-        updatedAt: now,
-        lastSyncedBy: 'admin_panel',
-      };
-
-      if (!isBrief) {
-        verifyUpdatePayload.paymentVerifiedBy = admin.email || 'Admin';
-        verifyUpdatePayload.paymentReference = cleanRef;
-      }
-
-      await found.ref.update(verifyUpdatePayload);
-
-      if (isBrief) {
-        await mirrorPrivateAdminOrderFields(
-          adminDb,
-          orderId,
-          existingData,
-          {
-            paymentStatus: 'Paid',
-            paymentVerifiedAt: now,
-            paymentVerifiedBy: admin.email || 'Admin',
-            paymentReference: cleanRef,
-            status: 'In Progress',
+        briefDataPatch: {
+          paymentStatus: 'Paid',
+          paymentVerifiedAt: now,
+          paymentReference: cleanRef,
+          deliveryRevisionsUnlocked: false,
+          status: 'In Progress',
+          clientNotification: {
+            type: 'payment_verified',
+            title: `Payment verified for ${brief.orderNumber}`,
+            message: `Payment of ${formattedAmount} confirmed. Artwork production is now In Progress.`,
+            createdAt: now,
           },
-          now
-        );
-      }
+          activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
+          updatedAt: now,
+          lastSyncedBy: 'admin_panel',
+        },
+      });
 
-      await writeServerAdminNotification(adminDb, {
-        docId: `payment_made_${orderId}_payment_verified`,
+      await adminCtx.adapter.createNotification({
+        recipientId: adminCtx.claims.uid,
         type: 'payment_made',
-        title: `Payment verified for ${orderNumber}`,
-        message: `Admin confirmed ${formattedAmount}. Production started (In Progress).`,
-        orderId,
-        orderNumber,
+        title: `Payment verified for ${brief.orderNumber}`,
+        body: `Admin confirmed ${formattedAmount}. Production started (In Progress).`,
+        briefId: orderId,
       });
 
       res.status(200).json({
@@ -932,7 +982,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
         res.status(503).json({
           success: false,
           code: 'SERVER_IAM_NOT_CONFIGURED',
-          error: 'Server runtime lacks Cloud Datastore IAM permissions for manual payment verification.',
+          error: 'Server runtime lacks Supabase service permissions for manual payment verification.',
         });
         return;
       }
@@ -945,8 +995,8 @@ export function createApiApp(deps: ServerDependencies = {}) {
 
   // Privileged Step 7 & 10: Mark order Delivered / resubmit revised deliverables
   app.post(['/api/orders/:orderId/deliver', '/api/briefs/:orderId/deliver'], async (req, res) => {
-    const admin = await verifyBearerAdminToken(req, res, deps);
-    if (!admin) return;
+    const adminCtx = await verifyBearerAdminToken(req, res, deps);
+    if (!adminCtx) return;
 
     const { orderId } = req.params;
     if (!isValidOrderIdParam(orderId)) {
@@ -954,38 +1004,17 @@ export function createApiApp(deps: ServerDependencies = {}) {
       return;
     }
 
-    const adminDb = deps.adminDb || getDefaultAdminDb();
     try {
-      const found = await loadOrderDocument(adminDb, orderId);
-      if (!found) {
+      const brief = await adminCtx.adapter.getBriefById(orderId);
+      if (!brief) {
         res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
         return;
       }
 
-      const existingData = found.data;
-      const isBrief = found.collectionName === 'briefs';
-      const privateSnap = isBrief ? await adminDb.collection('orders').doc(orderId).get() : null;
-      const privateData =
-        privateSnap && privateSnap.exists
-          ? ((privateSnap.data?.() || {}) as Record<string, unknown>)
-          : null;
-
-      const currentStatus = normalizeOrderStatus(existingData.status);
-      const currentPaymentStatus = (typeof existingData.paymentStatus === 'string'
-        ? existingData.paymentStatus
-        : 'Unquoted') as PaymentStatus;
-
-      const briefDeliverables = Array.isArray(existingData.deliverables)
+      const existingData = brief.briefData;
+      const existingDeliverables = Array.isArray(existingData.deliverables)
         ? (existingData.deliverables as DeliverableFile[])
         : [];
-      const privateDeliverables =
-        privateData && Array.isArray(privateData.deliverables)
-          ? (privateData.deliverables as DeliverableFile[])
-          : [];
-      const existingDeliverables =
-        privateDeliverables.length > 0
-          ? appendDeliverablesUnique(privateDeliverables, briefDeliverables)
-          : briefDeliverables;
 
       const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
       const watermarkedProofUrl =
@@ -1005,29 +1034,25 @@ export function createApiApp(deps: ServerDependencies = {}) {
           ? raw.finalFilesUrl
           : typeof existingData.finalFilesUrl === 'string'
           ? existingData.finalFilesUrl
-          : privateData && typeof privateData.finalFilesUrl === 'string'
-          ? privateData.finalFilesUrl
           : undefined;
       const finalPrintReadyUrls = Array.isArray(raw.finalPrintReadyUrls)
         ? raw.finalPrintReadyUrls
-        : Array.isArray(existingData.finalPrintReadyUrls) && existingData.finalPrintReadyUrls.length > 0
+        : Array.isArray(existingData.finalPrintReadyUrls)
         ? existingData.finalPrintReadyUrls
-        : privateData && Array.isArray(privateData.finalPrintReadyUrls)
-        ? privateData.finalPrintReadyUrls
         : [];
       const setReadyForReview = raw.setReadyForReview !== false;
 
       if (
         setReadyForReview &&
-        (currentStatus === 'In Revision' || String(existingData.status) === 'Revision Requested') &&
+        brief.status === 'In Revision' &&
         !Array.isArray(raw.deliverables) &&
         !Array.isArray(raw.finalPrintReadyUrls) &&
         !raw.watermarkedProofUrl &&
         !raw.proofUrl
       ) {
         const resubmitCheck = validateRevisionResubmit({
-          status: currentStatus,
-          paymentStatus: currentPaymentStatus,
+          status: brief.status,
+          paymentStatus: brief.paymentStatus,
           deliverables: existingDeliverables,
         });
         if (resubmitCheck.valid === false) {
@@ -1038,8 +1063,8 @@ export function createApiApp(deps: ServerDependencies = {}) {
 
       const check = validateDeliverablesAndProofInput({
         order: {
-          status: currentStatus,
-          paymentStatus: currentPaymentStatus,
+          status: brief.status,
+          paymentStatus: brief.paymentStatus,
           deliverables: existingDeliverables,
         },
         watermarkedProofUrl,
@@ -1054,7 +1079,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
       }
 
       const now = new Date().toISOString();
-      const paymentCleared = isPaymentCleared(currentPaymentStatus);
+      const paymentCleared = isPaymentCleared(brief.paymentStatus);
       const incomingDeliverables = Array.isArray(raw.deliverables)
         ? (raw.deliverables as DeliverableFile[])
         : [];
@@ -1089,7 +1114,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
             fileType: meta?.fileType || inferDeliverableFileType(fileName || url),
             fileSize: meta?.fileSize || 'External HTTPS URL',
             uploadedAt: now,
-            uploadedBy: admin.email || 'Admin',
+            uploadedBy: adminCtx.claims.email || 'Admin',
             notes: 'Final Print-Ready File',
           });
         });
@@ -1099,104 +1124,79 @@ export function createApiApp(deps: ServerDependencies = {}) {
         extraDeliverables.length > 0
           ? appendDeliverablesUnique(mergedFromIncoming, extraDeliverables)
           : mergedFromIncoming;
-      const nextStatus: OrderStatus = setReadyForReview ? 'Delivered' : currentStatus;
+      const nextStatus: OrderStatus = setReadyForReview ? 'Delivered' : brief.status;
       const downloadUnlocked =
-        paymentCleared && (nextStatus === 'Completed' || Boolean(existingData.acceptedAt));
+        paymentCleared && (nextStatus === 'Completed' || Boolean(brief.acceptedAt));
       const resolutionNotes =
         typeof raw.resolutionNotes === 'string' ? raw.resolutionNotes.trim().slice(0, 500) : undefined;
       const existingRevisions = Array.isArray(existingData.revisionHistory)
         ? (existingData.revisionHistory as RevisionHistoryEntry[])
         : [];
       const nextRevisions =
-        setReadyForReview && currentStatus === 'In Revision'
-          ? resolveOpenRevisions(
-              existingRevisions,
-              isBrief ? 'Studio Admin' : admin.email || 'Admin',
-              resolutionNotes
-            )
+        setReadyForReview && brief.status === 'In Revision'
+          ? resolveOpenRevisions(existingRevisions, 'Studio Admin', resolutionNotes)
           : existingRevisions;
 
-      const orderNumber = String(existingData.orderNumber || existingData.briefNumber || orderId);
       const updatedHistory = appendActivityEvent(
         existingData.activityHistory as ActivityLogEntry[] | undefined,
         {
           action:
-            setReadyForReview && currentStatus === 'In Revision'
+            setReadyForReview && brief.status === 'In Revision'
               ? 'Revised Delivery Sent'
               : setReadyForReview
               ? 'Order Marked Delivered'
               : 'Deliverables & Proof Updated',
           details: setReadyForReview
-            ? `Watermarked proof preview and deliverables published for client review (${orderNumber}).`
-            : `Deliverables & proof metadata saved for ${orderNumber}.`,
+            ? `Watermarked proof preview and deliverables published for client review (${brief.orderNumber}).`
+            : `Deliverables & proof metadata saved for ${brief.orderNumber}.`,
           actorRole: 'admin',
-          actorEmail: admin.email,
+          actorEmail: adminCtx.claims.email,
           timestamp: now,
         }
       );
 
-      const updatePayload: Record<string, unknown> = {
+      const briefDataPatch: Record<string, unknown> = {
         deliverableSummaries: buildDeliverableSummaries(mergedDeliverables),
-        deliverables: isBrief
-          ? downloadUnlocked
-            ? stripDeliverablesForClient(mergedDeliverables)
-            : []
-          : mergedDeliverables,
-        finalPrintReadyUrls:
-          !isBrief || downloadUnlocked ? (paymentCleared ? check.finalPrintReadyUrls : []) : [],
+        deliverables: mergedDeliverables,
+        finalPrintReadyUrls: paymentCleared ? check.finalPrintReadyUrls : [],
         downloadUnlocked,
         revisionHistory: nextRevisions,
         status: nextStatus,
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
       };
 
       if (check.watermarkedProofUrl) {
-        updatePayload.watermarkedProofUrl = check.watermarkedProofUrl;
+        briefDataPatch.watermarkedProofUrl = check.watermarkedProofUrl;
       }
       if (
-        !isBrief &&
         typeof raw.watermarkedProofStoragePath === 'string' &&
         raw.watermarkedProofStoragePath.trim()
       ) {
-        updatePayload.watermarkedProofStoragePath = raw.watermarkedProofStoragePath.trim();
+        briefDataPatch.watermarkedProofStoragePath = raw.watermarkedProofStoragePath.trim();
       }
       if (check.proofUrl !== undefined) {
-        updatePayload.proofUrl = check.proofUrl;
+        briefDataPatch.proofUrl = check.proofUrl;
       }
       if (check.finalFilesUrl !== undefined && paymentCleared) {
-        if (!isBrief || downloadUnlocked) {
-          updatePayload.finalFilesUrl = check.finalFilesUrl;
-        }
+        briefDataPatch.finalFilesUrl = check.finalFilesUrl;
       }
       if (setReadyForReview) {
-        updatePayload.proofReadyAt = now;
-        updatePayload.clientNotification = {
+        briefDataPatch.proofReadyAt = now;
+        briefDataPatch.clientNotification = {
           type: 'order_delivered',
-          title: `Proof ready for review: ${orderNumber}`,
+          title: `Proof ready for review: ${brief.orderNumber}`,
           message:
             'Your watermarked delivery preview is ready. Review and accept delivery or request a revision.',
           createdAt: now,
         };
       }
 
-      await found.ref.update(updatePayload);
-
-      if (isBrief) {
-        const privateDeliverFields: Record<string, unknown> = {
-          deliverables: mergedDeliverables,
-          finalPrintReadyUrls: paymentCleared ? check.finalPrintReadyUrls : [],
-          status: nextStatus,
-        };
-        if (typeof raw.watermarkedProofStoragePath === 'string' && raw.watermarkedProofStoragePath.trim()) {
-          privateDeliverFields.watermarkedProofStoragePath = raw.watermarkedProofStoragePath.trim();
-        }
-        if (check.finalFilesUrl !== undefined && paymentCleared) {
-          privateDeliverFields.finalFilesUrl = check.finalFilesUrl;
-        }
-        await mirrorPrivateAdminOrderFields(adminDb, orderId, existingData, privateDeliverFields, now);
-      }
+      await adminCtx.adapter.updateBrief(orderId, {
+        columns: { status: nextStatus },
+        briefDataPatch,
+      });
 
       res.status(200).json({
         success: true,
@@ -1209,7 +1209,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
         res.status(503).json({
           success: false,
           code: 'SERVER_IAM_NOT_CONFIGURED',
-          error: 'Server runtime lacks Cloud Datastore IAM permissions for delivery updates.',
+          error: 'Server runtime lacks Supabase service permissions for delivery updates.',
         });
         return;
       }
@@ -1222,8 +1222,8 @@ export function createApiApp(deps: ServerDependencies = {}) {
 
   // Privileged status transition endpoint with server-side guardrails
   app.post(['/api/orders/:orderId/status', '/api/briefs/:orderId/status'], async (req, res) => {
-    const admin = await verifyBearerAdminToken(req, res, deps);
-    if (!admin) return;
+    const adminCtx = await verifyBearerAdminToken(req, res, deps);
+    if (!adminCtx) return;
 
     const { orderId } = req.params;
     if (!isValidOrderIdParam(orderId)) {
@@ -1238,23 +1238,15 @@ export function createApiApp(deps: ServerDependencies = {}) {
     }
 
     const targetStatus = normalizeOrderStatus(raw.status);
-    const adminDb = deps.adminDb || getDefaultAdminDb();
 
     try {
-      const found = await loadOrderDocument(adminDb, orderId);
-      if (!found) {
+      const brief = await adminCtx.adapter.getBriefById(orderId);
+      if (!brief) {
         res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
         return;
       }
 
-      const existingData = found.data;
-      const isBrief = found.collectionName === 'briefs';
-      const currentStatus = normalizeOrderStatus(existingData.status);
-      const currentPaymentStatus = (typeof existingData.paymentStatus === 'string'
-        ? existingData.paymentStatus
-        : 'Unquoted') as PaymentStatus;
-
-      const check = validateStatusTransition(currentStatus, targetStatus, currentPaymentStatus);
+      const check = validateStatusTransition(brief.status, targetStatus, brief.paymentStatus);
       if (check.valid === false) {
         res.status(400).json({ success: false, error: check.error });
         return;
@@ -1263,39 +1255,28 @@ export function createApiApp(deps: ServerDependencies = {}) {
       const now = new Date().toISOString();
       const note = typeof raw.note === 'string' ? raw.note.trim().slice(0, 2000) : undefined;
       const updatedHistory = appendActivityEvent(
-        existingData.activityHistory as ActivityLogEntry[] | undefined,
+        brief.briefData.activityHistory as ActivityLogEntry[] | undefined,
         {
           action: `Status Changed to ${targetStatus}`,
-          details: isBrief
-            ? `Order moved from ${currentStatus} to ${targetStatus}.`
-            : `Order moved from ${currentStatus} to ${targetStatus}.${note ? ` Note: ${note}` : ''}`,
+          details: `Order moved from ${brief.status} to ${targetStatus}.`,
           actorRole: 'admin',
-          actorEmail: admin.email,
+          actorEmail: adminCtx.claims.email,
           timestamp: now,
         }
       );
 
-      const updatePayload: Record<string, unknown> = {
-        status: targetStatus,
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
-        updatedAt: now,
-        lastSyncedBy: 'admin_panel',
-      };
-      if (!isBrief && note !== undefined) {
-        updatePayload.internalAdminNotes = note;
-      }
-
-      await found.ref.update(updatePayload);
-
-      if (isBrief && note !== undefined) {
-        await mirrorPrivateAdminOrderFields(
-          adminDb,
-          orderId,
-          existingData,
-          { internalAdminNotes: note, status: targetStatus },
-          now
-        );
-      }
+      await adminCtx.adapter.updateBrief(orderId, {
+        columns: {
+          status: targetStatus,
+          ...(note !== undefined ? { admin_notes: note } : {}),
+        },
+        briefDataPatch: {
+          status: targetStatus,
+          activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
+          updatedAt: now,
+          lastSyncedBy: 'admin_panel',
+        },
+      });
 
       res.status(200).json({
         success: true,
@@ -1308,7 +1289,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
         res.status(503).json({
           success: false,
           code: 'SERVER_IAM_NOT_CONFIGURED',
-          error: 'Server runtime lacks Cloud Datastore IAM permissions for status transition.',
+          error: 'Server runtime lacks Supabase service permissions for status transition.',
         });
         return;
       }
@@ -1321,8 +1302,8 @@ export function createApiApp(deps: ServerDependencies = {}) {
 
   // Privileged client/admin acceptance endpoint (unlocks final delivery & marks Completed)
   app.post(['/api/orders/:orderId/accept', '/api/briefs/:orderId/accept'], async (req, res) => {
-    const claims = await verifyBearerTokenClaims(req, res, deps);
-    if (!claims) return;
+    const verified = await verifyBearerTokenClaims(req, res, deps);
+    if (!verified) return;
 
     const { orderId } = req.params;
     if (!isValidOrderIdParam(orderId)) {
@@ -1330,17 +1311,17 @@ export function createApiApp(deps: ServerDependencies = {}) {
       return;
     }
 
-    const adminDb = deps.adminDb || getDefaultAdminDb();
+    const adapter = deps.dataAdapter || createDefaultSupabaseDataAdapter(verified.bearerToken);
+
     try {
-      const callerIsAdmin = await isAuthorizedAdmin(claims, deps);
-      const found = await loadOrderDocument(adminDb, orderId);
-      if (!found) {
+      const callerIsAdmin = await isAuthorizedAdmin(verified.claims, adapter, deps);
+      const brief = await adapter.getBriefById(orderId);
+      if (!brief) {
         res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
         return;
       }
 
-      const existingData = found.data;
-      if (!callerIsAdmin && !isCallerOrderOwner(claims, existingData)) {
+      if (!callerIsAdmin && !isCallerOrderOwner(verified.claims, brief)) {
         res.status(403).json({
           success: false,
           error: 'Forbidden: you do not have access to accept this order.',
@@ -1348,12 +1329,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
         return;
       }
 
-      const currentStatus = normalizeOrderStatus(existingData.status);
-      const hasAcceptedAt =
-        typeof existingData.acceptedAt === 'string'
-          ? existingData.acceptedAt.trim() !== ''
-          : Boolean(existingData.acceptedAt);
-      if (currentStatus === 'Completed' || hasAcceptedAt) {
+      if (brief.status === 'Completed' || Boolean(brief.acceptedAt)) {
         res.status(409).json({
           success: false,
           error: 'This order has already been accepted and completed.',
@@ -1361,10 +1337,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
         return;
       }
 
-      const currentPaymentStatus = (typeof existingData.paymentStatus === 'string'
-        ? existingData.paymentStatus
-        : 'Unquoted') as PaymentStatus;
-      if (!isPaymentCleared(currentPaymentStatus)) {
+      if (!isPaymentCleared(brief.paymentStatus)) {
         res.status(403).json({
           success: false,
           error: 'Payment must be Paid or Waived before accepting final delivery.',
@@ -1372,7 +1345,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
         return;
       }
 
-      if (currentStatus !== 'Delivered' && currentStatus !== 'In Revision') {
+      if (brief.status !== 'Delivered' && brief.status !== 'In Revision') {
         res.status(400).json({
           success: false,
           error: 'Order must be Delivered before accepting final deliverables.',
@@ -1384,13 +1357,9 @@ export function createApiApp(deps: ServerDependencies = {}) {
       const cleanFeedback =
         typeof raw.feedback === 'string' ? raw.feedback.trim().slice(0, 1000) : '';
       const now = new Date().toISOString();
-      const isBrief = found.collectionName === 'briefs';
-      const orderNumber = String(existingData.orderNumber || existingData.briefNumber || orderId);
-      const clientName = String(existingData.clientName || existingData.name || 'Client');
-      const designName = String(existingData.designName || existingData.artworkTitle || 'Artwork');
 
       const updatedHistory = appendActivityEvent(
-        existingData.activityHistory as ActivityLogEntry[] | undefined,
+        brief.briefData.activityHistory as ActivityLogEntry[] | undefined,
         {
           eventKey: `delivery_accepted_${orderId}_${now}`,
           action: 'Delivery Accepted by Client',
@@ -1398,81 +1367,37 @@ export function createApiApp(deps: ServerDependencies = {}) {
             ? `Client accepted final artwork deliverables: "${cleanFeedback}". Final unwatermarked downloads unlocked.`
             : 'Client accepted final artwork deliverables. Final unwatermarked downloads unlocked.',
           actorRole: 'client',
-          actorEmail: claims.email,
+          actorEmail: verified.claims.email,
           timestamp: now,
         }
       );
 
-      const updatePayload: Record<string, unknown> = {
+      const briefDataPatch: Record<string, unknown> = {
         status: 'Completed',
         acceptedAt: now,
         downloadUnlocked: true,
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: callerIsAdmin ? 'admin_panel' : 'client_action',
       };
-
       if (cleanFeedback) {
-        updatePayload.clientAcceptanceNotes = cleanFeedback;
+        briefDataPatch.clientAcceptanceNotes = cleanFeedback;
       }
 
-      if (isBrief) {
-        const privateSnap = await adminDb.collection('orders').doc(orderId).get();
-        const privateData =
-          privateSnap.exists ? ((privateSnap.data?.() || {}) as Record<string, unknown>) : null;
-        const privateDeliverables =
-          privateData && Array.isArray(privateData.deliverables)
-            ? (privateData.deliverables as DeliverableFile[])
-            : Array.isArray(existingData.deliverables)
-            ? (existingData.deliverables as DeliverableFile[])
-            : [];
-        if (privateDeliverables.length > 0) {
-          updatePayload.deliverableSummaries = buildDeliverableSummaries(privateDeliverables);
-          updatePayload.deliverables = stripDeliverablesForClient(privateDeliverables);
-        }
-        const unlockedUrls =
-          privateData && Array.isArray(privateData.finalPrintReadyUrls)
-            ? privateData.finalPrintReadyUrls
-            : Array.isArray(existingData.finalPrintReadyUrls)
-            ? existingData.finalPrintReadyUrls
-            : undefined;
-        if (unlockedUrls) {
-          updatePayload.finalPrintReadyUrls = unlockedUrls;
-        }
-        const unlockedFinalUrl =
-          privateData && typeof privateData.finalFilesUrl === 'string' && privateData.finalFilesUrl
-            ? privateData.finalFilesUrl
-            : typeof existingData.finalFilesUrl === 'string' && existingData.finalFilesUrl
-            ? existingData.finalFilesUrl
-            : undefined;
-        if (unlockedFinalUrl) {
-          updatePayload.finalFilesUrl = unlockedFinalUrl;
-        }
-      }
+      await adapter.updateBrief(orderId, {
+        columns: {
+          status: 'Completed',
+          accepted_at: now,
+          accepted_by: verified.claims.uid,
+        },
+        briefDataPatch,
+      });
 
-      await found.ref.update(updatePayload);
-
-      if (isBrief) {
-        await mirrorPrivateAdminOrderFields(
-          adminDb,
-          orderId,
-          existingData,
-          {
-            status: 'Completed',
-            acceptedAt: now,
-            ...(cleanFeedback ? { clientAcceptanceNotes: cleanFeedback } : {}),
-          },
-          now
-        );
-      }
-
-      await writeServerAdminNotification(adminDb, {
-        docId: `order_completed_${orderId}_accepted`,
+      await adapter.createNotification({
         type: 'order_completed',
-        title: `Delivery Accepted: ${orderNumber}`,
-        message: `${clientName} accepted final deliverables for "${designName}". Order completed & print-ready downloads unlocked!`,
-        orderId,
-        orderNumber,
+        title: `Delivery Accepted: ${brief.orderNumber}`,
+        body: `${brief.clientName} accepted final deliverables for "${brief.designName}". Order completed & print-ready downloads unlocked!`,
+        briefId: orderId,
       });
 
       res.status(200).json({
@@ -1487,7 +1412,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
         res.status(503).json({
           success: false,
           code: 'SERVER_IAM_NOT_CONFIGURED',
-          error: 'Server runtime lacks Cloud Datastore IAM permissions for delivery acceptance.',
+          error: 'Server runtime lacks Supabase service permissions for delivery acceptance.',
         });
         return;
       }
@@ -1502,8 +1427,8 @@ export function createApiApp(deps: ServerDependencies = {}) {
   app.post(
     ['/api/orders/:orderId/request-revision', '/api/briefs/:orderId/request-revision'],
     async (req, res) => {
-      const claims = await verifyBearerTokenClaims(req, res, deps);
-      if (!claims) return;
+      const verified = await verifyBearerTokenClaims(req, res, deps);
+      if (!verified) return;
 
       const { orderId } = req.params;
       if (!isValidOrderIdParam(orderId)) {
@@ -1511,17 +1436,17 @@ export function createApiApp(deps: ServerDependencies = {}) {
         return;
       }
 
-      const adminDb = deps.adminDb || getDefaultAdminDb();
+      const adapter = deps.dataAdapter || createDefaultSupabaseDataAdapter(verified.bearerToken);
+
       try {
-        const callerIsAdmin = await isAuthorizedAdmin(claims, deps);
-        const found = await loadOrderDocument(adminDb, orderId);
-        if (!found) {
+        const callerIsAdmin = await isAuthorizedAdmin(verified.claims, adapter, deps);
+        const brief = await adapter.getBriefById(orderId);
+        if (!brief) {
           res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
           return;
         }
 
-        const existingData = found.data;
-        if (!callerIsAdmin && !isCallerOrderOwner(claims, existingData)) {
+        if (!callerIsAdmin && !isCallerOrderOwner(verified.claims, brief)) {
           res.status(403).json({
             success: false,
             error: 'Forbidden: you do not have access to request a revision on this order.',
@@ -1530,20 +1455,15 @@ export function createApiApp(deps: ServerDependencies = {}) {
         }
 
         const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-        const currentStatus = normalizeOrderStatus(existingData.status);
-        const existingRevisions = Array.isArray(existingData.revisionHistory)
-          ? (existingData.revisionHistory as RevisionHistoryEntry[])
+        const existingRevisions = Array.isArray(brief.briefData.revisionHistory)
+          ? (brief.briefData.revisionHistory as RevisionHistoryEntry[])
           : [];
-        const numberOfRevisions =
-          typeof existingData.numberOfRevisions === 'number'
-            ? existingData.numberOfRevisions
-            : undefined;
 
         const check = validateRevisionRequestInput({
           feedback: typeof raw.feedback === 'string' ? raw.feedback : '',
-          numberOfRevisions,
+          numberOfRevisions: brief.numberOfRevisions ?? undefined,
           revisionHistory: existingRevisions,
-          orderStatus: currentStatus,
+          orderStatus: brief.status,
         });
         if (check.valid === false) {
           res.status(400).json({ success: false, error: check.error });
@@ -1551,55 +1471,52 @@ export function createApiApp(deps: ServerDependencies = {}) {
         }
 
         const now = new Date().toISOString();
-        const isBrief = found.collectionName === 'briefs';
         const roundNumber = existingRevisions.length + 1;
-        const orderNumber = String(existingData.orderNumber || existingData.briefNumber || orderId);
-        const clientName = String(existingData.clientName || existingData.name || 'Client');
         const newEntry: RevisionHistoryEntry = {
           id: `rev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           round: roundNumber,
           feedback: check.feedback,
           requestedAt: now,
-          requestedBy: claims.email || 'Client',
+          requestedBy: verified.claims.email || 'Client',
           status: 'open',
         };
 
         const nextRevisionHistory = [...existingRevisions, newEntry];
         const updatedHistory = appendActivityEvent(
-          existingData.activityHistory as ActivityLogEntry[] | undefined,
+          brief.briefData.activityHistory as ActivityLogEntry[] | undefined,
           {
             eventKey: `revision_requested_${orderId}_r${roundNumber}`,
             action: `Revision Round #${roundNumber} Requested`,
             details: `Client requested artwork changes: "${check.feedback.slice(0, 200)}"`,
             actorRole: 'client',
-            actorEmail: claims.email,
+            actorEmail: verified.claims.email,
             timestamp: now,
           }
         );
 
-        const updatePayload: Record<string, unknown> = {
-          status: 'In Revision',
-          revisionNotes: check.feedback,
-          revisionRequestedAt: now,
-          revisionHistory: nextRevisionHistory,
-          downloadUnlocked: false,
-          ...(isBrief ? { deliverables: [], finalPrintReadyUrls: [] } : {}),
-          activityHistory: isBrief
-            ? sanitizeActivityHistoryForClient(updatedHistory)
-            : updatedHistory,
-          updatedAt: now,
-          lastSyncedBy: callerIsAdmin ? 'admin_panel' : 'client_action',
-        };
+        await adapter.updateBrief(orderId, {
+          columns: {
+            status: 'In Revision',
+            revision_note: check.feedback,
+            revisions_used: roundNumber,
+          },
+          briefDataPatch: {
+            status: 'In Revision',
+            revisionNotes: check.feedback,
+            revisionRequestedAt: now,
+            revisionHistory: nextRevisionHistory,
+            downloadUnlocked: false,
+            activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
+            updatedAt: now,
+            lastSyncedBy: callerIsAdmin ? 'admin_panel' : 'client_action',
+          },
+        });
 
-        await found.ref.update(updatePayload);
-
-        await writeServerAdminNotification(adminDb, {
-          docId: `revision_requested_${orderId}_r${roundNumber}`,
+        await adapter.createNotification({
           type: 'revision_requested',
-          title: `Revision Requested: ${orderNumber}`,
-          message: `${clientName} requested round #${roundNumber}: "${check.feedback.slice(0, 80)}"`,
-          orderId,
-          orderNumber,
+          title: `Revision Requested: ${brief.orderNumber}`,
+          body: `${brief.clientName} requested round #${roundNumber}: "${check.feedback.slice(0, 80)}"`,
+          briefId: orderId,
         });
 
         res.status(200).json({
@@ -1614,7 +1531,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
           res.status(503).json({
             success: false,
             code: 'SERVER_IAM_NOT_CONFIGURED',
-            error: 'Server runtime lacks Cloud Datastore IAM permissions for revision request.',
+            error: 'Server runtime lacks Supabase service permissions for revision request.',
           });
           return;
         }
@@ -1633,8 +1550,8 @@ export function createApiApp(deps: ServerDependencies = {}) {
       '/api/briefs/:orderId/deliverables/:deliverableId/download',
     ],
     async (req, res) => {
-      const claims = await verifyBearerTokenClaims(req, res, deps);
-      if (!claims) return;
+      const verified = await verifyBearerTokenClaims(req, res, deps);
+      if (!verified) return;
 
       const { orderId, deliverableId } = req.params;
       if (!isValidOrderIdParam(orderId) || !isValidOrderIdParam(deliverableId)) {
@@ -1642,151 +1559,126 @@ export function createApiApp(deps: ServerDependencies = {}) {
         return;
       }
 
-      const adminDb = deps.adminDb || getDefaultAdminDb();
+      const adapter = deps.dataAdapter || createDefaultSupabaseDataAdapter(verified.bearerToken);
+
       try {
-        const callerIsAdmin = await isAuthorizedAdmin(claims, deps);
-        const found = await loadOrderDocument(adminDb, orderId);
-        if (!found) {
+        const callerIsAdmin = await isAuthorizedAdmin(verified.claims, adapter, deps);
+        const brief = await adapter.getBriefById(orderId);
+        if (!brief) {
           res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
           return;
         }
 
-        const orderData = found.data;
-        const clientEmail =
-          typeof orderData.clientEmail === 'string'
-            ? orderData.clientEmail.trim().toLowerCase()
-            : typeof orderData.email === 'string'
-            ? orderData.email.trim().toLowerCase()
-            : '';
-        const clientUid = typeof orderData.clientUid === 'string' ? orderData.clientUid.trim() : '';
-        const callerIsOwner =
-          Boolean(claims.email && clientEmail && claims.email === clientEmail) ||
-          Boolean(claims.uid && clientUid && claims.uid === clientUid);
-
-      if (!callerIsAdmin && !callerIsOwner) {
-        res.status(403).json({
-          success: false,
-          error: 'Forbidden: you do not have access to this order.',
-        });
-        return;
-      }
-
-      const paymentCleared = isPaymentCleared(
-        typeof orderData.paymentStatus === 'string' ? orderData.paymentStatus : ''
-      );
-      const orderStatus = normalizeOrderStatus(orderData.status);
-      const hasAcceptedAt =
-        typeof orderData.acceptedAt === 'string'
-          ? orderData.acceptedAt.trim() !== ''
-          : Boolean(orderData.acceptedAt);
-      const unlocked = paymentCleared && (orderStatus === 'Completed' || hasAcceptedAt);
-
-      if (!unlocked) {
-        res.status(403).json({
-          success: false,
-          code: 'DOWNLOAD_LOCKED',
-          error:
-            'Final unwatermarked deliverable downloads remain locked until payment is verified AND the client accepts final delivery.',
-        });
-        return;
-      }
-
-      const deliverables = Array.isArray(orderData.deliverables)
-        ? (orderData.deliverables as Array<Record<string, unknown>>)
-        : [];
-      let target = deliverables.find((item) => item && item.id === deliverableId);
-
-      if ((!target || !target.storagePath) && found.collectionName === 'briefs') {
-        const privateSnap = await adminDb.collection('orders').doc(orderId).get();
-        if (privateSnap.exists) {
-          const privateData = (privateSnap.data?.() || {}) as Record<string, unknown>;
-          const privateDeliverables = Array.isArray(privateData.deliverables)
-            ? (privateData.deliverables as Array<Record<string, unknown>>)
-            : [];
-          const privateTarget = privateDeliverables.find(
-            (item) => item && item.id === deliverableId
-          );
-          if (privateTarget) {
-            target = privateTarget;
-          }
-        }
-      }
-
-      if (!target) {
-        res.status(404).json({ success: false, error: `Deliverable ${deliverableId} not found.` });
-        return;
-      }
-
-      const storagePath = typeof target.storagePath === 'string' ? target.storagePath.trim() : '';
-      const fallbackUrl = typeof target.url === 'string' ? target.url.trim() : '';
-      const fileName = typeof target.name === 'string' ? target.name : 'deliverable';
-      const belongsToOrderStorage =
-        storagePath.startsWith(`orders/${orderId}/`) ||
-        storagePath.startsWith(`briefs/${orderId}/`);
-
-      if (isValidOrderStoragePath(storagePath) && belongsToOrderStorage) {
-        try {
-          const signFn = deps.getSignedDownloadUrl || resolveDefaultSignedDownloadUrl;
-          const signedUrl = await signFn(storagePath);
-          res.status(200).json({
-            success: true,
-            orderId,
-            deliverableId,
-            fileName,
-            downloadUrl: signedUrl,
-            accessMethod: 'signed_url',
-            expiresInSeconds: 300,
+        const callerIsOwner = isCallerOrderOwner(verified.claims, brief);
+        if (!callerIsAdmin && !callerIsOwner) {
+          res.status(403).json({
+            success: false,
+            error: 'Forbidden: you do not have access to this order.',
           });
           return;
-        } catch (signErr) {
-          if (!isSafeExternalUrl(fallbackUrl)) {
-            if (isIamOrCredentialsError(signErr)) {
-              res.status(503).json({
-                success: false,
-                code: 'SERVER_IAM_NOT_CONFIGURED',
-                error:
-                  'Server runtime requires roles/iam.serviceAccountTokenCreator to mint signed Storage download URLs.',
+        }
+
+        const paymentCleared = isPaymentCleared(brief.paymentStatus);
+        const unlocked =
+          paymentCleared && (brief.status === 'Completed' || Boolean(brief.acceptedAt));
+
+        if (!unlocked) {
+          res.status(403).json({
+            success: false,
+            code: 'DOWNLOAD_LOCKED',
+            error:
+              'Final unwatermarked deliverable downloads remain locked until payment is verified AND the client accepts final delivery.',
+          });
+          return;
+        }
+
+        const deliverables = Array.isArray(brief.briefData.deliverables)
+          ? (brief.briefData.deliverables as Array<Record<string, unknown>>)
+          : [];
+        const target = deliverables.find((item) => item && item.id === deliverableId);
+
+        if (!target) {
+          res.status(404).json({ success: false, error: `Deliverable ${deliverableId} not found.` });
+          return;
+        }
+
+        const storagePath = typeof target.storagePath === 'string' ? target.storagePath.trim() : '';
+        const fallbackUrl = typeof target.url === 'string' ? target.url.trim() : '';
+        const fileName = typeof target.name === 'string' ? target.name : 'deliverable';
+        const belongsToOrderStorage =
+          storagePath.startsWith(`orders/${orderId}/`) ||
+          storagePath.startsWith(`briefs/${orderId}/`) ||
+          storagePath.startsWith(`${orderId}/`);
+
+        if (isValidOrderStoragePath(storagePath) && belongsToOrderStorage) {
+          const signFn =
+            deps.getSignedDownloadUrl ||
+            (adapter.getSignedDownloadUrl
+              ? (p: string) => adapter.getSignedDownloadUrl!(p, STORAGE_BUCKET_DELIVERABLES)
+              : undefined);
+          if (signFn) {
+            try {
+              const signedUrl = await signFn(storagePath);
+              res.status(200).json({
+                success: true,
+                orderId,
+                deliverableId,
+                fileName,
+                downloadUrl: signedUrl,
+                accessMethod: 'signed_url',
+                expiresInSeconds: 300,
               });
               return;
+            } catch (signErr) {
+              if (!isSafeExternalUrl(fallbackUrl)) {
+                if (isIamOrCredentialsError(signErr)) {
+                  res.status(503).json({
+                    success: false,
+                    code: 'SERVER_IAM_NOT_CONFIGURED',
+                    error: 'Server runtime lacks Supabase Storage permissions to mint signed URLs.',
+                  });
+                  return;
+                }
+                throw signErr;
+              }
             }
-            throw signErr;
           }
         }
-      }
 
-      if (!isSafeExternalUrl(fallbackUrl)) {
-        res.status(404).json({ success: false, error: 'No valid download location available.' });
-        return;
-      }
+        if (!isSafeExternalUrl(fallbackUrl)) {
+          res.status(404).json({ success: false, error: 'No valid download location available.' });
+          return;
+        }
 
-      res.status(200).json({
-        success: true,
-        orderId,
-        deliverableId,
-        fileName,
-        downloadUrl: fallbackUrl,
-        accessMethod: 'direct_https',
-      });
-    } catch (err) {
-      if (isIamOrCredentialsError(err)) {
-        res.status(503).json({
-          success: false,
-          code: 'SERVER_IAM_NOT_CONFIGURED',
-          error: 'Server runtime lacks Cloud Datastore IAM permissions for deliverable verification.',
+        res.status(200).json({
+          success: true,
+          orderId,
+          deliverableId,
+          fileName,
+          downloadUrl: fallbackUrl,
+          accessMethod: 'direct_https',
         });
-        return;
+      } catch (err) {
+        if (isIamOrCredentialsError(err)) {
+          res.status(503).json({
+            success: false,
+            code: 'SERVER_IAM_NOT_CONFIGURED',
+            error: 'Server runtime lacks Supabase service permissions for deliverable verification.',
+          });
+          return;
+        }
+        res.status(500).json({
+          success: false,
+          error: err instanceof Error ? err.message : 'Failed to authorize deliverable download.',
+        });
       }
-      res.status(500).json({
-        success: false,
-        error: err instanceof Error ? err.message : 'Failed to authorize deliverable download.',
-      });
     }
-  });
+  );
 
   // Protected brief invitation email dispatch endpoint (requires authorized studio admin and real email provider)
   app.post('/api/briefs/send-invitation', async (req, res) => {
-    const admin = await verifyBearerAdminToken(req, res, deps);
-    if (!admin) return;
+    const adminCtx = await verifyBearerAdminToken(req, res, deps);
+    if (!adminCtx) return;
 
     const validation = validateInvitationPayload(req.body);
     if (validation.valid === false) {
@@ -1823,8 +1715,8 @@ export function createApiApp(deps: ServerDependencies = {}) {
 
   // Protected order status update notification endpoint (EmailJS primary, SendGrid fallback)
   app.post('/api/orders/notify-status', async (req, res) => {
-    const admin = await verifyBearerAdminToken(req, res, deps);
-    if (!admin) return;
+    const adminCtx = await verifyBearerAdminToken(req, res, deps);
+    if (!adminCtx) return;
 
     const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const orderId = typeof raw.orderId === 'string' ? raw.orderId.trim().slice(0, 128) : '';
@@ -1947,7 +1839,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
     if (req.originalUrl.startsWith('/api')) {
       const status =
         typeof (err as { status?: unknown })?.status === 'number'
-          ? ((err as { status: number }).status)
+          ? (err as { status: number }).status
           : 500;
       res.status(status).json({
         success: false,

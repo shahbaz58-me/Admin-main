@@ -1,8 +1,12 @@
 import { requireSupabase } from './supabase';
+import { sanitizeFileName } from './validation';
 
 export const STORAGE_BUCKET_BRIEF_REFERENCES = 'brief-references';
 export const STORAGE_BUCKET_DELIVERABLES = 'deliverables';
 export const STORAGE_BUCKET_PAYMENT_PROOFS = 'payment-proofs';
+
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const DEFAULT_LONG_SIGNED_URL_SECONDS = 60 * 60 * 24 * 7;
 
 /** Uploads files into private Supabase Storage buckets matching client website exact bucket names. */
 export async function uploadPrivateFile(
@@ -42,3 +46,46 @@ export async function removePrivateFile(bucket: string, path: string) {
   const { error } = await client.storage.from(bucket).remove([path]);
   if (error) throw error;
 }
+
+export async function uploadOrderStorageFile(
+  orderId: string,
+  folder: 'deliverables' | 'proofs',
+  file: File,
+  onProgress?: (percent: number) => void,
+  bucket: string = STORAGE_BUCKET_DELIVERABLES
+): Promise<{ url: string; storagePath: string; sizeBytes: number; bucket: string }> {
+  if (file.size > MAX_UPLOAD_BYTES) {
+    throw new Error(`File "${file.name}" exceeds the 50 MB size limit.`);
+  }
+
+  const safeName = sanitizeFileName(file.name);
+  const storagePath = `briefs/${orderId}/${folder}/${Date.now()}_${Math.random()
+    .toString(36)
+    .slice(2, 8)}_${safeName}`;
+
+  onProgress?.(20);
+  await uploadPrivateFile(bucket, storagePath, file);
+  onProgress?.(80);
+  const signedUrl = await createPrivateDownloadUrl(
+    bucket,
+    storagePath,
+    DEFAULT_LONG_SIGNED_URL_SECONDS
+  );
+  onProgress?.(100);
+
+  return {
+    url: signedUrl,
+    storagePath,
+    sizeBytes: file.size,
+    bucket,
+  };
+}
+
+export async function getAuthorizedOrderFileUrl(
+  storagePath: string,
+  bucket: string = STORAGE_BUCKET_DELIVERABLES,
+  expiresIn = 300
+): Promise<string> {
+  return createPrivateDownloadUrl(bucket, storagePath, expiresIn);
+}
+

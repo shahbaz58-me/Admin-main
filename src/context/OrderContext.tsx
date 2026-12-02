@@ -1,21 +1,11 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { requireSupabase, supabase } from '../lib/supabase';
+import type { Json, TablesUpdate } from '../lib/supabase.types';
 import {
-  collection,
-  onSnapshot,
-  doc,
-  updateDoc,
-  deleteDoc,
-  setDoc,
-  deleteField,
-} from 'firebase/firestore';
-import {
-  auth,
-  db,
-  handleFirestoreError,
-  OperationType,
-  uploadOrderFile,
-  deleteOrderStorageFile,
-} from '../lib/firebase';
+  STORAGE_BUCKET_DELIVERABLES,
+  removePrivateFile,
+  uploadOrderStorageFile,
+} from '../lib/supabaseStorage';
 import {
   isClientEmailJsConfigured,
   sendOrderStatusEmailNotification,
@@ -41,7 +31,6 @@ import {
   isValidHttpsUrl,
   isValidOrderStoragePath,
   normalizeCurrency,
-  normalizeOrderStatus,
   resolveOpenRevisions,
   validateBriefSpecsInput,
   validateDeliverableUpload,
@@ -56,15 +45,13 @@ import {
   validateReviewNote,
   validateStatusTransition,
 } from '../lib/validation';
-import { buildNewBriefFirestorePayload, mapFirestoreDocToOrder } from '../lib/orderMapper';
+import { buildNewBriefSupabasePayload } from '../lib/orderMapper';
 import {
-  isSupabaseOrdersEnabled,
   mapSupabaseBriefRowsToOrders,
   subscribeSupabaseOrderList,
 } from '../lib/supabaseOrderList';
 import { adminListBriefs, adminSetBriefStatus } from '../lib/supabaseWorkflow';
-import { parseApiResponse } from '../lib/apiHelper';
-import { buildDeliverableSummaries, sanitizeActivityHistoryForClient } from '../../functions/src/syncMappers';
+import { buildDeliverableSummaries, sanitizeActivityHistoryForClient } from '../lib/syncMappers';
 import { useAuth } from './AuthContext';
 import { useNotifications } from './NotificationContext';
 
@@ -177,12 +164,18 @@ type ApiCallOutcome =
   | { handled: true; data: Record<string, unknown> }
   | { handled: false; reason: 'iam_unavailable' | 'network' };
 
+async function getSupabaseAccessToken(): Promise<string | null> {
+  if (!supabase) return null;
+  const { data } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+  return data.session?.access_token ?? null;
+}
+
 async function callPrivilegedOrderApi(
   endpoint: string,
   body: Record<string, unknown>
 ): Promise<ApiCallOutcome> {
-  const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-  if (!idToken) {
+  const accessToken = await getSupabaseAccessToken();
+  if (!accessToken) {
     return { handled: false, reason: 'network' };
   }
 
@@ -191,7 +184,7 @@ async function callPrivilegedOrderApi(
     response = await fetch(endpoint, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${idToken}`,
+        Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
@@ -284,95 +277,23 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
 
+    if (!supabase) {
+      setOrders([]);
+      setLoading(false);
+      setSyncError('Supabase client is not configured.');
+      return;
+    }
+
     setLoading(true);
     setSyncError(null);
 
-    if (isSupabaseOrdersEnabled()) {
-      const unsubscribeSupabase = subscribeSupabaseOrderList({
-        onOrders: (mappedOrders, nextCollectionMap) => {
-          docCollectionMapRef.current = nextCollectionMap;
-          setOrders(mappedOrders);
-          setLoading(false);
-          setSyncError(null);
-        },
-        onError: (message) => {
-          setLoading(false);
-          setSyncError(message);
-        },
-      });
-
-      return () => {
-        docCollectionMapRef.current.clear();
-        unsubscribeSupabase();
-      };
-    }
-
-    const briefsPath = 'briefs';
-    const briefsRef = collection(db, briefsPath);
-    const legacyOrdersRef = collection(db, 'orders');
-
-    let briefsMap = new Map<string, Order>();
-    let legacyOrdersMap = new Map<string, Order>();
-
-    const updateCombinedOrders = () => {
-      const mergedMap = new Map<string, Order>();
-      const nextCollectionMap = new Map<string, 'orders' | 'briefs'>();
-
-      // Legacy /orders loaded first for backward compatibility
-      legacyOrdersMap.forEach((ord, id) => {
-        mergedMap.set(id, ord);
-        nextCollectionMap.set(id, 'orders');
-      });
-      // Canonical shared /briefs collection takes priority, while preserving private admin-only fields stored on /orders
-      briefsMap.forEach((brf, id) => {
-        const privateAdminOrder = legacyOrdersMap.get(id);
-        const mergedBrief: Order = privateAdminOrder
-          ? {
-              ...brf,
-              internalAdminNotes: privateAdminOrder.internalAdminNotes || brf.internalAdminNotes,
-              paymentVerifiedBy: privateAdminOrder.paymentVerifiedBy || brf.paymentVerifiedBy,
-              paymentReference: privateAdminOrder.paymentReference || brf.paymentReference,
-              watermarkedProofStoragePath:
-                privateAdminOrder.watermarkedProofStoragePath || brf.watermarkedProofStoragePath,
-              deliverables:
-                brf.deliverables && brf.deliverables.length > 0
-                  ? brf.deliverables
-                  : privateAdminOrder.deliverables || [],
-              finalPrintReadyUrls:
-                brf.finalPrintReadyUrls && brf.finalPrintReadyUrls.length > 0
-                  ? brf.finalPrintReadyUrls
-                  : privateAdminOrder.finalPrintReadyUrls || [],
-              finalFilesUrl: brf.finalFilesUrl || privateAdminOrder.finalFilesUrl,
-            }
-          : brf;
-        mergedMap.set(id, mergedBrief);
-        nextCollectionMap.set(id, 'briefs');
-      });
-
-      docCollectionMapRef.current = nextCollectionMap;
-
-      const combined = Array.from(mergedMap.values());
-      combined.sort(
-        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-      );
-      setOrders(combined);
-      setLoading(false);
-      setSyncError(null);
-    };
-
-    const unsubBriefs = onSnapshot(
-      briefsRef,
-      (snapshot) => {
-        briefsMap = new Map();
-        snapshot.forEach((docSnap) => {
-          briefsMap.set(docSnap.id, mapFirestoreDocToOrder(docSnap));
-        });
-
+    const unsubscribeSupabase = subscribeSupabaseOrderList({
+      onOrders: (mappedOrders, nextCollectionMap) => {
         if (!hasInitializedOrdersRef.current) {
           hasInitializedOrdersRef.current = true;
           previousOrderStatesRef.current.clear();
-          briefsMap.forEach((ord, id) => {
-            previousOrderStatesRef.current.set(id, {
+          mappedOrders.forEach((ord) => {
+            previousOrderStatesRef.current.set(ord.id, {
               status: ord.status,
               revisionCount: ord.revisionHistory?.length || 0,
               acceptedAt: ord.acceptedAt,
@@ -380,14 +301,9 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             });
           });
         } else {
-          snapshot.docChanges().forEach((change) => {
-            const ord = briefsMap.get(change.doc.id);
-            if (!ord) return;
+          mappedOrders.forEach((ord) => {
             const prev = previousOrderStatesRef.current.get(ord.id);
-            const rawData = change.doc.data() as Record<string, unknown>;
-            const actorSource = typeof rawData.lastSyncedBy === 'string' ? rawData.lastSyncedBy : '';
-
-            if (change.type === 'added' && !prev && actorSource !== 'admin_panel') {
+            if (!prev) {
               createNotificationRef
                 .current(
                   'new_brief',
@@ -398,63 +314,63 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                   'brief_submitted'
                 )
                 .catch(() => {});
-            } else if (change.type === 'modified' && actorSource !== 'admin_panel') {
-              if (
-                ord.clientPaymentConfirmedAt &&
-                ord.clientPaymentConfirmedAt !== prev?.clientPaymentConfirmedAt
-              ) {
-                createNotificationRef
-                  .current(
-                    'payment_made',
-                    `Payment confirmation submitted: ${ord.orderNumber}`,
-                    `${ord.clientName} marked payment completed for "${ord.designName}". Verify funds and mark Paid.`,
-                    ord.id,
-                    ord.orderNumber,
-                    `client_claim_${ord.clientPaymentConfirmedAt}`
-                  )
-                  .catch(() => {});
-              }
+              return;
+            }
 
-              const nextRevCount = ord.revisionHistory?.length || 0;
-              const prevRevCount = prev?.revisionCount ?? 0;
-              if (
-                (ord.status === 'In Revision' && prev?.status !== 'In Revision') ||
-                nextRevCount > prevRevCount
-              ) {
-                createNotificationRef
-                  .current(
-                    'revision_requested',
-                    `Revision Requested: ${ord.orderNumber}`,
-                    ord.revisionNotes
-                      ? `${ord.clientName}: "${ord.revisionNotes.slice(0, 80)}"`
-                      : `${ord.clientName} requested artwork revisions.`,
-                    ord.id,
-                    ord.orderNumber,
-                    `rev_req_r${Math.max(1, nextRevCount)}`
-                  )
-                  .catch(() => {});
-              } else if (
-                (ord.status === 'Completed' || Boolean(ord.acceptedAt)) &&
-                prev?.status !== 'Completed' &&
-                !prev?.acceptedAt
-              ) {
-                createNotificationRef
-                  .current(
-                    'order_completed',
-                    `Delivery Accepted: ${ord.orderNumber}`,
-                    `${ord.clientName} accepted final deliverables for "${ord.designName}".`,
-                    ord.id,
-                    ord.orderNumber,
-                    'accepted'
-                  )
-                  .catch(() => {});
-              }
+            if (
+              ord.clientPaymentConfirmedAt &&
+              ord.clientPaymentConfirmedAt !== prev.clientPaymentConfirmedAt
+            ) {
+              createNotificationRef
+                .current(
+                  'payment_made',
+                  `Payment confirmation submitted: ${ord.orderNumber}`,
+                  `${ord.clientName} marked payment completed for "${ord.designName}". Verify funds and mark Paid.`,
+                  ord.id,
+                  ord.orderNumber,
+                  `client_claim_${ord.clientPaymentConfirmedAt}`
+                )
+                .catch(() => {});
+            }
+
+            const nextRevCount = ord.revisionHistory?.length || 0;
+            if (
+              (ord.status === 'In Revision' && prev.status !== 'In Revision') ||
+              nextRevCount > prev.revisionCount
+            ) {
+              createNotificationRef
+                .current(
+                  'revision_requested',
+                  `Revision Requested: ${ord.orderNumber}`,
+                  ord.revisionNotes
+                    ? `${ord.clientName}: "${ord.revisionNotes.slice(0, 80)}"`
+                    : `${ord.clientName} requested artwork revisions.`,
+                  ord.id,
+                  ord.orderNumber,
+                  `rev_req_r${Math.max(1, nextRevCount)}`
+                )
+                .catch(() => {});
+            } else if (
+              (ord.status === 'Completed' || Boolean(ord.acceptedAt)) &&
+              prev.status !== 'Completed' &&
+              !prev.acceptedAt
+            ) {
+              createNotificationRef
+                .current(
+                  'order_completed',
+                  `Delivery Accepted: ${ord.orderNumber}`,
+                  `${ord.clientName} accepted final deliverables for "${ord.designName}".`,
+                  ord.id,
+                  ord.orderNumber,
+                  'accepted'
+                )
+                .catch(() => {});
             }
           });
 
           previousOrderStatesRef.current.clear();
-          briefsMap.forEach((ord, id) => {
-            previousOrderStatesRef.current.set(id, {
+          mappedOrders.forEach((ord) => {
+            previousOrderStatesRef.current.set(ord.id, {
               status: ord.status,
               revisionCount: ord.revisionHistory?.length || 0,
               acceptedAt: ord.acceptedAt,
@@ -463,39 +379,22 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           });
         }
 
-        updateCombinedOrders();
-      },
-      (error) => {
+        docCollectionMapRef.current = nextCollectionMap;
+        setOrders(mappedOrders);
         setLoading(false);
-        setSyncError(error instanceof Error ? error.message : 'Failed to sync briefs from Firestore.');
-        try {
-          handleFirestoreError(error, OperationType.LIST, briefsPath);
-        } catch {
-          // Logged via handleFirestoreError
-        }
-      }
-    );
-
-    const unsubLegacyOrders = onSnapshot(
-      legacyOrdersRef,
-      (snapshot) => {
-        legacyOrdersMap = new Map();
-        snapshot.forEach((docSnap) => {
-          legacyOrdersMap.set(docSnap.id, mapFirestoreDocToOrder(docSnap));
-        });
-        updateCombinedOrders();
+        setSyncError(null);
       },
-      () => {
-        // Silently ignore if /orders legacy collection has no docs or errors
-      }
-    );
+      onError: (message) => {
+        setLoading(false);
+        setSyncError(message);
+      },
+    });
 
     return () => {
       hasInitializedOrdersRef.current = false;
       previousOrderStatesRef.current.clear();
       docCollectionMapRef.current.clear();
-      unsubBriefs();
-      unsubLegacyOrders();
+      unsubscribeSupabase();
     };
   }, [authLoading, user, isAdmin]);
 
@@ -512,18 +411,10 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return docCollectionMapRef.current.get(orderId) || 'briefs';
   };
 
-  const getOrderDocRef = (orderId: string) => {
-    return doc(db, resolveOrderCollection(orderId), orderId);
-  };
-
   const getOrderOrThrow = (orderId: string): Order => {
     const found = orders.find((o) => o.id === orderId);
     if (!found) {
-      throw new Error(
-        `Order ${orderId} was not found in active ${
-          isSupabaseOrdersEnabled() ? 'Supabase' : 'Firestore'
-        } state.`
-      );
+      throw new Error(`Order ${orderId} was not found in active Supabase state.`);
     }
     return found;
   };
@@ -536,11 +427,60 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setSyncError(null);
   };
 
-  const assertFirebaseWriteMode = (actionLabel: string) => {
-    if (isSupabaseOrdersEnabled()) {
-      throw new Error(
-        `${actionLabel} is not yet migrated to Supabase in Phase 1 (order-list migration).`
-      );
+  const updateSupabaseBrief = async (
+    orderId: string,
+    opts: {
+      columns?: TablesUpdate<'briefs'>;
+      briefDataPatch?: Record<string, unknown>;
+      briefDataDeleteKeys?: string[];
+      skipRefresh?: boolean;
+    }
+  ) => {
+    const client = requireSupabase();
+    const { data: existingRow, error: fetchError } = await client
+      .from('briefs')
+      .select('brief_data')
+      .eq('id', orderId)
+      .single();
+
+    if (fetchError) {
+      throw new Error(fetchError.message);
+    }
+
+    const baseBriefData =
+      existingRow?.brief_data &&
+      typeof existingRow.brief_data === 'object' &&
+      !Array.isArray(existingRow.brief_data)
+        ? ({ ...(existingRow.brief_data as Record<string, unknown>) } as Record<string, unknown>)
+        : {};
+
+    if (opts.briefDataPatch) {
+      Object.assign(baseBriefData, opts.briefDataPatch);
+    }
+    if (opts.briefDataDeleteKeys) {
+      for (const key of opts.briefDataDeleteKeys) {
+        delete baseBriefData[key];
+      }
+    }
+
+    const now = new Date().toISOString();
+    const updatePayload: TablesUpdate<'briefs'> = {
+      ...(opts.columns || {}),
+      brief_data: baseBriefData as NonNullable<Json>,
+      updated_at: now,
+    };
+
+    const { error: updateError } = await client
+      .from('briefs')
+      .update(updatePayload)
+      .eq('id', orderId);
+
+    if (updateError) {
+      throw new Error(updateError.message);
+    }
+
+    if (!opts.skipRefresh) {
+      await refreshSupabaseOrders();
     }
   };
 
@@ -552,33 +492,37 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const stage = shouldSendStatusEmail(previousStatus, nextStatus);
     if (!stage) return;
 
-    const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+    const accessToken = await getSupabaseAccessToken();
     const result = await sendOrderStatusEmailNotification({
       order: orderSnapshot,
       previousStatus,
       nextStatus,
-      idToken,
+      idToken: accessToken,
     });
 
-    const targetRef = getOrderDocRef(orderSnapshot.id);
     if (result.sent) {
-      await updateDoc(targetRef, {
-        statusEmailHandledBy: 'admin_panel',
-        lastStatusEmailStage: result.stage,
-        lastStatusEmailProvider: result.provider,
-        lastStatusEmailSentAt: result.sentAt,
-        lastStatusEmailError: deleteField(),
+      await updateSupabaseBrief(orderSnapshot.id, {
+        briefDataPatch: {
+          statusEmailHandledBy: 'admin_panel',
+          lastStatusEmailStage: result.stage,
+          lastStatusEmailProvider: result.provider,
+          lastStatusEmailSentAt: result.sentAt,
+        },
+        briefDataDeleteKeys: ['lastStatusEmailError'],
+        skipRefresh: true,
       }).catch(() => {});
     } else if (!result.skipped && result.error) {
-      await updateDoc(targetRef, {
-        lastStatusEmailStage: result.stage || stage,
-        lastStatusEmailError: result.error.slice(0, 500),
+      await updateSupabaseBrief(orderSnapshot.id, {
+        briefDataPatch: {
+          lastStatusEmailStage: result.stage || stage,
+          lastStatusEmailError: result.error.slice(0, 500),
+        },
+        skipRefresh: true,
       }).catch(() => {});
     }
   };
 
   const markBriefReviewed = async (orderId: string, reviewNotes?: string) => {
-    assertFirebaseWriteMode('Marking brief reviewed');
     const order = getOrderOrThrow(orderId);
     if (order.status === 'Completed') {
       throw new Error('Completed orders cannot be modified.');
@@ -602,41 +546,39 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
-    const payload: Record<string, unknown> = {
+    const sanitizedHistory = sanitizeActivityHistoryForClient(updatedHistory);
+    const briefDataPatch: Record<string, unknown> = {
       status: order.status,
-      activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+      activityHistory: sanitizedHistory,
       updatedAt: now,
       lastSyncedBy: 'admin_panel',
     };
+
     if (cleanNotes) {
-      payload.reviewNotes = cleanNotes;
-      payload.clientReviewUpdate = cleanNotes;
-      payload.reviewRecordedAt = now;
-      payload.reviewRecordedBy = isBrief ? 'Press Ready Studio' : (adminEmail || 'Admin');
+      briefDataPatch.reviewNotes = cleanNotes;
+      briefDataPatch.clientReviewUpdate = cleanNotes;
+      briefDataPatch.reviewRecordedAt = now;
+      briefDataPatch.reviewRecordedBy = 'Press Ready Studio';
     }
 
-    try {
-      await updateDoc(doc(db, targetCol, orderId), payload);
+    await updateSupabaseBrief(orderId, {
+      columns: { status: order.status },
+      briefDataPatch,
+    });
 
-      await createNotification(
-        'status_change',
-        `Brief reviewed for ${order.orderNumber}`,
-        cleanNotes
-          ? `Review note: "${cleanNotes.slice(0, 80)}"`
-          : `${order.designName} reviewed by admin under Under Review.`,
-        orderId,
-        order.orderNumber,
-        `brief_reviewed_${now}`
-      );
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+    await createNotification(
+      'status_change',
+      `Brief reviewed for ${order.orderNumber}`,
+      cleanNotes
+        ? `Review note: "${cleanNotes.slice(0, 80)}"`
+        : `${order.designName} reviewed by admin under Under Review.`,
+      orderId,
+      order.orderNumber,
+      `brief_reviewed_${now}`
+    );
   };
 
   const sendPaymentRequest = async (orderId: string, params: SendPaymentRequestParams) => {
-    assertFirebaseWriteMode('Sending payment requests');
     const order = getOrderOrThrow(orderId);
     const check = validatePaymentRequestInput({
       amount: params.amount,
@@ -704,6 +646,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
 
     if (apiOutcome.handled) {
+      await refreshSupabaseOrders();
       return;
     }
 
@@ -729,9 +672,18 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
-    const payload: Record<string, unknown> = {
+    const columns: TablesUpdate<'briefs'> = {
+      quote_amount: Number(params.amount),
+      currency: params.currency,
+      payment_link: cleanLink || null,
+      payment_instructions: cleanInstructions || null,
+      payment_status: 'Pending Payment',
+      status: 'Payment Pending',
+      ...(params.deliveryTime !== undefined ? { delivery_time: dtCheck.value || null } : {}),
+      ...(params.numberOfRevisions !== undefined ? { number_of_revisions: revCheck.value } : {}),
+    };
+
+    const briefDataPatch: Record<string, unknown> = {
       quoteAmount: Number(params.amount),
       amount: Number(params.amount),
       currency: params.currency,
@@ -741,7 +693,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       paymentInstructions: cleanInstructions,
       paymentStatus: 'Pending Payment',
       paymentRequestedAt: now,
-      paymentRequestedBy: isBrief ? 'Press Ready Studio' : (adminEmail || 'Admin'),
+      paymentRequestedBy: 'Press Ready Studio',
       status: 'Payment Pending',
       clientNotification: {
         type: 'payment_pending',
@@ -749,39 +701,44 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         message: `Price set to ${formattedAmount}. Status moved to Payment Pending.`,
         createdAt: now,
       },
-      activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+      activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
       updatedAt: now,
       lastSyncedBy: 'admin_panel',
     };
 
+    const briefDataDeleteKeys: string[] = [];
     if (params.deliveryTime !== undefined) {
-      payload.turnaroundUrgency = dtCheck.value;
-      payload.deliveryTime = dtCheck.value;
+      briefDataPatch.turnaroundUrgency = dtCheck.value;
+      briefDataPatch.deliveryTime = dtCheck.value;
     }
     if (params.numberOfRevisions !== undefined) {
-      payload.numberOfRevisions = revCheck.value !== null ? revCheck.value : deleteField();
+      if (revCheck.value !== null) {
+        briefDataPatch.numberOfRevisions = revCheck.value;
+      } else {
+        briefDataDeleteKeys.push('numberOfRevisions');
+      }
     }
     if (cleanReviewNotes) {
-      payload.reviewNotes = cleanReviewNotes;
-      payload.clientReviewUpdate = cleanReviewNotes;
-      payload.reviewRecordedAt = now;
-      payload.reviewRecordedBy = isBrief ? 'Press Ready Studio' : (adminEmail || 'Admin');
+      briefDataPatch.reviewNotes = cleanReviewNotes;
+      briefDataPatch.clientReviewUpdate = cleanReviewNotes;
+      briefDataPatch.reviewRecordedAt = now;
+      briefDataPatch.reviewRecordedBy = 'Press Ready Studio';
     }
 
-    try {
-      await updateDoc(doc(db, targetCol, orderId), payload);
+    await updateSupabaseBrief(orderId, {
+      columns,
+      briefDataPatch,
+      briefDataDeleteKeys,
+    });
 
-      await createNotification(
-        'status_change',
-        `Order ${order.orderNumber} moved to Payment Pending`,
-        `Quote set to ${formattedAmount}${cleanLink ? ' with payment link' : ''}.`,
-        orderId,
-        order.orderNumber,
-        `pay_req_${now}`
-      );
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+    await createNotification(
+      'status_change',
+      `Order ${order.orderNumber} moved to Payment Pending`,
+      `Quote set to ${formattedAmount}${cleanLink ? ' with payment link' : ''}.`,
+      orderId,
+      order.orderNumber,
+      `pay_req_${now}`
+    );
   };
 
   const updateDeliveryAndRevisions = async (
@@ -792,7 +749,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       relockAfterSave?: boolean;
     }
   ) => {
-    assertFirebaseWriteMode('Updating delivery and revision terms');
     const order = getOrderOrThrow(orderId);
     const lockCheck = canEditDeliveryAndRevisions(order);
     if (lockCheck.allowed === false) {
@@ -826,33 +782,39 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
-    const payload: Record<string, unknown> = {
-      activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+    const columns: TablesUpdate<'briefs'> = {};
+    const briefDataPatch: Record<string, unknown> = {
+      activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
       updatedAt: now,
       lastSyncedBy: 'admin_panel',
     };
+    const briefDataDeleteKeys: string[] = [];
+
     if (params.deliveryTime !== undefined) {
-      payload.turnaroundUrgency = dtCheck.value;
-      payload.deliveryTime = dtCheck.value;
+      columns.delivery_time = dtCheck.value || null;
+      briefDataPatch.turnaroundUrgency = dtCheck.value;
+      briefDataPatch.deliveryTime = dtCheck.value;
     }
     if (params.numberOfRevisions !== undefined) {
-      payload.numberOfRevisions = revCheck.value !== null ? revCheck.value : deleteField();
+      columns.number_of_revisions = revCheck.value;
+      if (revCheck.value !== null) {
+        briefDataPatch.numberOfRevisions = revCheck.value;
+      } else {
+        briefDataDeleteKeys.push('numberOfRevisions');
+      }
     }
     if (order.paymentStatus === 'Paid' && params.relockAfterSave !== false) {
-      payload.deliveryRevisionsUnlocked = false;
+      briefDataPatch.deliveryRevisionsUnlocked = false;
     }
 
-    try {
-      await updateDoc(doc(db, targetCol, orderId), payload);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+    await updateSupabaseBrief(orderId, {
+      columns,
+      briefDataPatch,
+      briefDataDeleteKeys,
+    });
   };
 
   const setDeliveryRevisionsUnlocked = async (orderId: string, unlocked: boolean) => {
-    assertFirebaseWriteMode('Unlocking delivery and revision fields');
     const order = getOrderOrThrow(orderId);
     if (order.status === 'Completed') {
       throw new Error('Completed orders are locked and cannot be modified.');
@@ -872,22 +834,17 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
-    try {
-      await updateDoc(doc(db, targetCol, orderId), {
+    await updateSupabaseBrief(orderId, {
+      briefDataPatch: {
         deliveryRevisionsUnlocked: unlocked,
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+      },
+    });
   };
 
   const verifyPaymentManually = async (orderId: string, paymentReference?: string) => {
-    assertFirebaseWriteMode('Manual payment verification');
     const order = getOrderOrThrow(orderId);
     const check = validatePaymentVerification(order);
     if (check.valid === false) {
@@ -903,6 +860,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
 
     if (apiOutcome.handled) {
+      await refreshSupabaseOrders();
       return;
     }
 
@@ -912,74 +870,48 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const updatedHistory = appendActivityEvent(order.activityHistory, {
       eventKey: `payment_verified_${orderId}`,
       action: 'Payment Manually Verified',
-      details: `Admin ${adminEmail || 'Studio Admin'} verified ${formattedAmount} received${cleanRef ? ` (Ref: ${cleanRef})` : ''}. Order moved to In Progress and Delivery & Revisions locked.`,
+      details: `Studio Admin verified ${formattedAmount} received${cleanRef ? ` (Ref: ${cleanRef})` : ''}. Order moved to In Progress and Delivery & Revisions locked.`,
       actorRole: 'admin',
       actorEmail: adminEmail || undefined,
       timestamp: now,
     });
 
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
-    const payload: Record<string, unknown> = {
-      paymentStatus: 'Paid',
-      paymentVerifiedAt: now,
-      deliveryRevisionsUnlocked: false,
-      status: 'In Progress',
-      clientNotification: {
-        type: 'payment_verified',
-        title: `Payment verified for ${order.orderNumber}`,
-        message: `Payment of ${formattedAmount} confirmed. Artwork production is now In Progress.`,
-        createdAt: now,
+    await updateSupabaseBrief(orderId, {
+      columns: {
+        payment_status: 'Paid',
+        payment_verified_at: now,
+        payment_verified_by: adminEmail || 'Admin',
+        status: 'In Progress',
       },
-      activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
-      updatedAt: now,
-      lastSyncedBy: 'admin_panel',
-    };
+      briefDataPatch: {
+        paymentStatus: 'Paid',
+        paymentVerifiedAt: now,
+        paymentReference: cleanRef,
+        deliveryRevisionsUnlocked: false,
+        status: 'In Progress',
+        clientNotification: {
+          type: 'payment_verified',
+          title: `Payment verified for ${order.orderNumber}`,
+          message: `Payment of ${formattedAmount} confirmed. Artwork production is now In Progress.`,
+          createdAt: now,
+        },
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
+        updatedAt: now,
+        lastSyncedBy: 'admin_panel',
+      },
+    });
 
-    if (!isBrief) {
-      payload.paymentVerifiedBy = adminEmail || 'Admin';
-      payload.paymentReference = cleanRef;
-    }
-
-    try {
-      await updateDoc(doc(db, targetCol, orderId), payload);
-
-      if (isBrief && (adminEmail || cleanRef)) {
-        // Persist internal verification metadata into the private admin-only collection without leaking to client
-        await setDoc(
-          doc(db, 'orders', orderId),
-          {
-            paymentStatus: 'Paid',
-            paymentVerifiedAt: now,
-            paymentVerifiedBy: adminEmail || 'Admin',
-            paymentReference: cleanRef,
-            status: 'In Progress',
-            orderNumber: order.orderNumber,
-            clientEmail: order.clientEmail,
-            clientName: order.clientName,
-            designName: order.designName,
-            updatedAt: now,
-            lastSyncedBy: 'admin_panel',
-          },
-          { merge: true }
-        ).catch(() => {});
-      }
-
-      await createNotification(
-        'payment_made',
-        `Payment verified for ${order.orderNumber}`,
-        `Admin confirmed ${formattedAmount}. Production started (In Progress).`,
-        orderId,
-        order.orderNumber,
-        `payment_verified`
-      );
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+    await createNotification(
+      'payment_made',
+      `Payment verified for ${order.orderNumber}`,
+      `Admin confirmed ${formattedAmount}. Production started (In Progress).`,
+      orderId,
+      order.orderNumber,
+      'payment_verified'
+    );
   };
 
   const updatePaymentStatus = async (orderId: string, paymentStatus: PaymentStatus) => {
-    assertFirebaseWriteMode('Updating payment status');
     const order = getOrderOrThrow(orderId);
     if (order.status === 'Completed') {
       throw new Error('Completed orders are locked and cannot be modified.');
@@ -998,18 +930,15 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
-    try {
-      await updateDoc(doc(db, targetCol, orderId), {
+    await updateSupabaseBrief(orderId, {
+      columns: { payment_status: paymentStatus },
+      briefDataPatch: {
         paymentStatus,
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+      },
+    });
   };
 
   const updateOrderStatus = async (orderId: string, status: OrderStatus, note?: string) => {
@@ -1019,24 +948,22 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error(transitionCheck.error);
     }
 
-    if (isSupabaseOrdersEnabled()) {
-      const targetSupabaseStatus = status === 'In Progress' ? 'Order In Progress' : status;
-      await adminSetBriefStatus(orderId, targetSupabaseStatus, note);
-      await refreshSupabaseOrders();
-      return;
-    }
-
-    const apiOutcome = await callPrivilegedOrderApi(
-      `/api/orders/${encodeURIComponent(orderId)}/status`,
-      {
-        status,
-        ...(note !== undefined ? { note } : {}),
+    if (status === 'In Progress') {
+      try {
+        await adminSetBriefStatus(orderId, 'Order In Progress', note);
+        await refreshSupabaseOrders();
+        await createNotification(
+          'status_change',
+          `Order ${order.orderNumber} updated to ${status}`,
+          `Status changed from ${order.status} to ${status}.`,
+          orderId,
+          order.orderNumber,
+          `status_${status}_${new Date().toISOString()}`
+        );
+        return;
+      } catch {
+        // Fallback to direct brief update if admin_start_order RPC preconditions differ
       }
-    );
-
-    if (apiOutcome.handled) {
-      await triggerOrderStatusEmailIfNeeded(order, order.status, status).catch(() => {});
-      return;
     }
 
     const now = new Date().toISOString();
@@ -1050,59 +977,36 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const targetEmailStage = shouldSendStatusEmail(order.status, status);
     const clientEmailJsActive = isClientEmailJsConfigured();
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
 
-    const payload: Record<string, unknown> = {
-      status,
-      activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
-      updatedAt: now,
-      lastSyncedBy: 'admin_panel',
-      ...(targetEmailStage && clientEmailJsActive
-        ? {
-            statusEmailHandledBy: 'admin_panel',
-            lastStatusEmailStage: targetEmailStage,
-          }
-        : {}),
-    };
-    if (!isBrief && note !== undefined) {
-      payload.internalAdminNotes = note;
-    }
+    await updateSupabaseBrief(orderId, {
+      columns: {
+        status,
+        ...(note !== undefined ? { admin_notes: note } : {}),
+      },
+      briefDataPatch: {
+        status,
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
+        updatedAt: now,
+        lastSyncedBy: 'admin_panel',
+        ...(targetEmailStage && clientEmailJsActive
+          ? {
+              statusEmailHandledBy: 'admin_panel',
+              lastStatusEmailStage: targetEmailStage,
+            }
+          : {}),
+      },
+    });
 
-    try {
-      await updateDoc(doc(db, targetCol, orderId), payload);
+    await createNotification(
+      'status_change',
+      `Order ${order.orderNumber} updated to ${status}`,
+      `Status changed from ${order.status} to ${status}.`,
+      orderId,
+      order.orderNumber,
+      `status_${status}_${now}`
+    );
 
-      if (isBrief && note !== undefined) {
-        // Persist internal admin note in private /orders collection without leaking to client
-        await setDoc(
-          doc(db, 'orders', orderId),
-          {
-            internalAdminNotes: note,
-            status,
-            orderNumber: order.orderNumber,
-            clientEmail: order.clientEmail,
-            clientName: order.clientName,
-            designName: order.designName,
-            updatedAt: now,
-            lastSyncedBy: 'admin_panel',
-          },
-          { merge: true }
-        ).catch(() => {});
-      }
-
-      await createNotification(
-        'status_change',
-        `Order ${order.orderNumber} updated to ${status}`,
-        `Status changed from ${order.status} to ${status}.`,
-        orderId,
-        order.orderNumber,
-        `status_${status}_${now}`
-      );
-
-      await triggerOrderStatusEmailIfNeeded(order, order.status, status).catch(() => {});
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+    await triggerOrderStatusEmailIfNeeded(order, order.status, status).catch(() => {});
   };
 
   const uploadDeliverables = async (
@@ -1111,7 +1015,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     options: UploadDeliverablesOptions = {},
     onProgress?: (fileIndex: number, percent: number) => void
   ): Promise<DeliverableFile[]> => {
-    assertFirebaseWriteMode('Uploading deliverables');
     const order = getOrderOrThrow(orderId);
     if (!files || files.length === 0) {
       throw new Error('Select at least one file to upload.');
@@ -1124,17 +1027,16 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const baseVersion = options.version || (order.deliverables?.length || 0) + 1;
     const uploadedDeliverables: DeliverableFile[] = [];
 
-    const targetCol = resolveOrderCollection(orderId);
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
-      const result = await uploadOrderFile(
+      const result = await uploadOrderStorageFile(
         orderId,
         'deliverables',
         file,
         (pct) => {
           if (onProgress) onProgress(i, pct);
         },
-        targetCol
+        STORAGE_BUCKET_DELIVERABLES
       );
 
       uploadedDeliverables.push({
@@ -1159,16 +1061,11 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isPaymentCleared(order.paymentStatus) &&
       (order.status === 'In Progress' || shouldResubmit);
 
-    const isBrief = targetCol === 'briefs';
     const nextStatus: OrderStatus = shouldDeliver ? 'Delivered' : order.status;
     const downloadUnlocked =
       isPaymentCleared(order.paymentStatus) && (nextStatus === 'Completed' || Boolean(order.acceptedAt));
     const nextRevisionHistory = shouldResubmit
-      ? resolveOpenRevisions(
-          order.revisionHistory,
-          isBrief ? 'Studio Admin' : adminEmail || 'Admin',
-          options.notes
-        )
+      ? resolveOpenRevisions(order.revisionHistory, 'Studio Admin', options.notes)
       : order.revisionHistory;
 
     const updatedHistory = appendActivityEvent(order.activityHistory, {
@@ -1183,18 +1080,16 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const deliverableEmailStage = shouldSendStatusEmail(order.status, nextStatus);
     const clientEmailJsActive = isClientEmailJsConfigured();
-    const sanitizedForBrief = mergedDeliverables.map(({ storagePath: _sp, uploadedBy: _ub, ...rest }) => ({
-      ...rest,
-      uploadedBy: 'Press Ready Studio',
-    }));
-    try {
-      await updateDoc(doc(db, targetCol, orderId), {
+
+    await updateSupabaseBrief(orderId, {
+      columns: { status: nextStatus },
+      briefDataPatch: {
         deliverableSummaries: buildDeliverableSummaries(mergedDeliverables),
-        deliverables: isBrief ? (downloadUnlocked ? sanitizedForBrief : []) : mergedDeliverables,
+        deliverables: mergedDeliverables,
         downloadUnlocked,
         revisionHistory: nextRevisionHistory,
         status: nextStatus,
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
         ...(shouldDeliver
@@ -1215,46 +1110,27 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               lastStatusEmailStage: deliverableEmailStage,
             }
           : {}),
-      });
+      },
+    });
 
-      if (isBrief) {
-        await setDoc(
-          doc(db, 'orders', orderId),
-          {
-            deliverables: mergedDeliverables,
-            status: nextStatus,
-            orderNumber: order.orderNumber,
-            clientEmail: order.clientEmail,
-            clientName: order.clientName,
-            designName: order.designName,
-            updatedAt: now,
-            lastSyncedBy: 'admin_panel',
-          },
-          { merge: true }
-        ).catch(() => {});
-      }
+    await createNotification(
+      'status_change',
+      shouldResubmit
+        ? `Revision resubmitted for ${order.orderNumber}`
+        : `Deliverable uploaded for ${order.orderNumber}`,
+      `${uploadedDeliverables.length} file(s) ready for client review.`,
+      orderId,
+      order.orderNumber,
+      `deliv_${now}`
+    );
 
-      await createNotification(
-        'status_change',
-        shouldResubmit
-          ? `Revision resubmitted for ${order.orderNumber}`
-          : `Deliverable uploaded for ${order.orderNumber}`,
-        `${uploadedDeliverables.length} file(s) ready for client review.`,
-        orderId,
-        order.orderNumber,
-        `deliv_${now}`
-      );
+    await triggerOrderStatusEmailIfNeeded(
+      { ...order, deliverables: mergedDeliverables },
+      order.status,
+      nextStatus
+    ).catch(() => {});
 
-      await triggerOrderStatusEmailIfNeeded(
-        { ...order, deliverables: mergedDeliverables },
-        order.status,
-        nextStatus
-      ).catch(() => {});
-
-      return uploadedDeliverables;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+    return uploadedDeliverables;
   };
 
   const replaceDeliverable = async (
@@ -1263,7 +1139,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     file: File,
     onProgress?: (percent: number) => void
   ): Promise<DeliverableFile> => {
-    assertFirebaseWriteMode('Replacing deliverables');
     const order = getOrderOrThrow(orderId);
     const uploadCheck = validateDeliverableUpload(order);
     if (uploadCheck.valid === false) {
@@ -1275,9 +1150,13 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error('Deliverable entry not found.');
     }
 
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
-    const result = await uploadOrderFile(orderId, 'deliverables', file, onProgress, targetCol);
+    const result = await uploadOrderStorageFile(
+      orderId,
+      'deliverables',
+      file,
+      onProgress,
+      STORAGE_BUCKET_DELIVERABLES
+    );
     const now = new Date().toISOString();
 
     const replacement: DeliverableFile = {
@@ -1312,51 +1191,24 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
-    const sanitizedForBrief = nextDeliverables.map(({ storagePath: _sp, uploadedBy: _ub, ...rest }) => ({
-      ...rest,
-      uploadedBy: 'Press Ready Studio',
-    }));
-
-    try {
-      await updateDoc(doc(db, targetCol, orderId), {
+    await updateSupabaseBrief(orderId, {
+      briefDataPatch: {
         deliverableSummaries: buildDeliverableSummaries(nextDeliverables),
-        deliverables: isBrief ? (downloadUnlocked ? sanitizedForBrief : []) : nextDeliverables,
-        finalPrintReadyUrls: isBrief ? (downloadUnlocked ? nextFinalUrls : []) : nextFinalUrls,
+        deliverables: nextDeliverables,
+        finalPrintReadyUrls: nextFinalUrls,
         downloadUnlocked,
-        ...(order.finalFilesUrl === existing.url && (!isBrief || downloadUnlocked)
-          ? { finalFilesUrl: result.url }
-          : {}),
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        ...(order.finalFilesUrl === existing.url ? { finalFilesUrl: result.url } : {}),
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
-      });
+      },
+    });
 
-      if (isBrief) {
-        await setDoc(
-          doc(db, 'orders', orderId),
-          {
-            deliverables: nextDeliverables,
-            finalPrintReadyUrls: nextFinalUrls,
-            ...(order.finalFilesUrl === existing.url ? { finalFilesUrl: result.url } : {}),
-            orderNumber: order.orderNumber,
-            clientEmail: order.clientEmail,
-            clientName: order.clientName,
-            designName: order.designName,
-            updatedAt: now,
-            lastSyncedBy: 'admin_panel',
-          },
-          { merge: true }
-        ).catch(() => {});
-      }
-
-      if (isValidOrderStoragePath(existing.storagePath)) {
-        await deleteOrderStorageFile(existing.storagePath).catch(() => {});
-      }
-
-      return replacement;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
+    if (isValidOrderStoragePath(existing.storagePath)) {
+      await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, existing.storagePath!).catch(() => {});
     }
+
+    return replacement;
   };
 
   const replaceWatermarkedProof = async (
@@ -1364,16 +1216,19 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     file: File,
     onProgress?: (percent: number) => void
   ): Promise<{ url: string; storagePath: string }> => {
-    assertFirebaseWriteMode('Replacing watermarked proofs');
     const order = getOrderOrThrow(orderId);
     if (order.status === 'Completed') {
       throw new Error('Completed orders are locked and cannot be modified.');
     }
 
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
     const previousStoragePath = order.watermarkedProofStoragePath;
-    const result = await uploadOrderFile(orderId, 'proofs', file, onProgress, targetCol);
+    const result = await uploadOrderStorageFile(
+      orderId,
+      'proofs',
+      file,
+      onProgress,
+      STORAGE_BUCKET_DELIVERABLES
+    );
     const now = new Date().toISOString();
 
     const updatedHistory = appendActivityEvent(order.activityHistory, {
@@ -1384,53 +1239,32 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
-    try {
-      await updateDoc(doc(db, targetCol, orderId), {
+    await updateSupabaseBrief(orderId, {
+      briefDataPatch: {
         watermarkedProofUrl: result.url,
-        ...(!isBrief ? { watermarkedProofStoragePath: result.storagePath } : {}),
+        watermarkedProofStoragePath: result.storagePath,
         proofUrl: result.url,
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
-      });
+      },
+    });
 
-      if (isBrief) {
-        await setDoc(
-          doc(db, 'orders', orderId),
-          {
-            watermarkedProofUrl: result.url,
-            watermarkedProofStoragePath: result.storagePath,
-            proofUrl: result.url,
-            orderNumber: order.orderNumber,
-            clientEmail: order.clientEmail,
-            clientName: order.clientName,
-            designName: order.designName,
-            updatedAt: now,
-            lastSyncedBy: 'admin_panel',
-          },
-          { merge: true }
-        ).catch(() => {});
-      }
-
-      if (
-        previousStoragePath &&
-        previousStoragePath !== result.storagePath &&
-        isValidOrderStoragePath(previousStoragePath)
-      ) {
-        await deleteOrderStorageFile(previousStoragePath).catch(() => {});
-      }
-
-      return { url: result.url, storagePath: result.storagePath };
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
+    if (
+      previousStoragePath &&
+      previousStoragePath !== result.storagePath &&
+      isValidOrderStoragePath(previousStoragePath)
+    ) {
+      await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, previousStoragePath).catch(() => {});
     }
+
+    return { url: result.url, storagePath: result.storagePath };
   };
 
   const saveDeliverablesAndProof = async (
     orderId: string,
     params: SaveDeliverablesAndProofParams
   ): Promise<{ statusChangedToReview: boolean }> => {
-    assertFirebaseWriteMode('Saving deliverables and proofs');
     const order = getOrderOrThrow(orderId);
     const check = validateDeliverablesAndProofInput({
       order,
@@ -1447,7 +1281,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const shouldSetReview = Boolean(params.setReadyForReview);
     const nextStatus: OrderStatus = shouldSetReview ? 'Delivered' : order.status;
     const statusChangedToReview = shouldSetReview && order.status !== 'Delivered';
-
     const cleanDeliveryMessage = params.deliveryMessage?.trim() || '';
 
     const apiOutcome = await callPrivilegedOrderApi(
@@ -1466,6 +1299,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
 
     if (apiOutcome.handled) {
+      await refreshSupabaseOrders();
       if (shouldSetReview) {
         await triggerOrderStatusEmailIfNeeded(
           {
@@ -1560,37 +1394,14 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const emailStage = shouldSendStatusEmail(order.status, nextStatus);
     const clientEmailJsActive = isClientEmailJsConfigured();
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
     const downloadUnlocked = paymentCleared && (nextStatus === 'Completed' || Boolean(order.acceptedAt));
     const deliverableSummaries = buildDeliverableSummaries(mergedDeliverables);
-    const safeActivityHistory = isBrief
-      ? sanitizeActivityHistoryForClient(updatedHistory)
-      : updatedHistory;
+    const safeActivityHistory = sanitizeActivityHistoryForClient(updatedHistory);
 
-    const sanitizedDeliverablesForBrief = mergedDeliverables.map(
-      ({ storagePath: _sp, uploadedBy: _ub, ...rest }) => ({
-        ...rest,
-        uploadedBy: 'Press Ready Studio',
-      })
-    );
-
-    const payload: Record<string, unknown> = {
-      ...(params.proofUrl !== undefined
-        ? { proofUrl: cleanDirectProofUrl || deleteField() }
-        : {}),
-      ...(params.finalFilesUrl !== undefined
-        ? {
-            finalFilesUrl:
-              (!isBrief || downloadUnlocked) && cleanDirectFinalFilesUrl
-                ? cleanDirectFinalFilesUrl
-                : deleteField(),
-          }
-        : {}),
-      watermarkedProofUrl: check.watermarkedProofUrl || deleteField(),
+    const briefDataPatch: Record<string, unknown> = {
       deliverableSummaries,
-      deliverables: isBrief ? (downloadUnlocked ? sanitizedDeliverablesForBrief : []) : mergedDeliverables,
-      finalPrintReadyUrls: !isBrief || downloadUnlocked ? check.finalPrintReadyUrls : [],
+      deliverables: mergedDeliverables,
+      finalPrintReadyUrls: check.finalPrintReadyUrls,
       downloadUnlocked,
       revisionHistory: nextRevisionHistory,
       status: nextStatus,
@@ -1618,66 +1429,64 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         : {}),
     };
 
-    if (!isBrief && check.watermarkedProofUrl && params.watermarkedProofStoragePath?.trim()) {
-      payload.watermarkedProofStoragePath = params.watermarkedProofStoragePath.trim();
+    const briefDataDeleteKeys: string[] = [];
+    if (params.proofUrl !== undefined) {
+      if (cleanDirectProofUrl) {
+        briefDataPatch.proofUrl = cleanDirectProofUrl;
+      } else {
+        briefDataDeleteKeys.push('proofUrl');
+      }
+    }
+    if (params.finalFilesUrl !== undefined) {
+      if (cleanDirectFinalFilesUrl) {
+        briefDataPatch.finalFilesUrl = cleanDirectFinalFilesUrl;
+      } else {
+        briefDataDeleteKeys.push('finalFilesUrl');
+      }
+    }
+    if (check.watermarkedProofUrl) {
+      briefDataPatch.watermarkedProofUrl = check.watermarkedProofUrl;
+    } else {
+      briefDataDeleteKeys.push('watermarkedProofUrl');
+    }
+    if (params.watermarkedProofStoragePath?.trim()) {
+      briefDataPatch.watermarkedProofStoragePath = params.watermarkedProofStoragePath.trim();
     }
 
-    try {
-      await updateDoc(doc(db, targetCol, orderId), payload);
+    await updateSupabaseBrief(orderId, {
+      columns: { status: nextStatus },
+      briefDataPatch,
+      briefDataDeleteKeys,
+    });
 
-      if (isBrief) {
-        // Persist full deliverables and storagePath into private /orders collection without exposing to client
-        await setDoc(
-          doc(db, 'orders', orderId),
-          {
-            deliverables: mergedDeliverables,
-            ...(params.watermarkedProofStoragePath?.trim()
-              ? { watermarkedProofStoragePath: params.watermarkedProofStoragePath.trim() }
-              : {}),
-            status: nextStatus,
-            orderNumber: order.orderNumber,
-            clientEmail: order.clientEmail,
-            clientName: order.clientName,
-            designName: order.designName,
-            updatedAt: now,
-            lastSyncedBy: 'admin_panel',
-          },
-          { merge: true }
-        ).catch(() => {});
-      }
+    if (shouldSetReview) {
+      await createNotification(
+        'status_change',
+        `Delivered for Review: ${order.orderNumber}`,
+        `Watermarked proof and deliverables saved for ${order.designName} and marked Delivered.`,
+        orderId,
+        order.orderNumber,
+        `proof_ready_${now}`
+      );
 
-      if (shouldSetReview) {
-        await createNotification(
-          'status_change',
-          `Delivered for Review: ${order.orderNumber}`,
-          `Watermarked proof and deliverables saved for ${order.designName} and marked Delivered.`,
-          orderId,
-          order.orderNumber,
-          `proof_ready_${now}`
-        );
-
-        await triggerOrderStatusEmailIfNeeded(
-          {
-            ...order,
-            deliverables: mergedDeliverables,
-            proofUrl: cleanDirectProofUrl || order.proofUrl,
-            finalFilesUrl: cleanDirectFinalFilesUrl || order.finalFilesUrl,
-            watermarkedProofUrl: check.watermarkedProofUrl || undefined,
-            finalPrintReadyUrls: check.finalPrintReadyUrls,
-          },
-          order.status,
-          nextStatus
-        ).catch(() => {});
-      }
-
-      return { statusChangedToReview };
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
+      await triggerOrderStatusEmailIfNeeded(
+        {
+          ...order,
+          deliverables: mergedDeliverables,
+          proofUrl: cleanDirectProofUrl || order.proofUrl,
+          finalFilesUrl: cleanDirectFinalFilesUrl || order.finalFilesUrl,
+          watermarkedProofUrl: check.watermarkedProofUrl || undefined,
+          finalPrintReadyUrls: check.finalPrintReadyUrls,
+        },
+        order.status,
+        nextStatus
+      ).catch(() => {});
     }
+
+    return { statusChangedToReview };
   };
 
   const resubmitRevision = async (orderId: string, resolutionNotes?: string) => {
-    assertFirebaseWriteMode('Resubmitting revisions');
     const order = getOrderOrThrow(orderId);
     const check = validateRevisionResubmit(order);
     if (check.valid === false) {
@@ -1693,21 +1502,20 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
 
     if (apiOutcome.handled) {
+      await refreshSupabaseOrders();
       await triggerOrderStatusEmailIfNeeded(order, order.status, 'Delivered').catch(() => {});
       return;
     }
 
     const now = new Date().toISOString();
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
     const updatedRevisions = resolveOpenRevisions(
       order.revisionHistory,
-      isBrief ? 'Studio Admin' : adminEmail || 'Admin',
+      'Studio Admin',
       resolutionNotes
     );
     const updatedHistory = appendActivityEvent(order.activityHistory, {
       action: 'Revision Completed / Resubmit',
-      details: `${isBrief ? 'Studio Admin' : `Admin ${adminEmail || 'Studio Admin'}`} resubmitted deliverables for client review.${
+      details: `Studio Admin resubmitted deliverables for client review.${
         resolutionNotes ? ` Notes: ${resolutionNotes}` : ''
       }`,
       actorRole: 'admin',
@@ -1717,8 +1525,10 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const resubmitEmailStage = shouldSendStatusEmail(order.status, 'Delivered');
     const clientEmailJsActive = isClientEmailJsConfigured();
-    try {
-      await updateDoc(doc(db, targetCol, orderId), {
+
+    await updateSupabaseBrief(orderId, {
+      columns: { status: 'Delivered' },
+      briefDataPatch: {
         status: 'Delivered',
         proofReadyAt: now,
         clientNotification: {
@@ -1729,7 +1539,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           createdAt: now,
         },
         revisionHistory: updatedRevisions,
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
         ...(resubmitEmailStage && clientEmailJsActive
@@ -1738,25 +1548,22 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               lastStatusEmailStage: resubmitEmailStage,
             }
           : {}),
-      });
+      },
+    });
 
-      await createNotification(
-        'status_change',
-        `Revision completed for ${order.orderNumber}`,
-        `Revised deliverables resubmitted and ready for client preview.`,
-        orderId,
-        order.orderNumber,
-        `rev_resubmit_${now}`
-      );
+    await createNotification(
+      'status_change',
+      `Revision completed for ${order.orderNumber}`,
+      'Revised deliverables resubmitted and ready for client preview.',
+      orderId,
+      order.orderNumber,
+      `rev_resubmit_${now}`
+    );
 
-      await triggerOrderStatusEmailIfNeeded(order, order.status, 'Delivered').catch(() => {});
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+    await triggerOrderStatusEmailIfNeeded(order, order.status, 'Delivered').catch(() => {});
   };
 
   const clientAcceptDelivery = async (orderId: string, clientFeedback?: string) => {
-    assertFirebaseWriteMode('Accepting delivery');
     const order = getOrderOrThrow(orderId);
     if (order.status === 'Completed' || order.acceptedAt) {
       throw new Error('This brief has already been accepted and completed.');
@@ -1771,6 +1578,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       { feedback: cleanFeedback }
     );
     if (apiOutcome.handled) {
+      await refreshSupabaseOrders();
       return;
     }
 
@@ -1786,33 +1594,34 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
-    try {
-      await updateDoc(doc(db, targetCol, orderId), {
+    await updateSupabaseBrief(orderId, {
+      columns: {
+        status: 'Completed',
+        accepted_at: now,
+      },
+      briefDataPatch: {
         status: 'Completed',
         acceptedAt: now,
-        clientAcceptanceNotes: cleanFeedback || deleteField(),
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        downloadUnlocked: true,
+        ...(cleanFeedback ? { clientAcceptanceNotes: cleanFeedback } : {}),
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'client_action',
-      });
+      },
+      briefDataDeleteKeys: cleanFeedback ? [] : ['clientAcceptanceNotes'],
+    });
 
-      await createNotification(
-        'order_completed',
-        `Delivery Accepted: ${order.orderNumber}`,
-        `${order.clientName} accepted final deliverables for "${order.designName}". Order completed & print-ready downloads unlocked!`,
-        orderId,
-        order.orderNumber,
-        `accepted_${now}`
-      );
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+    await createNotification(
+      'order_completed',
+      `Delivery Accepted: ${order.orderNumber}`,
+      `${order.clientName} accepted final deliverables for "${order.designName}". Order completed & print-ready downloads unlocked!`,
+      orderId,
+      order.orderNumber,
+      `accepted_${now}`
+    );
   };
 
   const clientRequestRevision = async (orderId: string, feedback: string) => {
-    assertFirebaseWriteMode('Requesting revision');
     const order = getOrderOrThrow(orderId);
     const check = validateRevisionRequestInput({
       feedback,
@@ -1829,6 +1638,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       { feedback: check.feedback }
     );
     if (apiOutcome.handled) {
+      await refreshSupabaseOrders();
       return;
     }
 
@@ -1853,34 +1663,34 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
-    try {
-      await updateDoc(doc(db, targetCol, orderId), {
+    await updateSupabaseBrief(orderId, {
+      columns: {
+        status: 'In Revision',
+        revision_note: check.feedback,
+        revisions_used: nextRevisionHistory.length,
+      },
+      briefDataPatch: {
         status: 'In Revision',
         revisionNotes: check.feedback,
         revisionRequestedAt: now,
         revisionHistory: nextRevisionHistory,
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'client_action',
-      });
+      },
+    });
 
-      await createNotification(
-        'revision_requested',
-        `Revision Requested: ${order.orderNumber}`,
-        `${order.clientName} requested round #${roundNumber}: "${check.feedback.slice(0, 80)}"`,
-        orderId,
-        order.orderNumber,
-        `rev_req_${now}`
-      );
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+    await createNotification(
+      'revision_requested',
+      `Revision Requested: ${order.orderNumber}`,
+      `${order.clientName} requested round #${roundNumber}: "${check.feedback.slice(0, 80)}"`,
+      orderId,
+      order.orderNumber,
+      `rev_req_${now}`
+    );
   };
 
   const removeDeliverable = async (orderId: string, deliverableId: string) => {
-    assertFirebaseWriteMode('Removing deliverables');
     const order = getOrderOrThrow(orderId);
     const target = (order.deliverables || []).find((d) => d.id === deliverableId);
     if (!target) return;
@@ -1895,46 +1705,24 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
     const downloadUnlocked =
       isPaymentCleared(order.paymentStatus) &&
       (order.status === 'Completed' || Boolean(order.acceptedAt));
-    const sanitizedForBrief = updated.map(({ storagePath: _sp, uploadedBy: _ub, ...rest }) => ({
-      ...rest,
-      uploadedBy: 'Press Ready Studio',
-    }));
-    try {
-      if (target.storagePath) {
-        await deleteOrderStorageFile(target.storagePath);
-      }
-      await updateDoc(doc(db, targetCol, orderId), {
+
+    if (target.storagePath && isValidOrderStoragePath(target.storagePath)) {
+      await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, target.storagePath).catch(() => {});
+    }
+
+    await updateSupabaseBrief(orderId, {
+      briefDataPatch: {
         deliverableSummaries: buildDeliverableSummaries(updated),
-        deliverables: isBrief ? (downloadUnlocked ? sanitizedForBrief : []) : updated,
+        deliverables: updated,
         downloadUnlocked,
-        activityHistory: isBrief ? sanitizeActivityHistoryForClient(updatedHistory) : updatedHistory,
+        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
-      });
-
-      if (isBrief) {
-        await setDoc(
-          doc(db, 'orders', orderId),
-          {
-            deliverables: updated,
-            orderNumber: order.orderNumber,
-            clientEmail: order.clientEmail,
-            clientName: order.clientName,
-            designName: order.designName,
-            updatedAt: now,
-            lastSyncedBy: 'admin_panel',
-          },
-          { merge: true }
-        ).catch(() => {});
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+      },
+    });
   };
 
   const updateOrderNotes = async (
@@ -1942,61 +1730,30 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     briefInstructions?: string,
     internalAdminNotes?: string
   ) => {
-    const order = getOrderOrThrow(orderId);
-
-    if (isSupabaseOrdersEnabled()) {
-      if (briefInstructions !== undefined) {
-        throw new Error(
-          'Editing client brief instructions is not yet migrated to Supabase in Phase 1.'
-        );
-      }
-      if (internalAdminNotes !== undefined) {
-        await adminSetBriefStatus(orderId, 'notes-only', internalAdminNotes);
-        await refreshSupabaseOrders();
-      }
-      return;
-    }
-
+    getOrderOrThrow(orderId);
     const now = new Date().toISOString();
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
 
-    // 1. Client-facing briefInstructions
+    const columns: TablesUpdate<'briefs'> = {};
+    const briefDataPatch: Record<string, unknown> = {
+      updatedAt: now,
+      lastSyncedBy: 'admin_panel',
+    };
+
     if (briefInstructions !== undefined) {
-      const briefPayload: Record<string, unknown> = {
-        briefInstructions,
-        updatedAt: now,
-        lastSyncedBy: 'admin_panel',
-      };
-      try {
-        await updateDoc(doc(db, targetCol, orderId), briefPayload);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-      }
+      const cleanInstructions = briefInstructions.trim().slice(0, 4000);
+      briefDataPatch.briefInstructions = cleanInstructions;
+      briefDataPatch.description = cleanInstructions;
+      briefDataPatch.instructions = cleanInstructions;
     }
 
-    // 2. Sensitive internalAdminNotes: NEVER write to client-accessible /briefs collection!
     if (internalAdminNotes !== undefined) {
-      try {
-        await setDoc(
-          doc(db, 'orders', orderId),
-          {
-            internalAdminNotes,
-            status: order.status,
-            paymentStatus: order.paymentStatus,
-            orderNumber: order.orderNumber,
-            clientEmail: order.clientEmail,
-            clientName: order.clientName,
-            designName: order.designName,
-            updatedAt: now,
-            lastSyncedBy: 'admin_panel',
-          },
-          { merge: true }
-        );
-      } catch (err) {
-        console.warn('Could not persist internal admin notes to /orders:', err);
-      }
+      columns.admin_notes = internalAdminNotes;
     }
+
+    await updateSupabaseBrief(orderId, {
+      columns,
+      briefDataPatch,
+    });
   };
 
   const updateOrderSpecs = async (
@@ -2012,7 +1769,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       briefInstructions?: string;
     }
   ) => {
-    assertFirebaseWriteMode('Updating brief specifications');
     const order = getOrderOrThrow(orderId);
     if (order.status === 'Completed') {
       throw new Error('Completed orders cannot be modified.');
@@ -2081,127 +1837,161 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
-    const payload: Record<string, unknown> = {
-      numberOfItems: check.numberOfItems !== null ? check.numberOfItems : deleteField(),
-      artworkComplexity:
-        check.artworkComplexity !== null ? check.artworkComplexity : deleteField(),
-      activityHistory: updatedHistory,
+    const columns: TablesUpdate<'briefs'> = {};
+    const briefDataPatch: Record<string, unknown> = {
+      activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
       updatedAt: now,
       lastSyncedBy: 'admin_panel',
     };
+    const briefDataDeleteKeys: string[] = [];
+
+    if (check.numberOfItems !== null) {
+      briefDataPatch.numberOfItems = check.numberOfItems;
+      briefDataPatch.itemCount = check.numberOfItems;
+    } else {
+      briefDataDeleteKeys.push('numberOfItems', 'itemCount');
+    }
+
+    if (check.artworkComplexity !== null) {
+      briefDataPatch.artworkComplexity = check.artworkComplexity;
+      briefDataPatch.complexityLevel = check.artworkComplexity;
+    } else {
+      briefDataDeleteKeys.push('artworkComplexity', 'complexityLevel');
+    }
 
     if (specs.turnaroundUrgency !== undefined) {
-      payload.turnaroundUrgency = dtCheck.value;
-      payload.deliveryTime = dtCheck.value;
+      columns.delivery_time = dtCheck.value || null;
+      briefDataPatch.turnaroundUrgency = dtCheck.value;
+      briefDataPatch.deliveryTime = dtCheck.value;
     }
     if (specs.numberOfRevisions !== undefined) {
-      payload.numberOfRevisions = revCheck.value !== null ? revCheck.value : deleteField();
+      columns.number_of_revisions = revCheck.value;
+      if (revCheck.value !== null) {
+        briefDataPatch.numberOfRevisions = revCheck.value;
+      } else {
+        briefDataDeleteKeys.push('numberOfRevisions');
+      }
     }
     if ((deliveryChanged || revisionsChanged) && order.paymentStatus === 'Paid') {
-      payload.deliveryRevisionsUnlocked = false;
+      briefDataPatch.deliveryRevisionsUnlocked = false;
     }
     if (specs.quoteAmount !== undefined) {
       const amountCheck = validateQuoteAmount(specs.quoteAmount);
       if (amountCheck.valid) {
-        payload.quoteAmount = amountCheck.value;
-        payload.amount = amountCheck.value;
+        columns.quote_amount = amountCheck.value;
+        briefDataPatch.quoteAmount = amountCheck.value;
+        briefDataPatch.amount = amountCheck.value;
       }
     }
     if (specs.paymentLink !== undefined) {
       const cleanLink = specs.paymentLink.trim();
-      payload.paymentLink = cleanLink;
-      payload.paymentUrl = cleanLink;
+      columns.payment_link = cleanLink || null;
+      briefDataPatch.paymentLink = cleanLink;
+      briefDataPatch.paymentUrl = cleanLink;
       if (cleanLink && order.paymentStatus === 'Unquoted') {
-        payload.paymentStatus = 'Pending Payment';
+        columns.payment_status = 'Pending Payment';
+        briefDataPatch.paymentStatus = 'Pending Payment';
       }
     }
-    if (specs.designName !== undefined) payload.designName = specs.designName.trim().slice(0, 128);
-    if (specs.briefInstructions !== undefined) payload.briefInstructions = specs.briefInstructions.trim().slice(0, 4000);
+    if (specs.designName !== undefined) {
+      const cleanDesignName = specs.designName.trim().slice(0, 128);
+      briefDataPatch.designName = cleanDesignName;
+      briefDataPatch.artworkTitle = cleanDesignName;
+      briefDataPatch.title = cleanDesignName;
+      briefDataPatch.projectTitle = cleanDesignName;
+    }
+    if (specs.briefInstructions !== undefined) {
+      const cleanDesc = specs.briefInstructions.trim().slice(0, 4000);
+      briefDataPatch.briefInstructions = cleanDesc;
+      briefDataPatch.description = cleanDesc;
+      briefDataPatch.instructions = cleanDesc;
+    }
 
-    const targetCol = resolveOrderCollection(orderId);
-    const isBrief = targetCol === 'briefs';
-    if (isBrief) {
-      payload.activityHistory = sanitizeActivityHistoryForClient(updatedHistory);
-    }
-    try {
-      await updateDoc(doc(db, targetCol, orderId), payload);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${targetCol}/${orderId}`);
-    }
+    await updateSupabaseBrief(orderId, {
+      columns,
+      briefDataPatch,
+      briefDataDeleteKeys,
+    });
   };
 
   const createOrder = async (orderData: Partial<Order>): Promise<string> => {
-    assertFirebaseWriteMode('Creating orders');
-    const ordersPath = 'briefs';
-    try {
-      const now = new Date().toISOString();
-      const orderRef = doc(collection(db, ordersPath));
-      const { orderNumber, documentData } = buildNewBriefFirestorePayload({
-        orderId: orderRef.id,
-        orderData,
-        existingOrders: orders,
-        adminEmail,
-        now,
-      });
+    const client = requireSupabase();
+    const orderId = crypto.randomUUID();
+    const now = new Date().toISOString();
 
-      await setDoc(orderRef, documentData);
+    const { orderNumber, documentData, briefInsert } = buildNewBriefSupabasePayload({
+      orderId,
+      orderData,
+      existingOrders: orders,
+      fallbackClientId: user?.uid || '',
+      now,
+    });
 
-      createNotification(
-        'new_brief',
-        `New brief submitted: ${orderNumber}`,
-        `${String(documentData.clientName)} submitted "${String(documentData.designName)}".`,
-        orderRef.id,
-        orderNumber,
-        'brief_submitted'
-      ).catch((notifErr) => {
-        console.warn('Admin notification write failed after brief creation:', notifErr);
-      });
-
-      return orderRef.id;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, ordersPath);
+    if (!briefInsert.client_id) {
+      throw new Error('Authenticated admin session required to record a new brief.');
     }
+
+    const { error } = await client.from('briefs').insert({
+      ...briefInsert,
+      brief_data: briefInsert.brief_data as NonNullable<Json>,
+    });
+
+    if (error) {
+      throw new Error(error.message);
+    }
+
+    await refreshSupabaseOrders();
+
+    createNotification(
+      'new_brief',
+      `New brief submitted: ${orderNumber}`,
+      `${String(documentData.clientName)} submitted "${String(documentData.designName)}".`,
+      orderId,
+      orderNumber,
+      'brief_submitted'
+    ).catch((notifErr) => {
+      console.warn('Admin notification write failed after brief creation:', notifErr);
+    });
+
+    return orderId;
   };
 
   const recordEmailDispatchStatus = async (
     orderId: string,
     result: { emailSent: boolean; emailSentAt?: string; emailDeliveryError?: string }
   ) => {
-    if (isSupabaseOrdersEnabled()) {
-      return;
-    }
     const now = new Date().toISOString();
-    const payload: Record<string, unknown> = {
+    const briefDataPatch: Record<string, unknown> = {
       emailSent: result.emailSent,
       updatedAt: now,
     };
+    const briefDataDeleteKeys: string[] = [];
+
     if (result.emailSent) {
-      payload.emailSentAt = result.emailSentAt || now;
-      payload.emailDeliveryError = deleteField();
+      briefDataPatch.emailSentAt = result.emailSentAt || now;
+      briefDataDeleteKeys.push('emailDeliveryError');
     } else if (result.emailDeliveryError) {
-      payload.emailDeliveryError = result.emailDeliveryError.slice(0, 500);
+      briefDataPatch.emailDeliveryError = result.emailDeliveryError.slice(0, 500);
     }
 
-    const targetCol = resolveOrderCollection(orderId);
-    try {
-      await updateDoc(doc(db, targetCol, orderId), payload);
-    } catch (err) {
+    await updateSupabaseBrief(orderId, {
+      briefDataPatch,
+      briefDataDeleteKeys,
+      skipRefresh: true,
+    }).catch((err) => {
       console.warn('Could not persist email dispatch status:', err);
-    }
+    });
   };
 
   const deleteOrder = async (orderId: string) => {
-    assertFirebaseWriteMode('Deleting orders');
-    const targetCol = resolveOrderCollection(orderId);
-    const docPath = `${targetCol}/${orderId}`;
-    try {
-      await deleteDoc(doc(db, targetCol, orderId));
-      if (selectedOrderId === orderId) {
-        setSelectedOrderId(null);
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, docPath);
+    const { error } = await requireSupabase().from('briefs').delete().eq('id', orderId);
+    if (error) {
+      throw new Error(error.message);
     }
+    if (selectedOrderId === orderId) {
+      setSelectedOrderId(null);
+    }
+    await refreshSupabaseOrders();
   };
 
   return (
