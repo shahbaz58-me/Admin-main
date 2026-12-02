@@ -5,7 +5,7 @@ import {
   GENERIC_LOGIN_ERROR,
   SUPER_ADMIN_EMAIL,
   UNAUTHORIZED_ACCESS_ERROR,
-  resolveAdminIdentifier,
+  loginAdminWithCredentials,
 } from '../lib/adminAuth';
 
 export interface AuthUserSummary {
@@ -207,10 +207,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
 
-    const rawIdentifier = (credentials?.username || credentials?.email || '').trim();
+    const rawUsername = (credentials?.username || credentials?.email || '').trim();
     const rawPassword = credentials?.password || '';
 
-    if (!rawIdentifier || !rawPassword) {
+    if (!rawUsername || !rawPassword) {
       setAuthError(GENERIC_LOGIN_ERROR);
       return;
     }
@@ -220,55 +220,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthError(null);
 
     try {
-      const emailToUse = resolveAdminIdentifier(rawIdentifier);
+      // Normalize email input to canonical username if user entered admin email directly
+      const usernameToSend =
+        rawUsername.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()
+          ? 'PressAdmin'
+          : rawUsername;
 
-      const { data: signInData, error: signInError } =
-        await supabase.auth.signInWithPassword({
-          email: emailToUse,
-          password: rawPassword,
-        });
-
-      if (signInError || !signInData.user) {
-        throw new Error(signInError?.message || GENERIC_LOGIN_ERROR);
-      }
-
-      const sessionUser = signInData.user;
-      const userEmail = (sessionUser.email || '').trim().toLowerCase();
-      const isSuperAdminEmail = userEmail === SUPER_ADMIN_EMAIL.toLowerCase();
-
-      // Strict Admin Access Check: Verify user role in public.profiles is 'admin'
-      const { data: profile, error: profileErr } = await supabase
-        .from('profiles')
-        .select('role, full_name')
-        .eq('id', sessionUser.id)
-        .maybeSingle();
-
-      const isAdminRole = !profileErr && profile?.role === 'admin';
-
-      if (!isSuperAdminEmail || !isAdminRole) {
-        // Immediately sign out unauthorized account and display 'Unauthorized Access'
-        await supabase.auth.signOut().catch(() => {});
-        clearAuthState(UNAUTHORIZED_ACCESS_ERROR);
-        return;
-      }
-
-      if (!mountedRef.current) return;
-
-      const resolvedDisplay =
-        profile?.full_name || (rawIdentifier.includes('@') ? 'PressAdmin' : rawIdentifier);
-      setUser({
-        uid: sessionUser.id,
-        email: sessionUser.email || SUPER_ADMIN_EMAIL,
-        emailVerified: !!sessionUser.email_confirmed_at,
-        displayName: resolvedDisplay,
-        username: 'PressAdmin',
+      // 1. Authenticate through the protected Supabase Edge Function (Turnstile/PoW + server-side rate limits)
+      const result = await loginAdminWithCredentials({
+        username: usernameToSend,
+        password: rawPassword,
+        captchaToken: credentials?.captchaToken,
       });
-      setAdminUsername('PressAdmin');
-      setAdminRole('admin');
-      setIsAdmin(true);
-      setAuthError(null);
+
+      // 2. Establish authenticated session in Supabase client
+      const { data: sessionData, error: setSessionErr } = await supabase.auth.setSession({
+        access_token: result.session.access_token,
+        refresh_token: result.session.refresh_token,
+      });
+
+      if (setSessionErr || !sessionData.session?.user) {
+        await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+        throw new Error('Failed to establish secure session. Please try again.');
+      }
+
+      // 3. Strict Admin Access Check: Verify txrespect6@gmail.com + profiles.role === 'admin'
+      await verifyAdminSession(sessionData.session.user, {
+        preferredUsername: result.admin.username,
+      });
     } catch (err: unknown) {
-      await supabase.auth.signOut().catch(() => {});
+      await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
       const message =
         err instanceof Error && err.message
           ? err.message
@@ -289,7 +270,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      await supabase.auth.signOut();
+      // Server-side audit log for admin session termination
+      await supabase.rpc('log_admin_audit_event', {
+        p_event_type: 'logout',
+        p_details: {},
+      });
+    } catch {
+      // Best-effort audit logging before revoking session
+    }
+
+    try {
+      await supabase.auth.signOut({ scope: 'global' });
     } catch {
       await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
     } finally {
