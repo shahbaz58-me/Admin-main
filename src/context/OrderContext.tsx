@@ -1,29 +1,21 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CurrencyCode,
   DeliverableFile,
   Order,
   OrderStatus,
   PaymentStatus,
-  RevisionHistoryEntry,
 } from '../types';
 import {
-  appendActivityEvent,
-  appendDeliverablesUnique,
   canEditDeliveryAndRevisions,
   formatCurrency,
   formatFileSize,
-  inferDeliverableFileNameFromUrl,
   inferDeliverableFileType,
   isImageFile,
-  isPaymentCleared,
   isValidHttpsUrl,
-  isValidOrderStoragePath,
-  normalizeCurrency,
   resolveOpenRevisions,
   validateBriefSpecsInput,
   validateDeliverableUpload,
-  validateDeliverablesAndProofInput,
   validateDeliveryTime,
   validateNumberOfRevisions,
   validatePaymentRequestInput,
@@ -46,7 +38,6 @@ import {
   adminSetBriefStatus,
   adminStartOrder,
   adminUpdateBriefData,
-  adminUpdateDeliverable,
   adminUpdatePrivateBrief,
 } from '../lib/supabaseWorkflow';
 import {
@@ -945,6 +936,9 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       payload.emailDeliveryError = result.emailDeliveryError.slice(0, 500);
     }
     await adminUpdateBriefData(orderId, payload);
+    await adminUpdatePrivateBrief(orderId, {
+      last_email_error: result.emailSent ? null : (result.emailDeliveryError || null),
+    });
   };
 
   const deleteOrder = async (orderId: string) => {
