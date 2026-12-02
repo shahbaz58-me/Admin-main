@@ -12,17 +12,33 @@ export async function adminSetBriefStatus(id: string, status: string, adminNotes
     const { data, error } = await requireSupabase().rpc('admin_start_order', { p_brief_id: id });
     if (error) throw error;
     if (adminNotes !== undefined) {
-      const { error: noteError } = await requireSupabase().from('briefs').update({ admin_notes: adminNotes }).eq('id', id);
+      const { error: noteError } = await requireSupabase()
+        .from('briefs')
+        .update({ admin_notes: adminNotes })
+        .eq('id', id);
       if (noteError) throw noteError;
     }
     return data;
   }
+
   if (adminNotes !== undefined && status === 'notes-only') {
-    const { data, error } = await requireSupabase().from('briefs').update({ admin_notes: adminNotes }).eq('id', id).select().single();
+    const { data, error } = await requireSupabase()
+      .from('briefs')
+      .update({ admin_notes: adminNotes })
+      .eq('id', id)
+      .select()
+      .single();
     if (error) throw error;
     return data;
   }
-  throw new Error('Use dedicated workflow RPC for status transitions.');
+
+  const { data, error } = await requireSupabase().rpc('admin_update_brief_status', {
+    p_brief_id: id,
+    p_status: status,
+    p_note: adminNotes ?? null,
+  });
+  if (error) throw error;
+  return data;
 }
 export async function adminVerifyPaymentProof(proofId: string, decision: 'approved' | 'rejected') {
   const { data, error } = await requireSupabase().rpc('admin_review_payment_proof', { p_proof_id: proofId, p_decision: decision });
