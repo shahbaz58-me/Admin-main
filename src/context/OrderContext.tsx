@@ -562,8 +562,10 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       briefDataPatch.reviewRecordedBy = 'Press Ready Studio';
     }
 
+    // The database stores canonical workflow states; the Admin UI uses
+    // friendly labels such as "Under Review". Change status through the RPC.
+    await adminSetBriefStatus(orderId, 'Brief Reviewed');
     await updateSupabaseBrief(orderId, {
-      columns: { status: order.status },
       briefDataPatch,
     });
 
@@ -1896,7 +1898,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       briefDataPatch.paymentLink = cleanLink;
       briefDataPatch.paymentUrl = cleanLink;
       if (cleanLink && order.paymentStatus === 'Unquoted') {
-        columns.payment_status = 'Pending Payment';
+        columns.payment_status = 'pending';
         briefDataPatch.paymentStatus = 'Pending Payment';
       }
     }
