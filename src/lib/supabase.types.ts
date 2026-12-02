@@ -96,6 +96,33 @@ export type Database = {
         }
         Relationships: []
       }
+      brief_admin_private: {
+        Row: {
+          brief_id: string
+          internal_admin_notes: string
+          last_email_error: string | null
+          payment_reference: string | null
+          updated_at: string
+          updated_by: string | null
+        }
+        Insert: {
+          brief_id: string
+          internal_admin_notes?: string
+          last_email_error?: string | null
+          payment_reference?: string | null
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          brief_id?: string
+          internal_admin_notes?: string
+          last_email_error?: string | null
+          payment_reference?: string | null
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: []
+      }
       deliverables: {
         Row: {
           brief_id: string
