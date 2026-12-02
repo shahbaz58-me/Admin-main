@@ -2,10 +2,35 @@ import { requireSupabase } from './supabase';
 import type { Tables, TablesInsert } from './supabase.types';
 
 export type AdminBriefRow = Tables<'briefs'>;
-export async function adminListBriefs() {
-  const { data, error } = await requireSupabase().from('briefs').select('*').order('created_at', { ascending: false });
+
+async function attachAdminPrivateNotes(rows: AdminBriefRow[]): Promise<AdminBriefRow[]> {
+  if (rows.length === 0) return rows;
+
+  const { data, error } = await requireSupabase()
+    .from('brief_admin_private')
+    .select('brief_id, internal_admin_notes')
+    .in('brief_id', rows.map((row) => row.id));
   if (error) throw error;
-  return data ?? [];
+
+  const notesByBriefId = new Map(
+    (data ?? []).map((item) => [item.brief_id, item.internal_admin_notes])
+  );
+
+  // admin_notes is a compatibility field for the existing Admin UI model.
+  // Its database column is kept empty; the actual value comes from the admin-only table.
+  return rows.map((row) => ({
+    ...row,
+    admin_notes: notesByBriefId.get(row.id) ?? null,
+  }));
+}
+
+export async function adminListBriefs() {
+  const { data, error } = await requireSupabase()
+    .from('briefs')
+    .select('*')
+    .order('created_at', { ascending: false });
+  if (error) throw error;
+  return attachAdminPrivateNotes(data ?? []);
 }
 export async function adminSetBriefStatus(id: string, status: string, adminNotes?: string) {
   if (status === 'Order In Progress') {
@@ -84,17 +109,39 @@ export async function adminAddMessage(input: TablesInsert<'messages'>) {
 /** Subscribe to the admin order list; fetch once immediately to avoid missing the initial state. */
 export async function adminSubscribeBriefs(callback: (rows: AdminBriefRow[]) => void) {
   const client = requireSupabase();
-  const refresh = async () => { const { data, error } = await client.from('briefs').select('*').order('created_at', { ascending: false }); if (!error) callback(data ?? []); };
+  const refresh = async () => {
+    const { data, error } = await client.from('briefs').select('*').order('created_at', { ascending: false });
+    if (error) return;
+    try {
+      callback(await attachAdminPrivateNotes(data ?? []));
+    } catch {
+      // Preserve the last known list if the private-note query temporarily fails.
+    }
+  };
   void refresh();
-  const channel = client.channel('admin-brief-list').on('postgres_changes', { event: '*', schema: 'public', table: 'briefs' }, async () => { await refresh(); }).subscribe();
+  const channel = client.channel('admin-brief-list')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'briefs' }, async () => { await refresh(); })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'brief_admin_private' }, async () => { await refresh(); })
+    .subscribe();
   return () => { void client.removeChannel(channel); };
 }
 
 /** Subscribe to the selected order; initial fetch is performed before relying on events. */
 export async function adminSubscribeBrief(id: string, callback: (row: AdminBriefRow | null) => void) {
   const client = requireSupabase();
-  const refresh = async () => { const { data, error } = await client.from('briefs').select('*').eq('id', id).maybeSingle(); if (!error) callback(data); };
+  const refresh = async () => {
+    const { data, error } = await client.from('briefs').select('*').eq('id', id).maybeSingle();
+    if (error) return;
+    try {
+      callback(data ? (await attachAdminPrivateNotes([data]))[0] : null);
+    } catch {
+      // Preserve the last known record if the private-note query temporarily fails.
+    }
+  };
   void refresh();
-  const channel = client.channel('admin-brief:'+id).on('postgres_changes', { event: '*', schema: 'public', table: 'briefs', filter: 'id=eq.'+id }, async () => { await refresh(); }).subscribe();
+  const channel = client.channel('admin-brief:'+id)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'briefs', filter: 'id=eq.'+id }, async () => { await refresh(); })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'brief_admin_private', filter: 'brief_id=eq.'+id }, async () => { await refresh(); })
+    .subscribe();
   return () => { void client.removeChannel(channel); };
 }
