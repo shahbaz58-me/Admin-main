@@ -1018,377 +1018,39 @@ export function createApiApp(deps: ServerDependencies = {}) {
     });
   });
 
-  app.post(['/api/orders/:orderId/accept', '/api/briefs/:orderId/accept'], async (req, res) => {
-    const verified = await verifyBearerTokenClaims(req, res, deps);
-    if (!verified) return;
-
-    const { orderId } = req.params;
-    if (!isValidOrderIdParam(orderId)) {
-      res.status(400).json({ success: false, error: 'Invalid orderId.' });
-      return;
-    }
-
-    const adapter = deps.dataAdapter || createDefaultSupabaseDataAdapter(verified.bearerToken);
-
-    try {
-      const callerIsAdmin = await isAuthorizedAdmin(verified.claims, adapter, deps);
-      const brief = await adapter.getBriefById(orderId);
-      if (!brief) {
-        res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
-        return;
-      }
-
-      if (!callerIsAdmin && !isCallerOrderOwner(verified.claims, brief)) {
-        res.status(403).json({
-          success: false,
-          error: 'Forbidden: you do not have access to accept this order.',
-        });
-        return;
-      }
-
-      if (brief.status === 'Completed' || Boolean(brief.acceptedAt)) {
-        res.status(409).json({
-          success: false,
-          error: 'This order has already been accepted and completed.',
-        });
-        return;
-      }
-
-      if (!isPaymentCleared(brief.paymentStatus)) {
-        res.status(403).json({
-          success: false,
-          error: 'Payment must be Paid or Waived before accepting final delivery.',
-        });
-        return;
-      }
-
-      if (brief.status !== 'Delivered' && brief.status !== 'In Revision') {
-        res.status(400).json({
-          success: false,
-          error: 'Order must be Delivered before accepting final deliverables.',
-        });
-        return;
-      }
-
-      const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-      const cleanFeedback =
-        typeof raw.feedback === 'string' ? raw.feedback.trim().slice(0, 1000) : '';
-      const now = new Date().toISOString();
-
-      const updatedHistory = appendActivityEvent(
-        brief.briefData.activityHistory as ActivityLogEntry[] | undefined,
-        {
-          eventKey: `delivery_accepted_${orderId}_${now}`,
-          action: 'Delivery Accepted by Client',
-          details: cleanFeedback
-            ? `Client accepted final artwork deliverables: "${cleanFeedback}". Final unwatermarked downloads unlocked.`
-            : 'Client accepted final artwork deliverables. Final unwatermarked downloads unlocked.',
-          actorRole: 'client',
-          actorEmail: verified.claims.email,
-          timestamp: now,
-        }
-      );
-
-      const briefDataPatch: Record<string, unknown> = {
-        status: 'Completed',
-        acceptedAt: now,
-        downloadUnlocked: true,
-        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
-        updatedAt: now,
-        lastSyncedBy: callerIsAdmin ? 'admin_panel' : 'client_action',
-      };
-      if (cleanFeedback) {
-        briefDataPatch.clientAcceptanceNotes = cleanFeedback;
-      }
-
-      await adapter.updateBrief(orderId, {
-        columns: {
-          status: 'Completed',
-          accepted_at: now,
-          accepted_by: verified.claims.uid,
-        },
-        briefDataPatch,
-      });
-
-      await adapter.createNotification({
-        type: 'order_completed',
-        title: `Delivery Accepted: ${brief.orderNumber}`,
-        body: `${brief.clientName} accepted final deliverables for "${brief.designName}". Order completed & print-ready downloads unlocked!`,
-        briefId: orderId,
-      });
-
-      res.status(200).json({
-        success: true,
-        orderId,
-        status: 'Completed',
-        acceptedAt: now,
-        downloadUnlocked: true,
-      });
-    } catch (err) {
-      if (isIamOrCredentialsError(err)) {
-        res.status(503).json({
-          success: false,
-          code: 'SERVER_IAM_NOT_CONFIGURED',
-          error: 'Server runtime lacks Supabase service permissions for delivery acceptance.',
-        });
-        return;
-      }
-      res.status(500).json({
-        success: false,
-        error: err instanceof Error ? err.message : 'Failed to accept delivery.',
-      });
-    }
+  // Legacy API endpoints backed by brief_data deliverable URLs are retired.
+  // Client delivery now uses the authenticated Supabase workflow RPCs plus
+  // RLS-checked private Storage signed URLs.
+  app.post(['/api/orders/:orderId/accept', '/api/briefs/:orderId/accept'], async (_req, res) => {
+    res.status(410).json({
+      success: false,
+      code: 'LEGACY_ACCEPT_ENDPOINT_DISABLED',
+      error: 'Delivery acceptance must be performed through the authenticated Client Portal.',
+    });
   });
 
-  // Privileged client/admin revision request endpoint (validated against revision allowance)
   app.post(
     ['/api/orders/:orderId/request-revision', '/api/briefs/:orderId/request-revision'],
-    async (req, res) => {
-      const verified = await verifyBearerTokenClaims(req, res, deps);
-      if (!verified) return;
-
-      const { orderId } = req.params;
-      if (!isValidOrderIdParam(orderId)) {
-        res.status(400).json({ success: false, error: 'Invalid orderId.' });
-        return;
-      }
-
-      const adapter = deps.dataAdapter || createDefaultSupabaseDataAdapter(verified.bearerToken);
-
-      try {
-        const callerIsAdmin = await isAuthorizedAdmin(verified.claims, adapter, deps);
-        const brief = await adapter.getBriefById(orderId);
-        if (!brief) {
-          res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
-          return;
-        }
-
-        if (!callerIsAdmin && !isCallerOrderOwner(verified.claims, brief)) {
-          res.status(403).json({
-            success: false,
-            error: 'Forbidden: you do not have access to request a revision on this order.',
-          });
-          return;
-        }
-
-        const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-        const existingRevisions = Array.isArray(brief.briefData.revisionHistory)
-          ? (brief.briefData.revisionHistory as RevisionHistoryEntry[])
-          : [];
-
-        const check = validateRevisionRequestInput({
-          feedback: typeof raw.feedback === 'string' ? raw.feedback : '',
-          numberOfRevisions: brief.numberOfRevisions ?? undefined,
-          revisionHistory: existingRevisions,
-          orderStatus: brief.status,
-        });
-        if (check.valid === false) {
-          res.status(400).json({ success: false, error: check.error });
-          return;
-        }
-
-        const now = new Date().toISOString();
-        const roundNumber = existingRevisions.length + 1;
-        const newEntry: RevisionHistoryEntry = {
-          id: `rev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          round: roundNumber,
-          feedback: check.feedback,
-          requestedAt: now,
-          requestedBy: verified.claims.email || 'Client',
-          status: 'open',
-        };
-
-        const nextRevisionHistory = [...existingRevisions, newEntry];
-        const updatedHistory = appendActivityEvent(
-          brief.briefData.activityHistory as ActivityLogEntry[] | undefined,
-          {
-            eventKey: `revision_requested_${orderId}_r${roundNumber}`,
-            action: `Revision Round #${roundNumber} Requested`,
-            details: `Client requested artwork changes: "${check.feedback.slice(0, 200)}"`,
-            actorRole: 'client',
-            actorEmail: verified.claims.email,
-            timestamp: now,
-          }
-        );
-
-        await adapter.updateBrief(orderId, {
-          columns: {
-            status: 'In Revision',
-            revision_note: check.feedback,
-            revisions_used: roundNumber,
-          },
-          briefDataPatch: {
-            status: 'In Revision',
-            revisionNotes: check.feedback,
-            revisionRequestedAt: now,
-            revisionHistory: nextRevisionHistory,
-            downloadUnlocked: false,
-            activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
-            updatedAt: now,
-            lastSyncedBy: callerIsAdmin ? 'admin_panel' : 'client_action',
-          },
-        });
-
-        await adapter.createNotification({
-          type: 'revision_requested',
-          title: `Revision Requested: ${brief.orderNumber}`,
-          body: `${brief.clientName} requested round #${roundNumber}: "${check.feedback.slice(0, 80)}"`,
-          briefId: orderId,
-        });
-
-        res.status(200).json({
-          success: true,
-          orderId,
-          status: 'In Revision',
-          round: roundNumber,
-          revisionRequestedAt: now,
-        });
-      } catch (err) {
-        if (isIamOrCredentialsError(err)) {
-          res.status(503).json({
-            success: false,
-            code: 'SERVER_IAM_NOT_CONFIGURED',
-            error: 'Server runtime lacks Supabase service permissions for revision request.',
-          });
-          return;
-        }
-        res.status(500).json({
-          success: false,
-          error: err instanceof Error ? err.message : 'Failed to request revision.',
-        });
-      }
+    async (_req, res) => {
+      res.status(410).json({
+        success: false,
+        code: 'LEGACY_REVISION_ENDPOINT_DISABLED',
+        error: 'Revision requests must be submitted through the authenticated Client Portal.',
+      });
     }
   );
 
-  // Privileged Step 11: Sensitive final deliverable download authorization & signed URL broker
   app.get(
     [
       '/api/orders/:orderId/deliverables/:deliverableId/download',
       '/api/briefs/:orderId/deliverables/:deliverableId/download',
     ],
-    async (req, res) => {
-      const verified = await verifyBearerTokenClaims(req, res, deps);
-      if (!verified) return;
-
-      const { orderId, deliverableId } = req.params;
-      if (!isValidOrderIdParam(orderId) || !isValidOrderIdParam(deliverableId)) {
-        res.status(400).json({ success: false, error: 'Invalid orderId or deliverableId.' });
-        return;
-      }
-
-      const adapter = deps.dataAdapter || createDefaultSupabaseDataAdapter(verified.bearerToken);
-
-      try {
-        const callerIsAdmin = await isAuthorizedAdmin(verified.claims, adapter, deps);
-        const brief = await adapter.getBriefById(orderId);
-        if (!brief) {
-          res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
-          return;
-        }
-
-        const callerIsOwner = isCallerOrderOwner(verified.claims, brief);
-        if (!callerIsAdmin && !callerIsOwner) {
-          res.status(403).json({
-            success: false,
-            error: 'Forbidden: you do not have access to this order.',
-          });
-          return;
-        }
-
-        const paymentCleared = isPaymentCleared(brief.paymentStatus);
-        const unlocked =
-          paymentCleared && (brief.status === 'Completed' || Boolean(brief.acceptedAt));
-
-        if (!unlocked) {
-          res.status(403).json({
-            success: false,
-            code: 'DOWNLOAD_LOCKED',
-            error:
-              'Final unwatermarked deliverable downloads remain locked until payment is verified AND the client accepts final delivery.',
-          });
-          return;
-        }
-
-        const deliverables = Array.isArray(brief.briefData.deliverables)
-          ? (brief.briefData.deliverables as Array<Record<string, unknown>>)
-          : [];
-        const target = deliverables.find((item) => item && item.id === deliverableId);
-
-        if (!target) {
-          res.status(404).json({ success: false, error: `Deliverable ${deliverableId} not found.` });
-          return;
-        }
-
-        const storagePath = typeof target.storagePath === 'string' ? target.storagePath.trim() : '';
-        const fallbackUrl = typeof target.url === 'string' ? target.url.trim() : '';
-        const fileName = typeof target.name === 'string' ? target.name : 'deliverable';
-        const belongsToOrderStorage =
-          storagePath.startsWith(`orders/${orderId}/`) ||
-          storagePath.startsWith(`briefs/${orderId}/`) ||
-          storagePath.startsWith(`${orderId}/`);
-
-        if (isValidOrderStoragePath(storagePath) && belongsToOrderStorage) {
-          const signFn =
-            deps.getSignedDownloadUrl ||
-            (adapter.getSignedDownloadUrl
-              ? (p: string) => adapter.getSignedDownloadUrl!(p, STORAGE_BUCKET_DELIVERABLES)
-              : undefined);
-          if (signFn) {
-            try {
-              const signedUrl = await signFn(storagePath);
-              res.status(200).json({
-                success: true,
-                orderId,
-                deliverableId,
-                fileName,
-                downloadUrl: signedUrl,
-                accessMethod: 'signed_url',
-                expiresInSeconds: 300,
-              });
-              return;
-            } catch (signErr) {
-              if (!isSafeExternalUrl(fallbackUrl)) {
-                if (isIamOrCredentialsError(signErr)) {
-                  res.status(503).json({
-                    success: false,
-                    code: 'SERVER_IAM_NOT_CONFIGURED',
-                    error: 'Server runtime lacks Supabase Storage permissions to mint signed URLs.',
-                  });
-                  return;
-                }
-                throw signErr;
-              }
-            }
-          }
-        }
-
-        if (!isSafeExternalUrl(fallbackUrl)) {
-          res.status(404).json({ success: false, error: 'No valid download location available.' });
-          return;
-        }
-
-        res.status(200).json({
-          success: true,
-          orderId,
-          deliverableId,
-          fileName,
-          downloadUrl: fallbackUrl,
-          accessMethod: 'direct_https',
-        });
-      } catch (err) {
-        if (isIamOrCredentialsError(err)) {
-          res.status(503).json({
-            success: false,
-            code: 'SERVER_IAM_NOT_CONFIGURED',
-            error: 'Server runtime lacks Supabase service permissions for deliverable verification.',
-          });
-          return;
-        }
-        res.status(500).json({
-          success: false,
-          error: err instanceof Error ? err.message : 'Failed to authorize deliverable download.',
-        });
-      }
+    async (_req, res) => {
+      res.status(410).json({
+        success: false,
+        code: 'LEGACY_DOWNLOAD_ENDPOINT_DISABLED',
+        error: 'Use the authenticated portal to request a short-lived private Storage download link.',
+      });
     }
   );
 
