@@ -1007,86 +1007,16 @@ export function createApiApp(deps: ServerDependencies = {}) {
     });
   });
 
-  app.post(['/api/orders/:orderId/status', '/api/briefs/:orderId/status'], async (req, res) => {
-    const adminCtx = await verifyBearerAdminToken(req, res, deps);
-    if (!adminCtx) return;
-
-    const { orderId } = req.params;
-    if (!isValidOrderIdParam(orderId)) {
-      res.status(400).json({ success: false, error: 'Invalid orderId.' });
-      return;
-    }
-
-    const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    if (typeof raw.status !== 'string' || !raw.status.trim()) {
-      res.status(400).json({ success: false, error: 'Target status is required.' });
-      return;
-    }
-
-    const targetStatus = normalizeOrderStatus(raw.status);
-
-    try {
-      const brief = await adminCtx.adapter.getBriefById(orderId);
-      if (!brief) {
-        res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
-        return;
-      }
-
-      const check = validateStatusTransition(brief.status, targetStatus, brief.paymentStatus);
-      if (check.valid === false) {
-        res.status(400).json({ success: false, error: check.error });
-        return;
-      }
-
-      const now = new Date().toISOString();
-      const note = typeof raw.note === 'string' ? raw.note.trim().slice(0, 2000) : undefined;
-      const updatedHistory = appendActivityEvent(
-        brief.briefData.activityHistory as ActivityLogEntry[] | undefined,
-        {
-          action: `Status Changed to ${targetStatus}`,
-          details: `Order moved from ${brief.status} to ${targetStatus}.`,
-          actorRole: 'admin',
-          actorEmail: adminCtx.claims.email,
-          timestamp: now,
-        }
-      );
-
-      await adminCtx.adapter.updateBrief(orderId, {
-        columns: {
-          status: targetStatus,
-          ...(note !== undefined ? { admin_notes: note } : {}),
-        },
-        briefDataPatch: {
-          status: targetStatus,
-          activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
-          updatedAt: now,
-          lastSyncedBy: 'admin_panel',
-        },
-      });
-
-      res.status(200).json({
-        success: true,
-        orderId,
-        status: targetStatus,
-        updatedAt: now,
-      });
-    } catch (err) {
-      if (isIamOrCredentialsError(err)) {
-        res.status(503).json({
-          success: false,
-          code: 'SERVER_IAM_NOT_CONFIGURED',
-          error: 'Server runtime lacks Supabase service permissions for status transition.',
-        });
-        return;
-      }
-      res.status(500).json({
-        success: false,
-        error: err instanceof Error ? err.message : 'Failed to update order status.',
-      });
-    }
+  // Legacy direct-status API is disabled. Admin UI status transitions use
+  // admin_start_order/admin_update_brief_status with database guardrails.
+  app.post(['/api/orders/:orderId/status', '/api/briefs/:orderId/status'], async (_req, res) => {
+    res.status(410).json({
+      success: false,
+      code: 'LEGACY_STATUS_ENDPOINT_DISABLED',
+      error: 'Direct status updates are disabled. Use the protected Supabase workflow RPC.',
+    });
   });
 
-  // Privileged client/admin acceptance endpoint (unlocks final delivery & marks Completed)
   app.post(['/api/orders/:orderId/accept', '/api/briefs/:orderId/accept'], async (req, res) => {
     const verified = await verifyBearerTokenClaims(req, res, deps);
     if (!verified) return;
