@@ -939,10 +939,12 @@ export function createApiApp(deps: ServerDependencies = {}) {
 
       await adminCtx.adapter.updateBrief(orderId, {
         columns: {
-          payment_status: 'Paid',
+          // Store canonical database values, not the Admin UI display labels.
+          payment_status: 'verified',
           payment_verified_at: now,
-          payment_verified_by: adminCtx.claims.email || 'Admin',
-          status: 'In Progress',
+          // This column is UUID-typed; never store an email address here.
+          payment_verified_by: adminCtx.claims.uid,
+          status: 'Order In Progress',
         },
         briefDataPatch: {
           paymentStatus: 'Paid',
