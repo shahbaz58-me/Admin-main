@@ -1,7 +1,6 @@
 import emailjs from '@emailjs/browser';
 import { Order } from '../types';
 import { isPaymentCleared, isValidEmail, isValidHttpsUrl } from './validation';
-import { parseApiResponse } from './apiHelper';
 
 export type EmailNotificationStage = 'Ready for Review' | 'Complete';
 
@@ -180,7 +179,6 @@ export async function sendOrderStatusEmailNotification(params: {
   >;
   previousStatus: unknown;
   nextStatus: unknown;
-  idToken?: string | null;
   configOverride?: Partial<ClientEmailJsConfig>;
   emailJsSender?: (
     serviceId: string,
@@ -188,7 +186,6 @@ export async function sendOrderStatusEmailNotification(params: {
     templateParams: Record<string, unknown>,
     options: { publicKey: string }
   ) => Promise<unknown>;
-  fetchImpl?: typeof fetch;
 }): Promise<OrderStatusEmailDispatchResult> {
   const stage = shouldSendStatusEmail(params.previousStatus, params.nextStatus);
   if (!stage) {
@@ -234,74 +231,6 @@ export async function sendOrderStatusEmailNotification(params: {
     }
   }
 
-  if (params.idToken) {
-    try {
-      const fetchFn = params.fetchImpl || fetch;
-      const resp = await fetchFn('/api/orders/notify-status', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${params.idToken}`,
-        },
-        body: JSON.stringify({
-          orderId: params.order.id,
-          orderNumber: params.order.orderNumber,
-          clientEmail: templateParams.to_email,
-          clientName: templateParams.client_name,
-          designName: templateParams.design_name,
-          status: stage,
-          deliverableCount: templateParams.deliverable_count,
-          portalUrl: cfg.portalUrl,
-        }),
-      });
-      if (resp.status === 503) {
-        const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-        const rawText = await resp.text();
-        const isHtml =
-          contentType.includes('text/html') ||
-          rawText.trim().toLowerCase().startsWith('<!doctype') ||
-          /<html[\s>]/i.test(rawText);
-        if (isHtml) {
-          throw new Error(
-            'API operation failed: Received HTML response from /api/orders/notify-status (HTTP 503). Expected JSON.'
-          );
-        }
-        let json503: { error?: string } = {};
-        try {
-          json503 = JSON.parse(rawText) as { error?: string };
-        } catch {
-          throw new Error(
-            'API operation failed: Malformed JSON response received from /api/orders/notify-status (HTTP 503).'
-          );
-        }
-        return {
-          sent: false,
-          skipped: true,
-          stage,
-          reason: json503.error || 'Email notification provider not configured.',
-        };
-      }
-      const json = await parseApiResponse<{
-        success?: boolean;
-        provider?: 'emailjs' | 'sendgrid' | 'mailgun';
-        sentAt?: string;
-        error?: string;
-      }>(resp, '/api/orders/notify-status', { allowIamUnavailable: false });
-      return {
-        sent: true,
-        provider: json.provider || 'emailjs',
-        stage,
-        sentAt: json.sentAt || new Date().toISOString(),
-      };
-    } catch (err) {
-      return {
-        sent: false,
-        skipped: false,
-        stage,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
-  }
 
   return {
     sent: false,
@@ -309,4 +238,54 @@ export async function sendOrderStatusEmailNotification(params: {
     stage,
     reason: 'EmailJS client credentials not configured.',
   };
+}
+
+
+export async function sendBriefInvitationEmail(input: {
+  orderId: string;
+  orderNumber?: string;
+  email: string;
+  name: string;
+  designName: string;
+  quoteAmount: number;
+  paymentLink?: string;
+  status: string;
+}): Promise<void> {
+  const env = (
+    typeof import.meta !== 'undefined' &&
+    (import.meta as { env?: Record<string, string | undefined> }).env
+      ? (import.meta as { env?: Record<string, string | undefined> }).env
+      : {}
+  ) as Record<string, string | undefined>;
+  const serviceId = (env.VITE_EMAILJS_SERVICE_ID || '').trim();
+  const templateId = (env.VITE_EMAILJS_INVITATION_TEMPLATE_ID || '').trim();
+  const publicKey = (env.VITE_EMAILJS_PUBLIC_KEY || '').trim();
+  if (!serviceId || !templateId || !publicKey) {
+    throw new Error('Email invitation is not configured. Set VITE_EMAILJS_SERVICE_ID, VITE_EMAILJS_INVITATION_TEMPLATE_ID and VITE_EMAILJS_PUBLIC_KEY.');
+  }
+  if (!isValidEmail(input.email)) throw new Error('A valid client email is required.');
+
+  const portalUrl = DEFAULT_PORTAL_URL;
+  const templateParams = {
+    to_email: input.email.trim().toLowerCase(),
+    client_email: input.email.trim().toLowerCase(),
+    to_name: input.name.trim().slice(0, 100),
+    client_name: input.name.trim().slice(0, 100),
+    order_id: input.orderId,
+    order_number: input.orderNumber || input.orderId,
+    design_name: input.designName.trim().slice(0, 128),
+    project_name: input.designName.trim().slice(0, 128),
+    quote_amount: input.quoteAmount,
+    payment_link: (input.paymentLink || '').trim(),
+    status: input.status,
+    portal_url: portalUrl,
+    project_url: portalUrl,
+    from_name: 'Press Ready Art Studio',
+    reply_to: 'no-reply@pressreadyart.com',
+  };
+  try {
+    await emailjs.send(serviceId, templateId, templateParams, { publicKey });
+  } catch (error) {
+    throw new Error(error instanceof Error ? error.message : 'EmailJS invitation dispatch failed.');
+  }
 }
