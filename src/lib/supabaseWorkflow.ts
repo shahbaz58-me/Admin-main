@@ -29,12 +29,27 @@ export async function adminVerifyPaymentProof(proofId: string, decision: 'approv
   if (error) throw error;
   return data;
 }
-export async function adminPublishDelivery(input: { briefId: string; name: string; storagePath: string; contentType: string; sizeBytes: number; isPreview?: boolean; notes?: string | null; idempotencyKey?: string | null }) {
+export async function adminPublishDelivery(input: {
+  briefId: string;
+  name: string;
+  storagePath: string;
+  contentType: string;
+  sizeBytes: number;
+  isPreview?: boolean;
+  notes?: string | null;
+  idempotencyKey?: string | null;
+  publishForReview?: boolean;
+}) {
   const { data, error } = await requireSupabase().rpc('admin_publish_delivery', {
-    p_brief_id: input.briefId, p_name: input.name, p_storage_path: input.storagePath,
-    p_content_type: input.contentType, p_size_bytes: input.sizeBytes,
-    p_is_preview: input.isPreview ?? false, p_notes: input.notes ?? null,
-    p_idempotency_key: input.idempotencyKey ?? null
+    p_brief_id: input.briefId,
+    p_name: input.name,
+    p_storage_path: input.storagePath,
+    p_content_type: input.contentType,
+    p_size_bytes: input.sizeBytes,
+    p_is_preview: input.isPreview ?? false,
+    p_notes: input.notes ?? null,
+    p_idempotency_key: input.idempotencyKey ?? null,
+    p_publish_for_review: input.publishForReview ?? true,
   });
   if (error) throw error;
   return data;
