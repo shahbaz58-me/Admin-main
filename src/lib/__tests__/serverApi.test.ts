@@ -2,15 +2,28 @@ import { describe, it, expect, afterEach } from 'vitest';
 import type { Server } from 'http';
 import {
   createApiApp,
-  PRIMARY_ADMIN_EMAIL,
   SUPABASE_PROJECT_ID,
   type DecodedTokenClaims,
   type ServerBriefRecord,
   type ServerDataAdapter,
 } from '../../../server.ts';
 
-function createMockSupabaseAdapter(initialBriefs: Record<string, Partial<ServerBriefRecord>> = {}) {
+function createMockSupabaseAdapter(
+  initialBriefs: Record<string, Partial<ServerBriefRecord>> = {},
+  activeAdmins: Array<{ uid: string; email: string }> = [
+    { uid: 'uid_admin', email: 'admin@pressreadyart.com' },
+  ]
+) {
   const briefsStore: Record<string, ServerBriefRecord> = {};
+  const privateStore: Record<
+    string,
+    {
+      internalAdminNotes?: string | null;
+      paymentReference?: string | null;
+      updatedBy?: string | null;
+    }
+  > = {};
+
   for (const [id, partial] of Object.entries(initialBriefs)) {
     briefsStore[id] = {
       id,
@@ -40,8 +53,11 @@ function createMockSupabaseAdapter(initialBriefs: Record<string, Partial<ServerB
   const notificationsStore: Array<Record<string, unknown>> = [];
 
   const adapter: ServerDataAdapter = {
-    async isAdminUser() {
-      return false;
+    async isAdminUser(uid: string, email: string) {
+      const normalized = email.trim().toLowerCase();
+      return activeAdmins.some(
+        (admin) => admin.uid === uid && admin.email.trim().toLowerCase() === normalized
+      );
     },
     async getBriefById(orderId: string) {
       const found = briefsStore[orderId];
@@ -60,6 +76,14 @@ function createMockSupabaseAdapter(initialBriefs: Record<string, Partial<ServerB
         for (const key of patch.briefDataDeleteKeys) {
           delete nextBriefData[key];
         }
+      }
+      for (const sensitive of [
+        'internalAdminNotes',
+        'admin_notes',
+        'paymentReference',
+        'payment_reference',
+      ]) {
+        delete nextBriefData[sensitive];
       }
 
       const cols = patch.columns || {};
@@ -85,6 +109,9 @@ function createMockSupabaseAdapter(initialBriefs: Record<string, Partial<ServerB
         ...(cols.payment_link !== undefined
           ? { paymentLink: String(cols.payment_link || '') }
           : {}),
+        ...(cols.payment_instructions !== undefined
+          ? { paymentInstructions: String(cols.payment_instructions || '') }
+          : {}),
         ...(cols.payment_verified_at !== undefined
           ? { paymentVerifiedAt: (cols.payment_verified_at as string | null) ?? null }
           : {}),
@@ -100,10 +127,13 @@ function createMockSupabaseAdapter(initialBriefs: Record<string, Partial<ServerB
         ...(cols.revisions_used !== undefined
           ? { revisionsUsed: Number(cols.revisions_used || 0) }
           : {}),
-        ...(cols.admin_notes !== undefined
-          ? { adminNotes: String(cols.admin_notes || '') }
-          : {}),
         briefData: nextBriefData,
+      };
+    },
+    async upsertAdminPrivateData(orderId: string, data) {
+      privateStore[orderId] = {
+        ...(privateStore[orderId] || {}),
+        ...data,
       };
     },
     async createNotification(input) {
@@ -111,7 +141,7 @@ function createMockSupabaseAdapter(initialBriefs: Record<string, Partial<ServerB
     },
   };
 
-  return { briefsStore, notificationsStore, adapter };
+  return { briefsStore, privateStore, notificationsStore, adapter };
 }
 
 async function startTestServer(
@@ -157,8 +187,18 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
   const tokens: Record<string, DecodedTokenClaims> = {
     'admin-token': {
       uid: 'uid_admin',
-      email: PRIMARY_ADMIN_EMAIL,
+      email: 'admin@pressreadyart.com',
       email_verified: true,
+    },
+    'revoked-admin-token': {
+      uid: 'uid_revoked_admin',
+      email: 'revoked@pressreadyart.com',
+      email_verified: true,
+    },
+    'unverified-admin-token': {
+      uid: 'uid_admin',
+      email: 'admin@pressreadyart.com',
+      email_verified: false,
     },
     'client-token': {
       uid: 'uid_client',
@@ -172,7 +212,7 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
     },
   };
 
-  it('rejects unauthenticated and non-admin callers on admin endpoints', async () => {
+  it('rejects unauthenticated, unverified-email, revoked admin, and non-admin callers on admin endpoints', async () => {
     const { adapter } = createMockSupabaseAdapter({
       ord_1: {
         orderNumber: 'PRA-101',
@@ -186,6 +226,28 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
 
     const noAuth = await fetch(`${baseUrl}/api/orders/ord_1/verify-payment`, { method: 'POST' });
     expect(noAuth.status).toBe(401);
+    expect(noAuth.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(noAuth.headers.get('x-frame-options')).toBe('DENY');
+
+    const unverifiedAdmin = await fetch(`${baseUrl}/api/orders/ord_1/verify-payment`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer unverified-admin-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ paymentReference: 'FAKE' }),
+    });
+    expect(unverifiedAdmin.status).toBe(403);
+
+    const revokedAdmin = await fetch(`${baseUrl}/api/orders/ord_1/verify-payment`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer revoked-admin-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ paymentReference: 'FAKE' }),
+    });
+    expect(revokedAdmin.status).toBe(403);
 
     const clientAttempt = await fetch(`${baseUrl}/api/orders/ord_1/verify-payment`, {
       method: 'POST',
@@ -193,10 +255,18 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
       body: JSON.stringify({ paymentReference: 'FAKE' }),
     });
     expect(clientAttempt.status).toBe(403);
+
+    const disallowedOrigin = await fetch(`${baseUrl}/api/sync/status`, {
+      headers: {
+        Authorization: 'Bearer admin-token',
+        Origin: 'https://evil.example.net',
+      },
+    });
+    expect(disallowedOrigin.status).toBe(403);
   });
 
-  it('executes full quote-update -> verify-payment -> deliver -> locked/unlocked download gate', async () => {
-    const { briefsStore, adapter } = createMockSupabaseAdapter({
+  it('executes quote-update -> verify-payment with isolated private payment reference and blocks downgrades', async () => {
+    const { briefsStore, privateStore, adapter } = createMockSupabaseAdapter({
       ord_1: {
         orderNumber: 'PRA-101',
         clientName: 'Client Co',
@@ -207,18 +277,8 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
         quoteAmount: 0,
         currency: 'USD',
         briefData: {
-          deliverables: [
-            {
-              id: 'deliv_final_1',
-              name: 'front_crest_final.ai',
-              url: 'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/ord_1/deliverables/front_crest_final.ai',
-              storagePath: 'briefs/ord_1/deliverables/front_crest_final.ai',
-              version: 1,
-              fileType: 'Vector AI',
-              fileSize: '3.1 MB',
-              uploadedAt: '2026-05-01T10:00:00.000Z',
-            },
-          ],
+          internalAdminNotes: 'leaked legacy note',
+          paymentReference: 'LEAKED-REF',
           activityHistory: [],
         },
       },
@@ -249,150 +309,96 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
         amount: 85,
         currency: 'USD',
         paymentLink: '',
+        paymentInstructions: 'Send wire ref via portal',
         deliveryTime: '24 Hours',
         numberOfRevisions: 2,
       }),
     });
     expect(quoteResp.status).toBe(200);
     expect(briefsStore.ord_1.status).toBe('Payment Pending');
-    expect(briefsStore.ord_1.paymentStatus).toBe('Pending Payment');
+    expect(briefsStore.ord_1.paymentStatus).toBe('pending');
     expect(briefsStore.ord_1.quoteAmount).toBe(85);
+    expect(briefsStore.ord_1.paymentInstructions).toBe('Send wire ref via portal');
     expect((briefsStore.ord_1.briefData.clientNotification as Record<string, unknown>).type).toBe(
       'payment_pending'
     );
+    expect(briefsStore.ord_1.briefData.internalAdminNotes).toBeUndefined();
+    expect(briefsStore.ord_1.briefData.paymentReference).toBeUndefined();
 
-    // Guardrail check: cannot skip directly to In Progress without verifying payment
-    const invalidStatus = await fetch(`${baseUrl}/api/orders/ord_1/status`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer admin-token', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: 'In Progress' }),
-    });
-    expect(invalidStatus.status).toBe(400);
-
-    // 3. Manual payment verification moves brief to Paid + In Progress
+    // 3. Manual payment verification moves brief to verified + Order In Progress
+    //    and isolates paymentReference in brief_admin_private (not brief_data or client activityHistory)
     const verifyResp = await fetch(`${baseUrl}/api/orders/ord_1/verify-payment`, {
       method: 'POST',
       headers: { Authorization: 'Bearer admin-token', 'Content-Type': 'application/json' },
       body: JSON.stringify({ paymentReference: 'INV-2026-88' }),
     });
     expect(verifyResp.status).toBe(200);
-    expect(briefsStore.ord_1.paymentStatus).toBe('Paid');
-    expect(briefsStore.ord_1.status).toBe('In Progress');
-    expect(briefsStore.ord_1.paymentVerifiedBy).toBe(PRIMARY_ADMIN_EMAIL);
+    expect(briefsStore.ord_1.paymentStatus).toBe('verified');
+    expect(briefsStore.ord_1.status).toBe('Order In Progress');
+    expect(briefsStore.ord_1.paymentVerifiedBy).toBe('uid_admin');
+    expect(privateStore.ord_1?.paymentReference).toBe('INV-2026-88');
+    expect(briefsStore.ord_1.briefData.paymentReference).toBeUndefined();
+    expect(JSON.stringify(briefsStore.ord_1.briefData.activityHistory)).not.toContain('INV-2026-88');
 
-    // 4. Mark Delivered with watermarked proof
-    const deliverResp = await fetch(`${baseUrl}/api/orders/ord_1/deliver`, {
+    // 4. Duplicate payment verification is rejected (400)
+    const duplicateVerify = await fetch(`${baseUrl}/api/orders/ord_1/verify-payment`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paymentReference: 'INV-2026-89' }),
+    });
+    expect(duplicateVerify.status).toBe(400);
+
+    // 5. Quote-update downgrade to Payment Pending is rejected after payment is verified/in progress
+    const downgradeQuote = await fetch(`${baseUrl}/api/orders/ord_1/quote-update`, {
       method: 'POST',
       headers: { Authorization: 'Bearer admin-token', 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        watermarkedProofUrl:
-          'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/ord_1/proofs/watermarked.png',
-        finalPrintReadyUrls: [
-          'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/ord_1/deliverables/front_crest_final.ai',
-        ],
-        setReadyForReview: true,
+        amount: 50,
+        currency: 'USD',
+        paymentLink: '',
       }),
     });
-    expect(deliverResp.status).toBe(200);
-    expect(briefsStore.ord_1.status).toBe('Delivered');
-    expect((briefsStore.ord_1.briefData.clientNotification as Record<string, unknown>).type).toBe(
-      'order_delivered'
-    );
-
-    // 5. Client download must remain strictly locked before acceptance
-    const lockedDownload = await fetch(
-      `${baseUrl}/api/orders/ord_1/deliverables/deliv_final_1/download`,
-      {
-        headers: { Authorization: 'Bearer client-token' },
-      }
-    );
-    expect(lockedDownload.status).toBe(403);
-
-    // 6. Unauthorized stranger cannot accept delivery; owning client CAN via /api/briefs/:orderId/accept
-    const strangerAccept = await fetch(`${baseUrl}/api/briefs/ord_1/accept`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer stranger-token', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ feedback: 'Unauthorized' }),
-    });
-    expect(strangerAccept.status).toBe(403);
-
-    const clientAccept = await fetch(`${baseUrl}/api/briefs/ord_1/accept`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ feedback: 'Approved for press!' }),
-    });
-    expect(clientAccept.status).toBe(200);
-    expect(briefsStore.ord_1.status).toBe('Completed');
-    expect(briefsStore.ord_1.briefData.downloadUnlocked).toBe(true);
-
-    // Stranger is still forbidden after completion
-    const strangerDownload = await fetch(
-      `${baseUrl}/api/orders/ord_1/deliverables/deliv_final_1/download`,
-      {
-        headers: { Authorization: 'Bearer stranger-token' },
-      }
-    );
-    expect(strangerDownload.status).toBe(403);
-
-    // Duplicate acceptance is rejected (409)
-    const duplicateAccept = await fetch(`${baseUrl}/api/briefs/ord_1/accept`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    expect(duplicateAccept.status).toBe(409);
-
-    // 7. Owning client gets signed download URL from Supabase Storage once Completed + Paid
-    const unlockedDownload = await fetch(
-      `${baseUrl}/api/orders/ord_1/deliverables/deliv_final_1/download`,
-      {
-        headers: { Authorization: 'Bearer client-token' },
-      }
-    );
-    expect(unlockedDownload.status).toBe(200);
-    const downloadBody = (await unlockedDownload.json()) as {
-      accessMethod: string;
-      downloadUrl: string;
-    };
-    expect(downloadBody.accessMethod).toBe('signed_url');
-    expect(downloadBody.downloadUrl).toContain('gjafmjbsnkkoofxhybky.supabase.co');
+    expect(downgradeQuote.status).toBe(400);
   });
 
-  it('validates and authorizes client revision requests and admin revision resubmission', async () => {
-    const { briefsStore, adapter } = createMockSupabaseAdapter({
+  it('keeps legacy mutation/download endpoints disabled (410) while enforcing caller authorization', async () => {
+    const { adapter } = createMockSupabaseAdapter({
       brief_rev_1: {
         orderNumber: 'PRA-9001',
+        clientId: 'uid_client',
         clientName: 'Rev Client',
         clientEmail: 'client@example.com',
         designName: 'Sleeve Crest',
         status: 'Delivered',
         paymentStatus: 'Paid',
         numberOfRevisions: 1,
-        briefData: {
-          revisionHistory: [],
-          watermarkedProofUrl:
-            'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/brief_rev_1/proofs/v1.png',
-          deliverables: [
-            {
-              id: 'deliv_rev_1',
-              name: 'sleeve_crest.ai',
-              url: 'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/brief_rev_1/deliverables/sleeve_crest.ai',
-              storagePath: 'briefs/brief_rev_1/deliverables/sleeve_crest.ai',
-              version: 1,
-              fileType: 'Vector AI',
-              fileSize: '2.0 MB',
-              uploadedAt: '2026-05-01T10:00:00.000Z',
-            },
-          ],
-          activityHistory: [],
-        },
       },
     });
 
     const { server, baseUrl } = await startTestServer(adapter, tokens);
     activeServers.push(server);
 
-    // Stranger cannot request revision
+    const statusDisabled = await fetch(`${baseUrl}/api/orders/brief_rev_1/status`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'In Progress' }),
+    });
+    expect(statusDisabled.status).toBe(410);
+
+    const deliverDisabled = await fetch(`${baseUrl}/api/orders/brief_rev_1/deliver`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(deliverDisabled.status).toBe(410);
+
+    const acceptDisabled = await fetch(`${baseUrl}/api/briefs/brief_rev_1/accept`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(acceptDisabled.status).toBe(410);
+
     const strangerRev = await fetch(`${baseUrl}/api/briefs/brief_rev_1/request-revision`, {
       method: 'POST',
       headers: { Authorization: 'Bearer stranger-token', 'Content-Type': 'application/json' },
@@ -400,45 +406,20 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
     });
     expect(strangerRev.status).toBe(403);
 
-    // Too-short feedback fails validation
-    const shortRev = await fetch(`${baseUrl}/api/briefs/brief_rev_1/request-revision`, {
+    const ownerRevDisabled = await fetch(`${baseUrl}/api/briefs/brief_rev_1/request-revision`, {
       method: 'POST',
       headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ feedback: 'no' }),
+      body: JSON.stringify({ feedback: 'Please change sleeve ink.' }),
     });
-    expect(shortRev.status).toBe(400);
+    expect(ownerRevDisabled.status).toBe(410);
 
-    // Valid client revision request succeeds
-    const okRev = await fetch(`${baseUrl}/api/briefs/brief_rev_1/request-revision`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ feedback: 'Please change sleeve ink to Pantone Warm Red.' }),
-    });
-    expect(okRev.status).toBe(200);
-    expect(briefsStore.brief_rev_1.status).toBe('In Revision');
-    expect((briefsStore.brief_rev_1.briefData.revisionHistory as unknown[]).length).toBe(1);
-
-    // Admin resubmits revision -> Delivered, open revision resolved
-    const resubmitResp = await fetch(`${baseUrl}/api/briefs/brief_rev_1/deliver`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer admin-token', 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        setReadyForReview: true,
-        resolutionNotes: 'Updated sleeve ink to Pantone Warm Red.',
-      }),
-    });
-    expect(resubmitResp.status).toBe(200);
-    expect(briefsStore.brief_rev_1.status).toBe('Delivered');
-    const revs = briefsStore.brief_rev_1.briefData.revisionHistory as Array<Record<string, unknown>>;
-    expect(revs[0].status).toBe('resolved');
-
-    // Second revision request is rejected because 1 allowed revision was exhausted
-    const exhaustedRev = await fetch(`${baseUrl}/api/briefs/brief_rev_1/request-revision`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ feedback: 'Actually make it navy blue instead.' }),
-    });
-    expect(exhaustedRev.status).toBe(400);
+    const downloadDisabled = await fetch(
+      `${baseUrl}/api/orders/brief_rev_1/deliverables/deliv_1/download`,
+      {
+        headers: { Authorization: 'Bearer client-token' },
+      }
+    );
+    expect(downloadDisabled.status).toBe(410);
   });
 
   it('always returns JSON instead of HTML for unmatched /api routes and malformed JSON bodies', async () => {

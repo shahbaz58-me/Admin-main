@@ -170,7 +170,7 @@ export function getAdminInviteLookupId(email: string | null | undefined): string
 export interface AdminInviteDocInput {
   email: string;
   role: 'admin' | 'designer';
-  primaryAdminEmail: string;
+  primaryAdminEmail?: string;
   addedBy?: string | null;
   now?: string;
 }
@@ -191,8 +191,8 @@ export function validateAdminInviteInput(input: AdminInviteDocInput):
   if (!isLowercaseEmailId(normalizedEmail)) {
     return { valid: false, error: 'Please enter a valid account email address.' };
   }
-  if (normalizedEmail === normalizeEmail(input.primaryAdminEmail)) {
-    return { valid: false, error: 'Primary Super Admin is already permanently authorized.' };
+  if (input.primaryAdminEmail && normalizedEmail === normalizeEmail(input.primaryAdminEmail)) {
+    return { valid: false, error: 'Cannot modify your own active superadmin account from this form.' };
   }
   if (input.role !== 'admin' && input.role !== 'designer') {
     return { valid: false, error: 'Invite role must be admin or designer.' };
@@ -333,12 +333,41 @@ export function validatePaymentRequestInput(input: {
   amount: number;
   currency: CurrencyCode;
   paymentLink?: string;
-  orderStatus?: OrderStatus;
+  orderStatus?: OrderStatus | string;
+  paymentStatus?: PaymentStatus | string;
   deliveryTime?: string;
   numberOfRevisions?: string | number | null;
 }): { valid: true } | { valid: false; error: string } {
-  if (input.orderStatus === 'Completed') {
+  const statusStr = String(input.orderStatus || '').trim();
+  const paymentStr = String(input.paymentStatus || '').trim().toLowerCase();
+
+  if (statusStr === 'Completed' || statusStr === 'Order Completed') {
     return { valid: false, error: 'Order is already completed and locked.' };
+  }
+  if (
+    statusStr === 'In Progress' ||
+    statusStr === 'Order In Progress' ||
+    statusStr === 'Delivered' ||
+    statusStr === 'Order Delivered' ||
+    statusStr === 'Ready for Review' ||
+    statusStr === 'In Revision' ||
+    statusStr === 'Revision' ||
+    statusStr === 'Revision Requested'
+  ) {
+    return {
+      valid: false,
+      error: 'Cannot update quote or revert to Payment Pending after production has started.',
+    };
+  }
+  if (
+    paymentStr === 'paid' ||
+    paymentStr === 'verified' ||
+    paymentStr === 'waived'
+  ) {
+    return {
+      valid: false,
+      error: 'Payment has already been verified or waived for this order.',
+    };
   }
   if (!Number.isFinite(input.amount) || input.amount <= 0) {
     return { valid: false, error: 'Project Fee must be greater than 0.' };
@@ -374,11 +403,19 @@ export function validatePaymentVerification(order: Pick<Order, 'status' | 'payme
   valid: false;
   error: string;
 } {
-  if (order.status === 'Completed') {
+  const normalizedStatus = String(order.status || '').trim();
+  const normalizedPayment = String(order.paymentStatus || '').trim().toLowerCase();
+  if (normalizedStatus === 'Completed' || normalizedStatus === 'Order Completed') {
     return { valid: false, error: 'Order is already completed.' };
   }
-  if (order.paymentStatus === 'Paid') {
-    return { valid: false, error: 'Payment has already been verified for this order.' };
+  if (
+    order.paymentStatus === 'Paid' ||
+    order.paymentStatus === 'Waived' ||
+    normalizedPayment === 'verified' ||
+    normalizedPayment === 'paid' ||
+    normalizedPayment === 'waived'
+  ) {
+    return { valid: false, error: 'Payment has already been verified or waived for this order.' };
   }
   if (!Number.isFinite(order.quoteAmount) || order.quoteAmount <= 0) {
     return {

@@ -253,4 +253,41 @@ describe('Phase 1 Supabase Briefs Order List Mapping & Subscription', () => {
       expect(unsubscribeRealtime).toHaveBeenCalledTimes(1);
     });
   });
+
+  it('ignores client-readable brief_data fallback for private admin notes and payment reference', () => {
+    const poisonedRow = makeBriefRow({
+      admin_notes: null,
+      private_payment_reference: 'PRIV-REF-99',
+      brief_data: {
+        internalAdminNotes: 'poisoned client note',
+        admin_notes: 'poisoned snake note',
+        paymentReference: 'POISONED-REF',
+      },
+    });
+
+    const order = mapSupabaseBriefToOrder(poisonedRow);
+    expect(order.internalAdminNotes).toBe('');
+    expect(order.paymentReference).toBe('PRIV-REF-99');
+  });
+
+  it('forwards realtime channel errors via onError', async () => {
+    const listBriefs = vi.fn().mockResolvedValue([makeBriefRow({ id: 'b1' })]);
+    const subscribeBriefs = vi.fn().mockImplementation(async (_cb, onSubError) => {
+      onSubError?.('Realtime subscription encountered an error.');
+      return () => {};
+    });
+    const onOrders = vi.fn();
+    const onError = vi.fn();
+
+    subscribeSupabaseOrderList({
+      onOrders,
+      onError,
+      listBriefs,
+      subscribeBriefs,
+    });
+
+    await vi.waitFor(() => {
+      expect(onError).toHaveBeenCalledWith('Realtime subscription encountered an error.');
+    });
+  });
 });

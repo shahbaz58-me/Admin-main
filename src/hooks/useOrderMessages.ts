@@ -19,6 +19,22 @@ export interface MappedOrderMessage extends Message {
 
 type SupabaseMessageRow = Tables<'messages'>;
 
+function formatMessageError(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message.trim();
+  }
+  if (error && typeof error === 'object') {
+    const rec = error as Record<string, unknown>;
+    const parts = [rec.message, rec.code, rec.details, rec.hint].filter(
+      (value): value is string => typeof value === 'string' && Boolean(value.trim())
+    );
+    if (parts.length > 0) {
+      return parts.join(' · ');
+    }
+  }
+  return fallback;
+}
+
 function normalizeAttachments(
   raw: unknown
 ): { name: string; url: string; size?: string; storagePath?: string }[] {
@@ -112,6 +128,7 @@ export function useOrderMessages(
   const { user, isAdmin } = useAuth();
   const [messages, setMessages] = useState<MappedOrderMessage[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
   const markingReadRef = useRef<boolean>(false);
 
   const briefId =
@@ -119,9 +136,35 @@ export function useOrderMessages(
       ? sourceBriefId.trim()
       : orderId;
 
+  const refreshMessages = useCallback(async () => {
+    if (!briefId || !isAdmin || !supabase) {
+      setMessages([]);
+      setLoading(false);
+      return;
+    }
+
+    const { data, error: fetchError } = await supabase
+      .from('messages')
+      .select('*')
+      .eq('brief_id', briefId)
+      .order('created_at', { ascending: true });
+
+    if (fetchError) {
+      const formatted = formatMessageError(fetchError, 'Failed to load chat thread.');
+      setError(formatted);
+      setLoading(false);
+      return;
+    }
+
+    setError(null);
+    setMessages((data ?? []).map((row) => mapSupabaseMessage(row, briefId)));
+    setLoading(false);
+  }, [briefId, isAdmin]);
+
   useEffect(() => {
     if (!briefId || !isAdmin || !supabase) {
       setMessages([]);
+      setError(null);
       setLoading(false);
       return;
     }
@@ -129,27 +172,29 @@ export function useOrderMessages(
     let active = true;
     const client = supabase;
     setLoading(true);
+    setError(null);
 
-    const refreshMessages = async () => {
-      const { data, error } = await client
+    const loadInitial = async () => {
+      const { data, error: fetchError } = await client
         .from('messages')
         .select('*')
         .eq('brief_id', briefId)
         .order('created_at', { ascending: true });
 
       if (!active) return;
-      if (error) {
-        console.error('Failed to load admin messages from Supabase:', error);
+      if (fetchError) {
+        setError(formatMessageError(fetchError, 'Failed to load admin messages from Supabase.'));
         setMessages([]);
         setLoading(false);
         return;
       }
 
+      setError(null);
       setMessages((data ?? []).map((row) => mapSupabaseMessage(row, briefId)));
       setLoading(false);
     };
 
-    void refreshMessages();
+    void loadInitial();
 
     const channel = client
       .channel(`admin-brief-messages-${briefId}`)
@@ -162,10 +207,22 @@ export function useOrderMessages(
           filter: `brief_id=eq.${briefId}`,
         },
         () => {
-          void refreshMessages();
+          if (active) {
+            void loadInitial();
+          }
         }
       )
-      .subscribe();
+      .subscribe((status, subErr) => {
+        if (!active) return;
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          setError(
+            formatMessageError(
+              subErr,
+              `Chat realtime channel ${status === 'TIMED_OUT' ? 'timed out' : 'disconnected'}.`
+            )
+          );
+        }
+      });
 
     return () => {
       active = false;
@@ -178,10 +235,13 @@ export function useOrderMessages(
       content: string,
       attachments: { name: string; url: string; size?: string; storagePath?: string }[] = []
     ) => {
-      if (!briefId || !content.trim() || !user?.uid) return;
-
+      if (!isAdmin || !user?.uid) {
+        throw new Error('Authorized admin session required to send messages.');
+      }
       const trimmedContent = content.trim().slice(0, 2000);
-      const { error } = await requireSupabase()
+      if (!briefId || (!trimmedContent && attachments.length === 0)) return;
+
+      const { data, error: insertError } = await requireSupabase()
         .from('messages')
         .insert({
           brief_id: briefId,
@@ -189,25 +249,33 @@ export function useOrderMessages(
           sender_role: 'admin',
           sender_name: (user.displayName || 'Press Ready Studio Admin').slice(0, 100),
           content: trimmedContent,
-          // Match the allowed public.messages.kind constraint.
           kind: 'message',
           attachments: attachments as unknown as NonNullable<Json>,
           admin_read_at: new Date().toISOString(),
           client_read_at: null,
-        });
+        })
+        .select('*')
+        .single();
 
-      if (error) {
-        const details = [error.message, error.code, error.details]
-          .filter((value): value is string => typeof value === 'string' && value.trim())
-          .join(' · ');
-        throw new Error(details || 'Supabase rejected the chat message.');
+      if (insertError) {
+        throw new Error(formatMessageError(insertError, 'Supabase rejected the chat message.'));
+      }
+
+      setError(null);
+      if (data) {
+        const mapped = mapSupabaseMessage(data, briefId);
+        setMessages((prev) =>
+          prev.some((m) => m.id === mapped.id) ? prev : [...prev, mapped]
+        );
+      } else {
+        await refreshMessages();
       }
     },
-    [briefId, user?.uid, user?.displayName]
+    [briefId, isAdmin, user?.uid, user?.displayName, refreshMessages]
   );
 
   const markAllAsRead = useCallback(async () => {
-    if (!briefId || messages.length === 0 || markingReadRef.current) return;
+    if (!briefId || !isAdmin || messages.length === 0 || markingReadRef.current) return;
 
     const unreadClientMessages = messages.filter(
       (message) => message.senderRole !== 'admin' && !message.readByAdmin
@@ -217,22 +285,23 @@ export function useOrderMessages(
     markingReadRef.current = true;
     try {
       const unreadIds = unreadClientMessages.map((message) => message.id);
-      const { error } = await requireSupabase()
+      const { error: updateError } = await requireSupabase()
         .from('messages')
         .update({ admin_read_at: new Date().toISOString() })
         .in('id', unreadIds);
 
-      if (error) throw error;
-    } catch (error) {
-      console.warn('Could not mark Supabase messages as read:', error);
+      if (updateError) throw updateError;
+    } catch (err) {
+      console.warn('Could not mark Supabase messages as read:', err);
     } finally {
       markingReadRef.current = false;
     }
-  }, [briefId, messages]);
+  }, [briefId, isAdmin, messages]);
 
   return {
     messages,
     loading,
+    error,
     sendMessage,
     markAllAsRead,
   };

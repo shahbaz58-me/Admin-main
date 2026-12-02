@@ -1,30 +1,59 @@
 import { requireSupabase } from './supabase';
 import type { Tables, TablesInsert } from './supabase.types';
 
-export type AdminBriefRow = Tables<'briefs'>;
+export type AdminBriefRow = Tables<'briefs'> & {
+  private_payment_reference?: string | null;
+};
 
-async function attachAdminPrivateNotes(rows: AdminBriefRow[]): Promise<AdminBriefRow[]> {
-  if (rows.length === 0) return rows;
+function formatSupabaseWorkflowError(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message.trim();
+  }
+  if (error && typeof error === 'object') {
+    const rec = error as Record<string, unknown>;
+    const parts = [rec.message, rec.code, rec.details, rec.hint].filter(
+      (value): value is string => typeof value === 'string' && Boolean(value.trim())
+    );
+    if (parts.length > 0) {
+      return parts.join(' · ');
+    }
+  }
+  return fallback;
+}
+
+async function attachAdminPrivateNotes(rows: Tables<'briefs'>[]): Promise<AdminBriefRow[]> {
+  if (rows.length === 0) return [];
 
   const { data, error } = await requireSupabase()
     .from('brief_admin_private')
-    .select('brief_id, internal_admin_notes')
+    .select('brief_id, internal_admin_notes, payment_reference')
     .in('brief_id', rows.map((row) => row.id));
   if (error) throw error;
 
-  const notesByBriefId = new Map<string, string>(
-    (data ?? []).map((item) => [item.brief_id, item.internal_admin_notes] as const)
+  const privateByBriefId = new Map<
+    string,
+    { internal_admin_notes: string; payment_reference: string | null }
+  >(
+    (data ?? []).map((item) => [
+      item.brief_id,
+      {
+        internal_admin_notes: item.internal_admin_notes,
+        payment_reference: item.payment_reference ?? null,
+      },
+    ])
   );
 
-  // admin_notes is a compatibility field for the existing Admin UI model.
-  // Its database column is kept empty; the actual value comes from the admin-only table.
-  return rows.map((row) => ({
-    ...row,
-    admin_notes: notesByBriefId.get(row.id) ?? null,
-  }));
+  return rows.map((row) => {
+    const priv = privateByBriefId.get(row.id);
+    return {
+      ...row,
+      admin_notes: priv?.internal_admin_notes ?? null,
+      private_payment_reference: priv?.payment_reference ?? null,
+    };
+  });
 }
 
-export async function adminListBriefs() {
+export async function adminListBriefs(): Promise<AdminBriefRow[]> {
   const { data, error } = await requireSupabase()
     .from('briefs')
     .select('*')
@@ -32,6 +61,7 @@ export async function adminListBriefs() {
   if (error) throw error;
   return attachAdminPrivateNotes(data ?? []);
 }
+
 export async function adminSetBriefStatus(id: string, status: string, adminNotes?: string) {
   if (status === 'Order In Progress') {
     const { data, error } = await requireSupabase().rpc('admin_start_order', { p_brief_id: id });
@@ -99,49 +129,158 @@ export async function adminSendPaymentRequest(input: {
   return data;
 }
 
+export async function adminVerifyPayment(briefId: string, paymentReference?: string | null) {
+  const cleanRef = paymentReference?.trim() || null;
+  const { data, error } = await requireSupabase().rpc('admin_verify_payment', {
+    p_brief_id: briefId,
+    p_payment_reference: cleanRef,
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function adminPublishDelivery(input: {
+  briefId: string;
+  name: string;
+  storagePath: string;
+  contentType: string;
+  sizeBytes: number;
+  isPreview?: boolean;
+  notes?: string | null;
+  idempotencyKey?: string | null;
+  publishForReview?: boolean;
+}) {
+  const { data, error } = await requireSupabase().rpc('admin_publish_delivery', {
+    p_brief_id: input.briefId,
+    p_name: input.name,
+    p_storage_path: input.storagePath,
+    p_content_type: input.contentType,
+    p_size_bytes: input.sizeBytes,
+    p_is_preview: input.isPreview ?? false,
+    p_notes: input.notes ?? null,
+    p_idempotency_key: input.idempotencyKey ?? null,
+    ...(input.publishForReview ? { p_publish_for_review: true } : {}),
+  });
+  if (error) throw error;
+  return data;
+}
+
 export async function adminAddMessage(input: TablesInsert<'messages'>) {
   const { data, error } = await requireSupabase().from('messages').insert(input).select().single();
   if (error) throw error;
   return data;
 }
 
-
-/** Subscribe to the admin order list; fetch once immediately to avoid missing the initial state. */
-export async function adminSubscribeBriefs(callback: (rows: AdminBriefRow[]) => void) {
+export async function adminSubscribeBriefs(
+  callback: (rows: AdminBriefRow[]) => void,
+  onError?: (message: string) => void
+) {
   const client = requireSupabase();
+  let active = true;
+
   const refresh = async () => {
-    const { data, error } = await client.from('briefs').select('*').order('created_at', { ascending: false });
-    if (error) return;
     try {
-      callback(await attachAdminPrivateNotes(data ?? []));
-    } catch {
-      // Preserve the last known list if the private-note query temporarily fails.
+      const { data, error } = await client
+        .from('briefs')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (!active) return;
+      if (error) {
+        onError?.(formatSupabaseWorkflowError(error, 'Failed to sync briefs from Supabase.'));
+        return;
+      }
+      const hydrated = await attachAdminPrivateNotes(data ?? []);
+      if (!active) return;
+      callback(hydrated);
+    } catch (err) {
+      if (!active) return;
+      onError?.(formatSupabaseWorkflowError(err, 'Failed to load private admin notes.'));
     }
   };
+
   void refresh();
-  const channel = client.channel('admin-brief-list')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'briefs' }, async () => { await refresh(); })
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'brief_admin_private' }, async () => { await refresh(); })
-    .subscribe();
-  return () => { void client.removeChannel(channel); };
+  const channel = client
+    .channel('admin-brief-list')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'briefs' }, async () => {
+      await refresh();
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'brief_admin_private' }, async () => {
+      await refresh();
+    })
+    .subscribe((status, err) => {
+      if (!active) return;
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        onError?.(
+          formatSupabaseWorkflowError(
+            err,
+            `Realtime subscription ${status === 'TIMED_OUT' ? 'timed out' : 'encountered an error'}.`
+          )
+        );
+      }
+    });
+
+  return () => {
+    active = false;
+    void client.removeChannel(channel);
+  };
 }
 
-/** Subscribe to the selected order; initial fetch is performed before relying on events. */
-export async function adminSubscribeBrief(id: string, callback: (row: AdminBriefRow | null) => void) {
+export async function adminSubscribeBrief(
+  id: string,
+  callback: (row: AdminBriefRow | null) => void,
+  onError?: (message: string) => void
+) {
   const client = requireSupabase();
+  let active = true;
+
   const refresh = async () => {
-    const { data, error } = await client.from('briefs').select('*').eq('id', id).maybeSingle();
-    if (error) return;
     try {
-      callback(data ? (await attachAdminPrivateNotes([data]))[0] : null);
-    } catch {
-      // Preserve the last known record if the private-note query temporarily fails.
+      const { data, error } = await client.from('briefs').select('*').eq('id', id).maybeSingle();
+      if (!active) return;
+      if (error) {
+        onError?.(formatSupabaseWorkflowError(error, 'Failed to load brief details.'));
+        return;
+      }
+      const hydrated = data ? (await attachAdminPrivateNotes([data]))[0] : null;
+      if (!active) return;
+      callback(hydrated);
+    } catch (err) {
+      if (!active) return;
+      onError?.(formatSupabaseWorkflowError(err, 'Failed to load private brief notes.'));
     }
   };
+
   void refresh();
-  const channel = client.channel('admin-brief:'+id)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'briefs', filter: 'id=eq.'+id }, async () => { await refresh(); })
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'brief_admin_private', filter: 'brief_id=eq.'+id }, async () => { await refresh(); })
-    .subscribe();
-  return () => { void client.removeChannel(channel); };
+  const channel = client
+    .channel('admin-brief:' + id)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'briefs', filter: 'id=eq.' + id },
+      async () => {
+        await refresh();
+      }
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'brief_admin_private', filter: 'brief_id=eq.' + id },
+      async () => {
+        await refresh();
+      }
+    )
+    .subscribe((status, err) => {
+      if (!active) return;
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        onError?.(
+          formatSupabaseWorkflowError(
+            err,
+            `Realtime brief subscription ${status === 'TIMED_OUT' ? 'timed out' : 'errored'}.`
+          )
+        );
+      }
+    });
+
+  return () => {
+    active = false;
+    void client.removeChannel(channel);
+  };
 }

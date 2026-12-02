@@ -143,12 +143,13 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
   // Live order chat
   const parentCol = resolveOrderCollection(order.id);
-  const { messages, loading: messagesLoading, sendMessage, markAllAsRead } = useOrderMessages(
-    order.id,
-    parentCol,
-    order.sourceBriefId,
-    order.clientEmail
-  );
+  const {
+    messages,
+    loading: messagesLoading,
+    error: messagesError,
+    sendMessage,
+    markAllAsRead,
+  } = useOrderMessages(order.id, parentCol, order.sourceBriefId, order.clientEmail);
   const [chatInput, setChatInput] = useState('');
   const [sendingMsg, setSendingMsg] = useState(false);
 
@@ -364,7 +365,17 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
   const showError = (err: unknown) => {
     setFeedbackSuccess(null);
-    setFeedbackError(err instanceof Error ? err.message : String(err));
+    if (err instanceof Error) {
+      setFeedbackError(err.message);
+    } else if (err && typeof err === 'object') {
+      const rec = err as Record<string, unknown>;
+      const parts = [rec.message, rec.error, rec.code, rec.details, rec.hint].filter(
+        (v): v is string => typeof v === 'string' && Boolean(v.trim())
+      );
+      setFeedbackError(parts.length > 0 ? parts.join(' · ') : JSON.stringify(err));
+    } else {
+      setFeedbackError(String(err));
+    }
   };
 
   const copyToClipboard = (text: string, field: string) => {
@@ -2007,6 +2018,12 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
               </div>
 
               <div className="flex-1 p-5 overflow-y-auto space-y-3 bg-[#F5F5F7]/40">
+                {messagesError && (
+                  <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span>{messagesError}</span>
+                  </div>
+                )}
                 {messagesLoading ? (
                   <div className="py-12 text-center text-xs text-[#86868B]">Loading chat thread...</div>
                 ) : messages.length === 0 ? (

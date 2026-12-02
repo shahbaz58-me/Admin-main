@@ -315,8 +315,7 @@ export function mapSupabaseBriefToOrder(row: AdminBriefRow): Order {
       ? parseIsoTimestamp(row.payment_verified_at, '')
       : undefined,
     paymentVerifiedBy: row.payment_verified_by?.trim() || undefined,
-    paymentReference:
-      readFirstNonEmptyString(briefData, ['paymentReference', 'payment_reference']) || undefined,
+    paymentReference: row.private_payment_reference?.trim() || undefined,
     clientPaymentConfirmedAt: clientPaymentConfirmedAtRaw
       ? parseIsoTimestamp(clientPaymentConfirmedAtRaw, '')
       : undefined,
@@ -357,9 +356,7 @@ export function mapSupabaseBriefToOrder(row: AdminBriefRow): Order {
     acceptedAt: row.accepted_at ? parseIsoTimestamp(row.accepted_at, '') : undefined,
     clientAcceptanceNotes,
     clientFeedback: clientAcceptanceNotes,
-    internalAdminNotes:
-      row.admin_notes ??
-      readFirstNonEmptyString(briefData, ['internalAdminNotes', 'admin_notes']),
+    internalAdminNotes: row.admin_notes ?? '',
     createdAt,
     updatedAt,
   };

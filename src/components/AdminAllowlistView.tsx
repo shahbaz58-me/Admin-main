@@ -10,8 +10,7 @@ import {
   Database,
 } from 'lucide-react';
 import { requireSupabase, supabase } from '../lib/supabase';
-import { SUPER_ADMIN_EMAIL } from '../lib/adminAuth';
-import { normalizeEmail, validateAdminInviteInput } from '../lib/validation';
+import { validateAdminInviteInput } from '../lib/validation';
 import { useAuth } from '../context/AuthContext';
 import { AdminUser } from '../types';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -19,6 +18,12 @@ import { ConfirmDialog } from './ConfirmDialog';
 interface SupabaseAdminEntry extends AdminUser {
   username?: string;
   isActive: boolean;
+}
+
+function buildAdminUsername(email: string): string {
+  const localPart = email.split('@')[0] || 'admin';
+  const sanitized = localPart.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64);
+  return sanitized.length >= 3 ? sanitized : `adm_${sanitized}`.slice(0, 64);
 }
 
 export const AdminAllowlistView: React.FC = () => {
@@ -67,21 +72,22 @@ export const AdminAllowlistView: React.FC = () => {
       const merged = new Map<string, SupabaseAdminEntry>();
 
       (adminRows ?? []).forEach((row) => {
-        const linkedProfile = row.user_id ? profileById.get(row.user_id) : undefined;
+        const uid = row.user_id || '';
+        if (!uid) return;
+        const linkedProfile = profileById.get(uid);
         const resolvedRole: AdminUser['role'] =
           row.role === 'superadmin' || row.role === 'designer' ? row.role : 'admin';
-        const resolvedEmail =
-          linkedProfile?.email ||
-          (row.username?.toLowerCase() === 'pressadmin' ? SUPER_ADMIN_EMAIL : row.username || row.id);
+        const rowEmail = typeof row.email === 'string' && row.email.trim() ? row.email.trim() : '';
+        const resolvedEmail = linkedProfile?.email || rowEmail || row.username || uid;
 
-        merged.set(row.user_id || row.id, {
-          id: row.user_id || row.id,
+        merged.set(uid, {
+          id: uid,
           email: resolvedEmail,
           username: row.username || undefined,
           role: resolvedRole,
           addedAt: row.created_at || '',
-          addedBy: 'Supabase Admin Setup',
-          isActive: row.is_active !== false,
+          addedBy: 'Supabase Admin Directory',
+          isActive: row.is_active !== false && Boolean(linkedProfile),
         });
       });
 
@@ -90,10 +96,10 @@ export const AdminAllowlistView: React.FC = () => {
           merged.set(p.id, {
             id: p.id,
             email: p.email,
-            role: p.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() ? 'superadmin' : 'admin',
+            role: 'admin',
             addedAt: p.created_at,
-            addedBy: 'Supabase Profiles',
-            isActive: true,
+            addedBy: 'Supabase Profiles (Pending admins row)',
+            isActive: false,
           });
         }
       });
@@ -118,7 +124,6 @@ export const AdminAllowlistView: React.FC = () => {
     const validation = validateAdminInviteInput({
       email: newEmail,
       role: newRole,
-      primaryAdminEmail: SUPER_ADMIN_EMAIL,
       addedBy: adminEmail || 'Super Admin',
     });
 
@@ -149,6 +154,11 @@ export const AdminAllowlistView: React.FC = () => {
         return;
       }
 
+      if (profile.id === user?.uid) {
+        setErrorMsg('Cannot modify your own active administrator role from this form.');
+        return;
+      }
+
       const { error: updateProfileErr } = await client
         .from('profiles')
         .update({ role: 'admin', updated_at: new Date().toISOString() })
@@ -161,7 +171,8 @@ export const AdminAllowlistView: React.FC = () => {
       const { error: upsertAdminErr } = await client.from('admins').upsert(
         {
           user_id: profile.id,
-          username: targetEmail.split('@')[0],
+          email: targetEmail,
+          username: buildAdminUsername(targetEmail),
           role: validation.record.role,
           is_active: true,
           updated_at: new Date().toISOString(),
@@ -191,8 +202,9 @@ export const AdminAllowlistView: React.FC = () => {
     setErrorMsg(null);
     setSuccessMsg(null);
 
-    if (normalizeEmail(revokeTarget.email) === normalizeEmail(SUPER_ADMIN_EMAIL)) {
-      setErrorMsg('Cannot remove the primary Super Admin.');
+    const targetEntry = admins.find((a) => a.id === revokeTarget.id);
+    if (revokeTarget.id === user?.uid || targetEntry?.role === 'superadmin') {
+      setErrorMsg('Cannot revoke a superadmin or your own active session.');
       setRevokeTarget(null);
       return;
     }
@@ -201,10 +213,12 @@ export const AdminAllowlistView: React.FC = () => {
     try {
       const client = requireSupabase();
 
-      await client
+      const { error: adminErr } = await client
         .from('admins')
         .update({ is_active: false, updated_at: new Date().toISOString() })
         .eq('user_id', revokeTarget.id);
+
+      if (adminErr) throw adminErr;
 
       const { error: profileErr } = await client
         .from('profiles')
@@ -278,7 +292,7 @@ export const AdminAllowlistView: React.FC = () => {
         </div>
       </div>
 
-      {/* Primary Super Admin Card */}
+      {/* Authenticated Session Summary Card */}
       <div className="p-5 bg-white border border-black/[0.06] rounded-2xl flex items-center justify-between gap-4 shadow-[0_2px_8px_rgba(0,0,0,0.02)]">
         <div className="flex items-center gap-3.5">
           <div className="w-9 h-9 rounded-xl bg-black/[0.04] border border-black/[0.06] flex items-center justify-center text-[#1D1D1F] font-bold text-xs shrink-0 font-mono">
@@ -286,13 +300,15 @@ export const AdminAllowlistView: React.FC = () => {
           </div>
           <div>
             <div className="flex items-center gap-2.5">
-              <span className="text-xs font-semibold text-[#1D1D1F] font-mono">{SUPER_ADMIN_EMAIL}</span>
+              <span className="text-xs font-semibold text-[#1D1D1F] font-mono">
+                {adminEmail || user?.email || 'Verified Session'}
+              </span>
               <span className="text-[11px] px-2 py-0.5 rounded-full font-medium bg-[#1D1D1F] text-white">
-                Primary Super Admin
+                Current Verified Admin
               </span>
             </div>
             <p className="text-[11px] text-[#86868B] mt-0.5">
-              Root administrator enforced via <code className="text-[#1D1D1F] font-mono font-medium">public.admins</code>, <code className="text-[#1D1D1F] font-mono font-medium">public.profiles</code>, and Supabase RLS.
+              Authorization verified against <code className="text-[#1D1D1F] font-mono font-medium">public.admins</code>, <code className="text-[#1D1D1F] font-mono font-medium">public.profiles</code>, confirmed email, and Supabase RLS.
             </p>
           </div>
         </div>
@@ -373,9 +389,7 @@ export const AdminAllowlistView: React.FC = () => {
         ) : (
           <div className="divide-y divide-black/[0.04]">
             {admins.map((admin) => {
-              const isPrimary =
-                admin.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() ||
-                admin.username?.toLowerCase() === 'pressadmin';
+              const isProtectedSuperAdmin = admin.role === 'superadmin';
               const isSelf = user?.uid === admin.id;
               return (
                 <div key={admin.id} className="p-4 flex items-center justify-between">
@@ -405,7 +419,7 @@ export const AdminAllowlistView: React.FC = () => {
                     <span className="text-[11px] px-2.5 py-0.5 rounded-full font-mono font-medium bg-black/[0.04] text-[#1D1D1F] border border-black/[0.06]">
                       {admin.role}
                     </span>
-                    {!isPrimary && !isSelf && admin.isActive && (
+                    {!isProtectedSuperAdmin && !isSelf && admin.isActive && (
                       <button
                         onClick={() =>
                           setRevokeTarget({ id: admin.id, email: admin.email })

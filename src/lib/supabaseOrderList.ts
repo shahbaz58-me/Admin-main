@@ -32,7 +32,10 @@ export interface SubscribeSupabaseOrderListOptions {
   onOrders: (orders: Order[], collectionMap: Map<string, 'orders' | 'briefs'>) => void;
   onError: (message: string) => void;
   listBriefs?: () => Promise<AdminBriefRow[]>;
-  subscribeBriefs?: (callback: (rows: AdminBriefRow[]) => void) => Promise<() => void>;
+  subscribeBriefs?: (
+    callback: (rows: AdminBriefRow[]) => void,
+    onError?: (message: string) => void
+  ) => Promise<() => void>;
 }
 
 export function subscribeSupabaseOrderList({
@@ -56,9 +59,15 @@ export function subscribeSupabaseOrderList({
       if (!active) return;
       applyRows(initialRows);
 
-      const cleanup = await subscribeBriefs((rows) => {
-        applyRows(rows);
-      });
+      const cleanup = await subscribeBriefs(
+        (rows) => {
+          applyRows(rows);
+        },
+        (message) => {
+          if (!active) return;
+          onError(message);
+        }
+      );
       if (!active) {
         cleanup();
       } else {

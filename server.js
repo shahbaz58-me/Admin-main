@@ -58,6 +58,29 @@ function normalizeOrderStatus(rawStatus) {
       return "Under Review";
   }
 }
+function normalizePaymentStatus(rawPaymentStatus) {
+  if (typeof rawPaymentStatus !== "string") return "Unquoted";
+  const normalized = rawPaymentStatus.trim().toLowerCase().replace(/[_\-]+/g, " ").replace(/\s+/g, " ");
+  switch (normalized) {
+    case "unquoted":
+      return "Unquoted";
+    case "quote sent":
+      return "Quote Sent";
+    case "pending payment":
+    case "payment pending":
+    case "pending":
+      return "Pending Payment";
+    case "paid":
+    case "verified":
+      return "Paid";
+    case "waived":
+      return "Waived";
+    case "refunded":
+      return "Refunded";
+    default:
+      return "Unquoted";
+  }
+}
 function normalizeCurrency(rawCurrency) {
   if (typeof rawCurrency === "string" && SUPPORTED_CURRENCIES.includes(rawCurrency)) {
     return rawCurrency;
@@ -70,17 +93,6 @@ function isValidHttpsUrl(rawUrl) {
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === "https:" && Boolean(parsed.hostname) && parsed.hostname.includes(".");
-  } catch {
-    return false;
-  }
-}
-function isSafeExternalUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== "string") return false;
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
   } catch {
     return false;
   }
@@ -99,19 +111,23 @@ function isValidEmail(email) {
   if (!clean || clean.length > 128) return false;
   return isLowercaseEmailId(clean);
 }
-function isValidOrderStoragePath(storagePath) {
-  if (!storagePath || typeof storagePath !== "string") return false;
-  const trimmed = storagePath.trim();
-  if (!trimmed || trimmed.includes("..")) return false;
-  return /^(briefs|orders)\/[a-zA-Z0-9_-]{1,128}\/(deliverables|proofs|references|attachments)\/[a-zA-Z0-9._-]{1,256}$/.test(
-    trimmed
-  ) || /^[0-9a-fA-F-]{36}\/(deliverables|proofs|references|attachments)\/[a-zA-Z0-9._-]{1,256}$/.test(
-    trimmed
-  );
-}
 function validatePaymentRequestInput(input) {
-  if (input.orderStatus === "Completed") {
+  const statusStr = String(input.orderStatus || "").trim();
+  const paymentStr = String(input.paymentStatus || "").trim().toLowerCase();
+  if (statusStr === "Completed" || statusStr === "Order Completed") {
     return { valid: false, error: "Order is already completed and locked." };
+  }
+  if (statusStr === "In Progress" || statusStr === "Order In Progress" || statusStr === "Delivered" || statusStr === "Order Delivered" || statusStr === "Ready for Review" || statusStr === "In Revision" || statusStr === "Revision" || statusStr === "Revision Requested") {
+    return {
+      valid: false,
+      error: "Cannot update quote or revert to Payment Pending after production has started."
+    };
+  }
+  if (paymentStr === "paid" || paymentStr === "verified" || paymentStr === "waived") {
+    return {
+      valid: false,
+      error: "Payment has already been verified or waived for this order."
+    };
   }
   if (!Number.isFinite(input.amount) || input.amount <= 0) {
     return { valid: false, error: "Project Fee must be greater than 0." };
@@ -141,43 +157,18 @@ function validatePaymentRequestInput(input) {
   return { valid: true };
 }
 function validatePaymentVerification(order) {
-  if (order.status === "Completed") {
+  const normalizedStatus = String(order.status || "").trim();
+  const normalizedPayment = String(order.paymentStatus || "").trim().toLowerCase();
+  if (normalizedStatus === "Completed" || normalizedStatus === "Order Completed") {
     return { valid: false, error: "Order is already completed." };
   }
-  if (order.paymentStatus === "Paid") {
-    return { valid: false, error: "Payment has already been verified for this order." };
+  if (order.paymentStatus === "Paid" || order.paymentStatus === "Waived" || normalizedPayment === "verified" || normalizedPayment === "paid" || normalizedPayment === "waived") {
+    return { valid: false, error: "Payment has already been verified or waived for this order." };
   }
   if (!Number.isFinite(order.quoteAmount) || order.quoteAmount <= 0) {
     return {
       valid: false,
       error: "Set a Project Fee and send a payment request before verifying payment."
-    };
-  }
-  return { valid: true };
-}
-function isPaymentCleared(paymentStatus) {
-  return paymentStatus === "Paid" || paymentStatus === "Waived";
-}
-function validateRevisionResubmit(order) {
-  if (order.status === "Completed") {
-    return { valid: false, error: "Order is already completed and locked by the client." };
-  }
-  if (!isPaymentCleared(order.paymentStatus)) {
-    return {
-      valid: false,
-      error: "Payment must be verified (Paid) or Waived before resubmitting deliverables."
-    };
-  }
-  if (order.status !== "In Revision") {
-    return {
-      valid: false,
-      error: "Only orders currently In Revision can be resubmitted."
-    };
-  }
-  if (!order.deliverables || order.deliverables.length === 0) {
-    return {
-      valid: false,
-      error: "Upload at least one revised deliverable file before marking Revision Completed / Resubmit."
     };
   }
   return { valid: true };
@@ -197,49 +188,6 @@ function appendActivityEvent(existingHistory, entry) {
       timestamp
     }
   ];
-}
-function appendDeliverablesUnique(existing, incoming) {
-  const result = Array.isArray(existing) ? [...existing] : [];
-  for (const item of incoming) {
-    const isDuplicate = result.some(
-      (d) => d.id === item.id || d.name === item.name && d.version === item.version && (d.storagePath ? d.storagePath === item.storagePath : d.url === item.url)
-    );
-    if (!isDuplicate) {
-      result.push(item);
-    }
-  }
-  return result;
-}
-function resolveOpenRevisions(existing, resolvedBy, resolutionNotes) {
-  const list = Array.isArray(existing) ? [...existing] : [];
-  const resolvedAt = (/* @__PURE__ */ new Date()).toISOString();
-  return list.map(
-    (rev) => rev.status === "open" ? {
-      ...rev,
-      status: "resolved",
-      resolvedAt,
-      resolvedBy,
-      resolutionNotes: resolutionNotes || rev.resolutionNotes || "Revised deliverables uploaded and resubmitted."
-    } : rev
-  );
-}
-var PRODUCTION_AND_DELIVERY_STATUSES = /* @__PURE__ */ new Set([
-  "In Progress",
-  "Delivered",
-  "In Revision",
-  "Completed"
-]);
-function validateStatusTransition(currentStatus, targetStatus, paymentStatus) {
-  if (currentStatus === "Completed") {
-    return { valid: false, error: "Completed orders are locked and cannot be modified." };
-  }
-  if (targetStatus !== currentStatus && PRODUCTION_AND_DELIVERY_STATUSES.has(targetStatus) && !isPaymentCleared(paymentStatus)) {
-    return {
-      valid: false,
-      error: `Payment must be manually verified (Paid) or Waived before moving this order to ${targetStatus}. Use the Payment tab -> Verify Payment.`
-    };
-  }
-  return { valid: true };
 }
 function validateDeliveryTime(raw, required = false) {
   const clean = typeof raw === "string" ? raw.trim() : "";
@@ -279,148 +227,6 @@ function validateNumberOfRevisions(raw) {
   }
   return { valid: true, value: num };
 }
-function parseUrlListInput(raw) {
-  const entries = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(/[\r\n]+/) : [];
-  const seen = /* @__PURE__ */ new Set();
-  const result = [];
-  for (const item of entries) {
-    if (typeof item !== "string") continue;
-    const trimmed = item.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    result.push(trimmed);
-  }
-  return result;
-}
-function inferDeliverableFileNameFromUrl(rawUrl, fallbackPrefix = "print_ready_file") {
-  try {
-    const parsed = new URL(rawUrl.trim());
-    const rawPath = parsed.pathname.split("/").pop() || "";
-    const decoded = decodeURIComponent(rawPath);
-    const tail = decoded.split("/").pop() || "";
-    const cleaned = tail.replace(/^\d+_[a-z0-9]+_/i, "").trim();
-    if (cleaned && cleaned.length <= 128) {
-      return cleaned;
-    }
-  } catch {
-  }
-  return fallbackPrefix;
-}
-function inferDeliverableFileType(nameOrUrl) {
-  const clean = nameOrUrl.split("?")[0].toLowerCase();
-  if (/\.ai$/i.test(clean)) return "Adobe Illustrator (.AI)";
-  if (/\.eps$/i.test(clean)) return "EPS Vector (.EPS)";
-  if (/\.pdf$/i.test(clean)) return "Print-Ready PDF (.PDF)";
-  if (/\.png$/i.test(clean)) return "300 DPI PNG (.PNG)";
-  if (/\.svg$/i.test(clean)) return "Vector SVG (.SVG)";
-  if (/\.dst$/i.test(clean)) return "Embroidery (.DST)";
-  if (/\.(jpe?g|webp)$/i.test(clean)) return "Proof Preview Image";
-  return "Final Print-Ready File";
-}
-function validateDeliverablesAndProofInput(input) {
-  if (input.order.status === "Completed") {
-    return { valid: false, error: "Completed orders are locked and cannot be modified." };
-  }
-  const cleanProofUrl = typeof input.watermarkedProofUrl === "string" ? input.watermarkedProofUrl.trim() : "";
-  if (cleanProofUrl && !isValidHttpsUrl(cleanProofUrl)) {
-    return {
-      valid: false,
-      error: "Watermarked Proof Preview URL must be a valid verified HTTPS URL."
-    };
-  }
-  const hasDirectProofUrl = input.proofUrl !== void 0;
-  const cleanDirectProofUrl = typeof input.proofUrl === "string" ? input.proofUrl.trim() : "";
-  if (cleanDirectProofUrl && !isValidHttpsUrl(cleanDirectProofUrl)) {
-    return {
-      valid: false,
-      error: "proofUrl must be a valid verified HTTPS URL."
-    };
-  }
-  const hasDirectFinalFilesUrl = input.finalFilesUrl !== void 0;
-  const cleanDirectFinalFilesUrl = typeof input.finalFilesUrl === "string" ? input.finalFilesUrl.trim() : "";
-  if (cleanDirectFinalFilesUrl && !isValidHttpsUrl(cleanDirectFinalFilesUrl)) {
-    return {
-      valid: false,
-      error: "finalFilesUrl must be a valid verified HTTPS URL."
-    };
-  }
-  const parsedFinalUrls = parseUrlListInput(input.finalPrintReadyUrls);
-  if (parsedFinalUrls.length > 25) {
-    return {
-      valid: false,
-      error: "You can attach up to 25 Final Print-Ready Files URLs per order."
-    };
-  }
-  for (const url of parsedFinalUrls) {
-    if (!isValidHttpsUrl(url)) {
-      return {
-        valid: false,
-        error: `Final Print-Ready File URL must be a valid verified HTTPS URL: ${url.slice(0, 80)}`
-      };
-    }
-  }
-  if ((parsedFinalUrls.length > 0 || Boolean(cleanDirectFinalFilesUrl)) && !isPaymentCleared(input.order.paymentStatus)) {
-    return {
-      valid: false,
-      error: "Payment must be manually verified (Paid) or Waived before saving Final Print-Ready Files URLs or finalFilesUrl. Use the Payment tab -> Verify Payment first."
-    };
-  }
-  if (input.setReadyForReview) {
-    const transitionCheck = validateStatusTransition(
-      input.order.status,
-      "Delivered",
-      input.order.paymentStatus
-    );
-    if (transitionCheck.valid === false) {
-      return transitionCheck;
-    }
-    const hasAnyFiles = Boolean(cleanProofUrl) || Boolean(cleanDirectProofUrl) || Boolean(cleanDirectFinalFilesUrl) || parsedFinalUrls.length > 0 || Array.isArray(input.order.deliverables) && input.order.deliverables.length > 0;
-    if (!hasAnyFiles) {
-      return {
-        valid: false,
-        error: "Provide a proofUrl, Watermarked Proof Preview URL, finalFilesUrl, or at least one Final Print-Ready File URL before setting status to Ready for Review."
-      };
-    }
-  }
-  return {
-    valid: true,
-    watermarkedProofUrl: cleanProofUrl,
-    finalPrintReadyUrls: parsedFinalUrls,
-    ...hasDirectProofUrl ? { proofUrl: cleanDirectProofUrl } : {},
-    ...hasDirectFinalFilesUrl ? { finalFilesUrl: cleanDirectFinalFilesUrl } : {}
-  };
-}
-function validateRevisionRequestInput(input) {
-  if (input.orderStatus === "Completed") {
-    return {
-      valid: false,
-      error: "Order has already been accepted and completed. No further revisions can be requested."
-    };
-  }
-  const clean = (input.feedback || "").trim();
-  if (!clean || clean.length < 5) {
-    return {
-      valid: false,
-      error: "Please provide detailed revision notes (minimum 5 characters)."
-    };
-  }
-  if (clean.length > 2e3) {
-    return {
-      valid: false,
-      error: "Revision notes must be 2,000 characters or fewer."
-    };
-  }
-  if (input.numberOfRevisions !== void 0 && input.numberOfRevisions !== null) {
-    const used = input.revisionHistory?.length || 0;
-    if (used >= input.numberOfRevisions) {
-      return {
-        valid: false,
-        error: `All included revisions have been used (${used}/${input.numberOfRevisions}). Contact studio to add revisions.`
-      };
-    }
-  }
-  return { valid: true, feedback: clean };
-}
 function validateReviewNote(note) {
   const clean = typeof note === "string" ? note.trim() : "";
   if (clean.length > 2e3) {
@@ -430,58 +236,6 @@ function validateReviewNote(note) {
 }
 
 // src/lib/syncMappers.ts
-function cleanString(value, maxLength) {
-  if (typeof value !== "string") return "";
-  const trimmed = value.trim();
-  return maxLength ? trimmed.slice(0, maxLength) : trimmed;
-}
-function parseSyncTimestamp(value, fallback) {
-  if (value && typeof value === "object" && "toDate" in value && typeof value.toDate === "function") {
-    return value.toDate().toISOString();
-  }
-  if (value && typeof value === "object") {
-    const record = value;
-    const seconds = typeof record._seconds === "number" ? record._seconds : typeof record.seconds === "number" ? record.seconds : null;
-    if (seconds !== null && Number.isFinite(seconds)) {
-      return new Date(seconds * 1e3).toISOString();
-    }
-  }
-  if (typeof value === "number" && Number.isFinite(value)) {
-    const ms = value < 1e12 ? value * 1e3 : value;
-    return new Date(ms).toISOString();
-  }
-  if (typeof value === "string" && value.trim()) {
-    const parsed = new Date(value);
-    if (!Number.isNaN(parsed.getTime())) {
-      return parsed.toISOString();
-    }
-    return value.trim();
-  }
-  return fallback;
-}
-function buildDeliverableSummaries(rawDeliverables) {
-  if (!Array.isArray(rawDeliverables)) return [];
-  const summaries = [];
-  for (let i = 0; i < rawDeliverables.length; i++) {
-    const item = rawDeliverables[i];
-    if (!item || typeof item !== "object") continue;
-    const d = item;
-    const summary = {
-      id: cleanString(d.id, 128) || `deliv_${i + 1}`,
-      name: cleanString(d.name, 128) || `deliverable_${i + 1}`,
-      version: typeof d.version === "number" && Number.isFinite(d.version) ? d.version : 1,
-      fileType: cleanString(d.fileType, 64) || "Print-Ready File",
-      fileSize: cleanString(d.fileSize, 32) || "",
-      uploadedAt: parseSyncTimestamp(d.uploadedAt, (/* @__PURE__ */ new Date()).toISOString())
-    };
-    const notes = cleanString(d.notes, 500);
-    if (notes) {
-      summary.notes = notes;
-    }
-    summaries.push(summary);
-  }
-  return summaries;
-}
 function sanitizeActivityHistoryForClient(rawHistory) {
   if (!Array.isArray(rawHistory)) return [];
   return rawHistory.filter((entry) => {
@@ -511,7 +265,7 @@ function sanitizeActivityHistoryForClient(rawHistory) {
 
 // src/lib/statusEmailNotifier.ts
 var DEFAULT_PORTAL_URL = "https://pressreadyart.com";
-function cleanString2(value, maxLength) {
+function cleanString(value, maxLength) {
   if (typeof value !== "string") return "";
   const trimmed = value.trim();
   return maxLength ? trimmed.slice(0, maxLength) : trimmed;
@@ -557,22 +311,22 @@ function resolveSafeHttpsUrl(rawUrl, fallback = DEFAULT_PORTAL_URL) {
 }
 function buildStatusNotificationEmail(params) {
   const rawEmail = params.orderData.clientEmail ?? params.orderData.email;
-  const to = cleanString2(rawEmail, 128).toLowerCase();
+  const to = cleanString(rawEmail, 128).toLowerCase();
   if (!isValidRecipientEmail(to)) {
     return null;
   }
-  const rawFrom = cleanString2(params.fromEmail, 128).toLowerCase();
+  const rawFrom = cleanString(params.fromEmail, 128).toLowerCase();
   const from = isValidRecipientEmail(rawFrom) ? rawFrom : "no-reply@pressreadyart.com";
-  const orderNumber = cleanString2(params.orderData.orderNumber || params.orderData.briefNumber, 32) || `PRA-${params.orderId.substring(0, 4).toUpperCase()}`;
-  const clientName = cleanString2(
+  const orderNumber = cleanString(params.orderData.orderNumber || params.orderData.briefNumber, 32) || `PRA-${params.orderId.substring(0, 4).toUpperCase()}`;
+  const clientName = cleanString(
     params.orderData.clientName || params.orderData.name || params.orderData.fullName,
     100
   ) || "Client";
-  const designName = cleanString2(
+  const designName = cleanString(
     params.orderData.designName || params.orderData.artworkTitle || params.orderData.projectTitle || params.orderData.title,
     128
   ) || "Artwork Project";
-  const paymentStatus = cleanString2(params.orderData.paymentStatus, 32);
+  const paymentStatus = cleanString(params.orderData.paymentStatus, 32);
   const paymentCleared = paymentStatus === "Paid" || paymentStatus === "Waived";
   const deliverableCount = paymentCleared && Array.isArray(params.orderData.deliverables) ? params.orderData.deliverables.length : 0;
   const safePortalUrl = resolveSafeHttpsUrl(params.portalUrl, DEFAULT_PORTAL_URL);
@@ -755,10 +509,15 @@ var MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 var DEFAULT_LONG_SIGNED_URL_SECONDS = 60 * 60 * 24 * 7;
 
 // server.ts
-var PRIMARY_ADMIN_EMAIL = "txrespect6@gmail.com";
 var SUPABASE_PROJECT_ID = "gjafmjbsnkkoofxhybky";
 var DEFAULT_SUPABASE_URL = "https://gjafmjbsnkkoofxhybky.supabase.co";
 var DEFAULT_SUPABASE_ANON_KEY = "sb_publishable_a-_vh2tKHtGhP6qY2Wh0BA_R7_KV297";
+var SENSITIVE_BRIEF_DATA_KEYS = [
+  "internalAdminNotes",
+  "admin_notes",
+  "paymentReference",
+  "payment_reference"
+];
 function getSupabaseServerConfig() {
   const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || DEFAULT_SUPABASE_URL).replace(/\/+$/, "");
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
@@ -787,6 +546,25 @@ function createServerSupabaseClient(bearerToken) {
     } : {}
   });
 }
+function createUserScopedSupabaseClient(bearerToken) {
+  const { url, anonKey } = getSupabaseServerConfig();
+  if (!url || !anonKey) {
+    throw Object.assign(new Error("Supabase auth credentials are not configured."), {
+      code: "SERVER_IAM_NOT_CONFIGURED"
+    });
+  }
+  return createClient2(url, anonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false
+    },
+    global: {
+      headers: {
+        Authorization: `Bearer ${bearerToken}`
+      }
+    }
+  });
+}
 function mapBriefRowToServerRecord(row) {
   const briefData = row.brief_data && typeof row.brief_data === "object" && !Array.isArray(row.brief_data) ? { ...row.brief_data } : {};
   const designName = typeof briefData.designName === "string" && briefData.designName.trim() || typeof briefData.artworkTitle === "string" && briefData.artworkTitle.trim() || typeof briefData.title === "string" && briefData.title.trim() || "Artwork Brief";
@@ -798,7 +576,9 @@ function mapBriefRowToServerRecord(row) {
     clientEmail: typeof row.client_email === "string" ? row.client_email.trim().toLowerCase() : "",
     designName,
     status: normalizeOrderStatus(row.status ?? briefData.status),
-    paymentStatus: typeof row.payment_status === "string" && row.payment_status ? row.payment_status : typeof briefData.paymentStatus === "string" && briefData.paymentStatus ? briefData.paymentStatus : "Unquoted",
+    paymentStatus: normalizePaymentStatus(
+      typeof row.payment_status === "string" && row.payment_status ? row.payment_status : briefData.paymentStatus
+    ),
     quoteAmount: Number(row.quote_amount ?? briefData.quoteAmount ?? 0),
     currency: normalizeCurrency(row.currency ?? briefData.currency),
     deliveryTime: typeof row.delivery_time === "string" && row.delivery_time || (typeof briefData.turnaroundUrgency === "string" ? briefData.turnaroundUrgency : ""),
@@ -818,18 +598,30 @@ function createDefaultSupabaseDataAdapter(bearerToken) {
   const client = createServerSupabaseClient(bearerToken);
   return {
     async isAdminUser(uid, email) {
-      if (!uid || !email) return false;
+      const cleanEmail = email.trim().toLowerCase();
+      if (!uid || !cleanEmail) return false;
       try {
         const [{ data: profile }, { data: adminRecord }] = await Promise.all([
-          client.from("profiles").select("role").eq("id", uid).maybeSingle(),
-          client.from("admins").select("is_active, role").eq("user_id", uid).maybeSingle()
+          client.from("profiles").select("id, email, role").eq("id", uid).maybeSingle(),
+          client.from("admins").select("user_id, email, is_active, role").eq("user_id", uid).maybeSingle()
         ]);
-        if (profile && String(profile.role || "").trim().toLowerCase() === "admin") {
-          if (!adminRecord || adminRecord.is_active !== false) {
-            return true;
+        if (!profile || profile.id !== uid) return false;
+        if (String(profile.email || "").trim().toLowerCase() !== cleanEmail) return false;
+        if (String(profile.role || "").trim().toLowerCase() !== "admin") return false;
+        if (!adminRecord || adminRecord.user_id !== uid) return false;
+        if (adminRecord.is_active !== true) return false;
+        const adminRole = String(adminRecord.role || "").trim().toLowerCase();
+        if (adminRole !== "admin" && adminRole !== "superadmin") return false;
+        const adminEmail = String(adminRecord.email || "").trim().toLowerCase();
+        if (adminEmail !== cleanEmail) return false;
+        if (bearerToken) {
+          const userScopedClient = createUserScopedSupabaseClient(bearerToken);
+          const { data: isDbAdmin, error: rpcErr } = await userScopedClient.rpc("is_admin");
+          if (rpcErr || isDbAdmin !== true) {
+            return false;
           }
         }
-        return false;
+        return true;
       } catch {
         return false;
       }
@@ -856,6 +648,9 @@ function createDefaultSupabaseDataAdapter(bearerToken) {
           delete nextBriefData[key];
         }
       }
+      for (const sensitiveKey of SENSITIVE_BRIEF_DATA_KEYS) {
+        delete nextBriefData[sensitiveKey];
+      }
       const { error: updateError } = await client.from("briefs").update({
         ...patch.columns || {},
         brief_data: nextBriefData,
@@ -865,11 +660,30 @@ function createDefaultSupabaseDataAdapter(bearerToken) {
         throw updateError;
       }
     },
+    async upsertAdminPrivateData(orderId, data) {
+      const payload = {
+        brief_id: orderId,
+        updated_at: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      if (data.paymentReference !== void 0) {
+        payload.payment_reference = data.paymentReference;
+      }
+      if (data.internalAdminNotes !== void 0) {
+        payload.internal_admin_notes = data.internalAdminNotes;
+      }
+      if (data.updatedBy !== void 0) {
+        payload.updated_by = data.updatedBy;
+      }
+      const { error } = await client.from("brief_admin_private").upsert(payload, { onConflict: "brief_id" });
+      if (error) {
+        throw error;
+      }
+    },
     async createNotification(input) {
       let recipientId = input.recipientId || "";
       if (!recipientId) {
-        const { data: adminProfile } = await client.from("profiles").select("id").eq("role", "admin").limit(1).maybeSingle();
-        recipientId = adminProfile?.id || "";
+        const { data: activeAdmin } = await client.from("admins").select("user_id").eq("is_active", true).in("role", ["admin", "superadmin"]).limit(1).maybeSingle();
+        recipientId = activeAdmin?.user_id || "";
       }
       if (!recipientId) return;
       const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -890,22 +704,6 @@ function createDefaultSupabaseDataAdapter(bearerToken) {
       return data.signedUrl;
     }
   };
-}
-function resolveAllowedAdminEmails(extraEmails) {
-  const allowed = /* @__PURE__ */ new Set([PRIMARY_ADMIN_EMAIL]);
-  const envList = (process.env.ADMIN_ALLOWED_EMAILS || "").split(",").map((entry) => entry.trim().toLowerCase()).filter((entry) => isValidEmail(entry));
-  for (const email of envList) {
-    allowed.add(email);
-  }
-  if (Array.isArray(extraEmails)) {
-    for (const raw of extraEmails) {
-      const clean = raw.trim().toLowerCase();
-      if (isValidEmail(clean)) {
-        allowed.add(clean);
-      }
-    }
-  }
-  return allowed;
 }
 function isIamOrCredentialsError(err) {
   const code = err?.code;
@@ -959,15 +757,26 @@ function validateInvitationPayload(body) {
   };
 }
 async function defaultVerifySupabaseAccessToken(token) {
-  const client = createServerSupabaseClient(token);
+  const client = createUserScopedSupabaseClient(token);
   const { data, error } = await client.auth.getUser(token);
-  if (error || !data?.user) {
+  if (error || !data?.user?.id) {
     throw new Error(error?.message || "Invalid or expired Supabase access token.");
   }
+  const user = data.user;
+  if (user.banned_until) {
+    const bannedTs = Date.parse(user.banned_until);
+    if (Number.isFinite(bannedTs) && bannedTs > Date.now()) {
+      throw new Error("Account access is suspended.");
+    }
+  }
+  if (String(user.role || "").trim().toLowerCase() === "service_role") {
+    throw new Error("Service role tokens cannot be used as user sessions.");
+  }
   return {
-    uid: data.user.id,
-    email: data.user.email || void 0,
-    email_verified: Boolean(data.user.email_confirmed_at || data.user.confirmed_at || data.user.email)
+    uid: user.id,
+    email: user.email || void 0,
+    email_verified: Boolean(user.email_confirmed_at || user.confirmed_at),
+    role: user.role || void 0
   };
 }
 async function verifyBearerTokenClaims(req, res, deps = {}) {
@@ -991,6 +800,13 @@ async function verifyBearerTokenClaims(req, res, deps = {}) {
     });
     return null;
   }
+  if (!decoded.uid || String(decoded.role || "").trim().toLowerCase() === "service_role") {
+    res.status(403).json({
+      success: false,
+      error: "Authenticated non-service user session required."
+    });
+    return null;
+  }
   const email = typeof decoded.email === "string" ? decoded.email.trim().toLowerCase() : "";
   if (!decoded.email_verified || !email) {
     res.status(403).json({
@@ -1006,9 +822,8 @@ async function verifyBearerTokenClaims(req, res, deps = {}) {
 }
 async function isAuthorizedAdmin(claims, adapter, deps = {}) {
   const email = (claims.email || "").trim().toLowerCase();
-  if (!email) return false;
-  const allowedEmails = resolveAllowedAdminEmails(deps.allowedAdminEmails);
-  if (allowedEmails.has(email)) return true;
+  if (!claims.uid || !email || claims.email_verified !== true) return false;
+  if (String(claims.role || "").trim().toLowerCase() === "service_role") return false;
   if (deps.isSupabaseAdmin) {
     return deps.isSupabaseAdmin(claims.uid, email);
   }
@@ -1118,8 +933,74 @@ async function dispatchRealEmail(payload) {
     error: "Email provider is not configured. Missing SENDGRID_API_KEY (or MAILGUN_API_KEY + MAILGUN_DOMAIN) in environment variables. Brief created successfully in Supabase, but automated email dispatch is disabled until a provider is configured."
   };
 }
+function isAllowedApiOrigin(originHeader, hostHeader) {
+  if (!originHeader) return true;
+  const configuredRaw = (process.env.ADMIN_ALLOWED_ORIGINS || "").trim();
+  const configured = configuredRaw ? configuredRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+  if (configured.includes(originHeader)) return true;
+  try {
+    const parsed = new URL(originHeader);
+    if (hostHeader && parsed.host.toLowerCase() === hostHeader.toLowerCase()) {
+      return true;
+    }
+    if (process.env.NODE_ENV !== "production" && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
 function createApiApp(deps = {}) {
   const app = express();
+  const apiRateWindowMs = 6e4;
+  const apiRateBuckets = /* @__PURE__ */ new Map();
+  app.use("/api", (req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    const originHeader = String(req.headers.origin || "").trim();
+    const hostHeader = String(req.headers.host || "").trim();
+    if (originHeader) {
+      if (!isAllowedApiOrigin(originHeader, hostHeader)) {
+        res.status(403).json({ success: false, error: "Origin not allowed." });
+        return;
+      }
+      res.setHeader("Access-Control-Allow-Origin", originHeader);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    }
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+    const clientIp = String(req.headers["cf-connecting-ip"] || "").trim().slice(0, 64) || String(req.headers["x-forwarded-for"] || "").split(",")[0]?.trim().slice(0, 64) || req.ip || "unknown";
+    const bucketKey = `${clientIp}:${req.method}:${req.path.split("/").slice(0, 4).join("/")}`;
+    const now = Date.now();
+    const maxRequests = req.method === "POST" ? 60 : 120;
+    const entry = apiRateBuckets.get(bucketKey);
+    if (apiRateBuckets.size > 2e3) {
+      for (const [key, val] of apiRateBuckets.entries()) {
+        if (val.resetAt <= now) apiRateBuckets.delete(key);
+      }
+    }
+    if (!entry || entry.resetAt <= now) {
+      apiRateBuckets.set(bucketKey, { count: 1, resetAt: now + apiRateWindowMs });
+    } else if (entry.count >= maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1e3));
+      res.setHeader("Retry-After", String(retryAfterSec));
+      res.status(429).json({
+        success: false,
+        error: "Too many requests. Please wait before retrying."
+      });
+      return;
+    } else {
+      entry.count += 1;
+    }
+    next();
+  });
   app.use(express.json({ limit: "128kb" }));
   app.get("/api/sync/status", async (req, res) => {
     const adminCtx = await verifyBearerAdminToken(req, res, deps);
@@ -1168,6 +1049,7 @@ function createApiApp(deps = {}) {
         currency,
         paymentLink,
         orderStatus: brief.status,
+        paymentStatus: brief.paymentStatus,
         deliveryTime,
         numberOfRevisions
       });
@@ -1230,7 +1112,7 @@ function createApiApp(deps = {}) {
         currency,
         payment_link: paymentLink || null,
         payment_instructions: cleanInstructions || null,
-        payment_status: "Pending Payment",
+        payment_status: "pending",
         status: "Payment Pending"
       };
       if (deliveryTime !== void 0) {
@@ -1307,9 +1189,10 @@ function createApiApp(deps = {}) {
         });
         return;
       }
+      console.error("Quote update error:", err instanceof Error ? err.message : "unknown");
       res.status(500).json({
         success: false,
-        error: err instanceof Error ? err.message : "Failed to update quote and move to Payment Pending."
+        error: "Failed to update quote and move to Payment Pending."
       });
     }
   });
@@ -1345,23 +1228,30 @@ function createApiApp(deps = {}) {
         {
           eventKey: `payment_verified_${orderId}`,
           action: "Payment Manually Verified",
-          details: `Studio Admin verified ${formattedAmount} received${cleanRef ? ` (Ref: ${cleanRef})` : ""}. Order moved to In Progress and Delivery & Revisions locked.`,
+          details: `Studio Admin verified ${formattedAmount} received. Order moved to In Progress and Delivery & Revisions locked.`,
           actorRole: "admin",
           actorEmail: adminCtx.claims.email,
           timestamp: now
         }
       );
+      if (cleanRef && adminCtx.adapter.upsertAdminPrivateData) {
+        await adminCtx.adapter.upsertAdminPrivateData(orderId, {
+          paymentReference: cleanRef,
+          updatedBy: adminCtx.claims.uid
+        });
+      }
       await adminCtx.adapter.updateBrief(orderId, {
         columns: {
-          payment_status: "Paid",
+          // Store canonical database values, not the Admin UI display labels.
+          payment_status: "verified",
           payment_verified_at: now,
-          payment_verified_by: adminCtx.claims.email || "Admin",
-          status: "In Progress"
+          // This column is UUID-typed; never store an email address here.
+          payment_verified_by: adminCtx.claims.uid,
+          status: "Order In Progress"
         },
         briefDataPatch: {
           paymentStatus: "Paid",
           paymentVerifiedAt: now,
-          paymentReference: cleanRef,
           deliveryRevisionsUnlocked: false,
           status: "In Progress",
           clientNotification: {
@@ -1373,7 +1263,8 @@ function createApiApp(deps = {}) {
           activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
           updatedAt: now,
           lastSyncedBy: "admin_panel"
-        }
+        },
+        briefDataDeleteKeys: [...SENSITIVE_BRIEF_DATA_KEYS]
       });
       await adminCtx.adapter.createNotification({
         recipientId: adminCtx.claims.uid,
@@ -1398,335 +1289,33 @@ function createApiApp(deps = {}) {
         });
         return;
       }
+      console.error("Payment verification error:", err instanceof Error ? err.message : "unknown");
       res.status(500).json({
         success: false,
-        error: err instanceof Error ? err.message : "Failed to verify payment."
+        error: "Failed to verify payment."
       });
     }
   });
-  app.post(["/api/orders/:orderId/deliver", "/api/briefs/:orderId/deliver"], async (req, res) => {
-    const adminCtx = await verifyBearerAdminToken(req, res, deps);
-    if (!adminCtx) return;
-    const { orderId } = req.params;
-    if (!isValidOrderIdParam(orderId)) {
-      res.status(400).json({ success: false, error: "Invalid orderId." });
-      return;
-    }
-    try {
-      const brief = await adminCtx.adapter.getBriefById(orderId);
-      if (!brief) {
-        res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
-        return;
-      }
-      const existingData = brief.briefData;
-      const existingDeliverables = Array.isArray(existingData.deliverables) ? existingData.deliverables : [];
-      const raw = req.body && typeof req.body === "object" ? req.body : {};
-      const watermarkedProofUrl = typeof raw.watermarkedProofUrl === "string" ? raw.watermarkedProofUrl : typeof existingData.watermarkedProofUrl === "string" ? existingData.watermarkedProofUrl : "";
-      const proofUrl = typeof raw.proofUrl === "string" ? raw.proofUrl : typeof existingData.proofUrl === "string" ? existingData.proofUrl : void 0;
-      const finalFilesUrl = typeof raw.finalFilesUrl === "string" ? raw.finalFilesUrl : typeof existingData.finalFilesUrl === "string" ? existingData.finalFilesUrl : void 0;
-      const finalPrintReadyUrls = Array.isArray(raw.finalPrintReadyUrls) ? raw.finalPrintReadyUrls : Array.isArray(existingData.finalPrintReadyUrls) ? existingData.finalPrintReadyUrls : [];
-      const setReadyForReview = raw.setReadyForReview !== false;
-      if (setReadyForReview && brief.status === "In Revision" && !Array.isArray(raw.deliverables) && !Array.isArray(raw.finalPrintReadyUrls) && !raw.watermarkedProofUrl && !raw.proofUrl) {
-        const resubmitCheck = validateRevisionResubmit({
-          status: brief.status,
-          paymentStatus: brief.paymentStatus,
-          deliverables: existingDeliverables
-        });
-        if (resubmitCheck.valid === false) {
-          res.status(400).json({ success: false, error: resubmitCheck.error });
-          return;
-        }
-      }
-      const check = validateDeliverablesAndProofInput({
-        order: {
-          status: brief.status,
-          paymentStatus: brief.paymentStatus,
-          deliverables: existingDeliverables
-        },
-        watermarkedProofUrl,
-        finalPrintReadyUrls,
-        proofUrl,
-        finalFilesUrl,
-        setReadyForReview
-      });
-      if (check.valid === false) {
-        res.status(400).json({ success: false, error: check.error });
-        return;
-      }
-      const now = (/* @__PURE__ */ new Date()).toISOString();
-      const paymentCleared = isPaymentCleared(brief.paymentStatus);
-      const incomingDeliverables = Array.isArray(raw.deliverables) ? raw.deliverables : [];
-      const mergedFromIncoming = incomingDeliverables.length > 0 ? appendDeliverablesUnique(existingDeliverables, incomingDeliverables) : existingDeliverables;
-      const existingUrls = new Set(mergedFromIncoming.map((d) => d.url));
-      const nextVersion = mergedFromIncoming.length + 1;
-      const extraDeliverables = [];
-      const finalFileMetaByUrl = raw.finalFileMetaByUrl && typeof raw.finalFileMetaByUrl === "object" ? raw.finalFileMetaByUrl : {};
-      if (paymentCleared) {
-        check.finalPrintReadyUrls.forEach((url, idx) => {
-          if (existingUrls.has(url)) return;
-          const meta = finalFileMetaByUrl[url];
-          const fileName = meta?.name || inferDeliverableFileNameFromUrl(url, `print_ready_${idx + 1}`);
-          extraDeliverables.push({
-            id: `deliv_url_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-            name: fileName,
-            url,
-            storagePath: meta?.storagePath,
-            version: nextVersion,
-            fileType: meta?.fileType || inferDeliverableFileType(fileName || url),
-            fileSize: meta?.fileSize || "External HTTPS URL",
-            uploadedAt: now,
-            uploadedBy: adminCtx.claims.email || "Admin",
-            notes: "Final Print-Ready File"
-          });
-        });
-      }
-      const mergedDeliverables = extraDeliverables.length > 0 ? appendDeliverablesUnique(mergedFromIncoming, extraDeliverables) : mergedFromIncoming;
-      const nextStatus = setReadyForReview ? "Delivered" : brief.status;
-      const downloadUnlocked = paymentCleared && (nextStatus === "Completed" || Boolean(brief.acceptedAt));
-      const resolutionNotes = typeof raw.resolutionNotes === "string" ? raw.resolutionNotes.trim().slice(0, 500) : void 0;
-      const existingRevisions = Array.isArray(existingData.revisionHistory) ? existingData.revisionHistory : [];
-      const nextRevisions = setReadyForReview && brief.status === "In Revision" ? resolveOpenRevisions(existingRevisions, "Studio Admin", resolutionNotes) : existingRevisions;
-      const updatedHistory = appendActivityEvent(
-        existingData.activityHistory,
-        {
-          action: setReadyForReview && brief.status === "In Revision" ? "Revised Delivery Sent" : setReadyForReview ? "Order Marked Delivered" : "Deliverables & Proof Updated",
-          details: setReadyForReview ? `Watermarked proof preview and deliverables published for client review (${brief.orderNumber}).` : `Deliverables & proof metadata saved for ${brief.orderNumber}.`,
-          actorRole: "admin",
-          actorEmail: adminCtx.claims.email,
-          timestamp: now
-        }
-      );
-      const briefDataPatch = {
-        deliverableSummaries: buildDeliverableSummaries(mergedDeliverables),
-        deliverables: mergedDeliverables,
-        finalPrintReadyUrls: paymentCleared ? check.finalPrintReadyUrls : [],
-        downloadUnlocked,
-        revisionHistory: nextRevisions,
-        status: nextStatus,
-        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
-        updatedAt: now,
-        lastSyncedBy: "admin_panel"
-      };
-      if (check.watermarkedProofUrl) {
-        briefDataPatch.watermarkedProofUrl = check.watermarkedProofUrl;
-      }
-      if (typeof raw.watermarkedProofStoragePath === "string" && raw.watermarkedProofStoragePath.trim()) {
-        briefDataPatch.watermarkedProofStoragePath = raw.watermarkedProofStoragePath.trim();
-      }
-      if (check.proofUrl !== void 0) {
-        briefDataPatch.proofUrl = check.proofUrl;
-      }
-      if (check.finalFilesUrl !== void 0 && paymentCleared) {
-        briefDataPatch.finalFilesUrl = check.finalFilesUrl;
-      }
-      if (setReadyForReview) {
-        briefDataPatch.proofReadyAt = now;
-        briefDataPatch.clientNotification = {
-          type: "order_delivered",
-          title: `Proof ready for review: ${brief.orderNumber}`,
-          message: "Your watermarked delivery preview is ready. Review and accept delivery or request a revision.",
-          createdAt: now
-        };
-      }
-      await adminCtx.adapter.updateBrief(orderId, {
-        columns: { status: nextStatus },
-        briefDataPatch
-      });
-      res.status(200).json({
-        success: true,
-        orderId,
-        status: nextStatus,
-        proofReadyAt: setReadyForReview ? now : existingData.proofReadyAt
-      });
-    } catch (err) {
-      if (isIamOrCredentialsError(err)) {
-        res.status(503).json({
-          success: false,
-          code: "SERVER_IAM_NOT_CONFIGURED",
-          error: "Server runtime lacks Supabase service permissions for delivery updates."
-        });
-        return;
-      }
-      res.status(500).json({
-        success: false,
-        error: err instanceof Error ? err.message : "Failed to update deliverables."
-      });
-    }
+  app.post(["/api/orders/:orderId/deliver", "/api/briefs/:orderId/deliver"], async (_req, res) => {
+    res.status(410).json({
+      success: false,
+      code: "LEGACY_DELIVERY_ENDPOINT_DISABLED",
+      error: "URL-based delivery is disabled. Upload files through the Admin Panel private delivery workflow."
+    });
   });
-  app.post(["/api/orders/:orderId/status", "/api/briefs/:orderId/status"], async (req, res) => {
-    const adminCtx = await verifyBearerAdminToken(req, res, deps);
-    if (!adminCtx) return;
-    const { orderId } = req.params;
-    if (!isValidOrderIdParam(orderId)) {
-      res.status(400).json({ success: false, error: "Invalid orderId." });
-      return;
-    }
-    const raw = req.body && typeof req.body === "object" ? req.body : {};
-    if (typeof raw.status !== "string" || !raw.status.trim()) {
-      res.status(400).json({ success: false, error: "Target status is required." });
-      return;
-    }
-    const targetStatus = normalizeOrderStatus(raw.status);
-    try {
-      const brief = await adminCtx.adapter.getBriefById(orderId);
-      if (!brief) {
-        res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
-        return;
-      }
-      const check = validateStatusTransition(brief.status, targetStatus, brief.paymentStatus);
-      if (check.valid === false) {
-        res.status(400).json({ success: false, error: check.error });
-        return;
-      }
-      const now = (/* @__PURE__ */ new Date()).toISOString();
-      const note = typeof raw.note === "string" ? raw.note.trim().slice(0, 2e3) : void 0;
-      const updatedHistory = appendActivityEvent(
-        brief.briefData.activityHistory,
-        {
-          action: `Status Changed to ${targetStatus}`,
-          details: `Order moved from ${brief.status} to ${targetStatus}.`,
-          actorRole: "admin",
-          actorEmail: adminCtx.claims.email,
-          timestamp: now
-        }
-      );
-      await adminCtx.adapter.updateBrief(orderId, {
-        columns: {
-          status: targetStatus,
-          ...note !== void 0 ? { admin_notes: note } : {}
-        },
-        briefDataPatch: {
-          status: targetStatus,
-          activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
-          updatedAt: now,
-          lastSyncedBy: "admin_panel"
-        }
-      });
-      res.status(200).json({
-        success: true,
-        orderId,
-        status: targetStatus,
-        updatedAt: now
-      });
-    } catch (err) {
-      if (isIamOrCredentialsError(err)) {
-        res.status(503).json({
-          success: false,
-          code: "SERVER_IAM_NOT_CONFIGURED",
-          error: "Server runtime lacks Supabase service permissions for status transition."
-        });
-        return;
-      }
-      res.status(500).json({
-        success: false,
-        error: err instanceof Error ? err.message : "Failed to update order status."
-      });
-    }
+  app.post(["/api/orders/:orderId/status", "/api/briefs/:orderId/status"], async (_req, res) => {
+    res.status(410).json({
+      success: false,
+      code: "LEGACY_STATUS_ENDPOINT_DISABLED",
+      error: "Direct status updates are disabled. Use the protected Supabase workflow RPC."
+    });
   });
-  app.post(["/api/orders/:orderId/accept", "/api/briefs/:orderId/accept"], async (req, res) => {
-    const verified = await verifyBearerTokenClaims(req, res, deps);
-    if (!verified) return;
-    const { orderId } = req.params;
-    if (!isValidOrderIdParam(orderId)) {
-      res.status(400).json({ success: false, error: "Invalid orderId." });
-      return;
-    }
-    const adapter = deps.dataAdapter || createDefaultSupabaseDataAdapter(verified.bearerToken);
-    try {
-      const callerIsAdmin = await isAuthorizedAdmin(verified.claims, adapter, deps);
-      const brief = await adapter.getBriefById(orderId);
-      if (!brief) {
-        res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
-        return;
-      }
-      if (!callerIsAdmin && !isCallerOrderOwner(verified.claims, brief)) {
-        res.status(403).json({
-          success: false,
-          error: "Forbidden: you do not have access to accept this order."
-        });
-        return;
-      }
-      if (brief.status === "Completed" || Boolean(brief.acceptedAt)) {
-        res.status(409).json({
-          success: false,
-          error: "This order has already been accepted and completed."
-        });
-        return;
-      }
-      if (!isPaymentCleared(brief.paymentStatus)) {
-        res.status(403).json({
-          success: false,
-          error: "Payment must be Paid or Waived before accepting final delivery."
-        });
-        return;
-      }
-      if (brief.status !== "Delivered" && brief.status !== "In Revision") {
-        res.status(400).json({
-          success: false,
-          error: "Order must be Delivered before accepting final deliverables."
-        });
-        return;
-      }
-      const raw = req.body && typeof req.body === "object" ? req.body : {};
-      const cleanFeedback = typeof raw.feedback === "string" ? raw.feedback.trim().slice(0, 1e3) : "";
-      const now = (/* @__PURE__ */ new Date()).toISOString();
-      const updatedHistory = appendActivityEvent(
-        brief.briefData.activityHistory,
-        {
-          eventKey: `delivery_accepted_${orderId}_${now}`,
-          action: "Delivery Accepted by Client",
-          details: cleanFeedback ? `Client accepted final artwork deliverables: "${cleanFeedback}". Final unwatermarked downloads unlocked.` : "Client accepted final artwork deliverables. Final unwatermarked downloads unlocked.",
-          actorRole: "client",
-          actorEmail: verified.claims.email,
-          timestamp: now
-        }
-      );
-      const briefDataPatch = {
-        status: "Completed",
-        acceptedAt: now,
-        downloadUnlocked: true,
-        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
-        updatedAt: now,
-        lastSyncedBy: callerIsAdmin ? "admin_panel" : "client_action"
-      };
-      if (cleanFeedback) {
-        briefDataPatch.clientAcceptanceNotes = cleanFeedback;
-      }
-      await adapter.updateBrief(orderId, {
-        columns: {
-          status: "Completed",
-          accepted_at: now,
-          accepted_by: verified.claims.uid
-        },
-        briefDataPatch
-      });
-      await adapter.createNotification({
-        type: "order_completed",
-        title: `Delivery Accepted: ${brief.orderNumber}`,
-        body: `${brief.clientName} accepted final deliverables for "${brief.designName}". Order completed & print-ready downloads unlocked!`,
-        briefId: orderId
-      });
-      res.status(200).json({
-        success: true,
-        orderId,
-        status: "Completed",
-        acceptedAt: now,
-        downloadUnlocked: true
-      });
-    } catch (err) {
-      if (isIamOrCredentialsError(err)) {
-        res.status(503).json({
-          success: false,
-          code: "SERVER_IAM_NOT_CONFIGURED",
-          error: "Server runtime lacks Supabase service permissions for delivery acceptance."
-        });
-        return;
-      }
-      res.status(500).json({
-        success: false,
-        error: err instanceof Error ? err.message : "Failed to accept delivery."
-      });
-    }
+  app.post(["/api/orders/:orderId/accept", "/api/briefs/:orderId/accept"], async (_req, res) => {
+    res.status(410).json({
+      success: false,
+      code: "LEGACY_ACCEPT_ENDPOINT_DISABLED",
+      error: "Delivery acceptance must be performed through the authenticated Client Portal."
+    });
   });
   app.post(
     ["/api/orders/:orderId/request-revision", "/api/briefs/:orderId/request-revision"],
@@ -1739,98 +1328,22 @@ function createApiApp(deps = {}) {
         return;
       }
       const adapter = deps.dataAdapter || createDefaultSupabaseDataAdapter(verified.bearerToken);
-      try {
-        const callerIsAdmin = await isAuthorizedAdmin(verified.claims, adapter, deps);
-        const brief = await adapter.getBriefById(orderId);
-        if (!brief) {
-          res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
-          return;
-        }
-        if (!callerIsAdmin && !isCallerOrderOwner(verified.claims, brief)) {
-          res.status(403).json({
-            success: false,
-            error: "Forbidden: you do not have access to request a revision on this order."
-          });
-          return;
-        }
-        const raw = req.body && typeof req.body === "object" ? req.body : {};
-        const existingRevisions = Array.isArray(brief.briefData.revisionHistory) ? brief.briefData.revisionHistory : [];
-        const check = validateRevisionRequestInput({
-          feedback: typeof raw.feedback === "string" ? raw.feedback : "",
-          numberOfRevisions: brief.numberOfRevisions ?? void 0,
-          revisionHistory: existingRevisions,
-          orderStatus: brief.status
-        });
-        if (check.valid === false) {
-          res.status(400).json({ success: false, error: check.error });
-          return;
-        }
-        const now = (/* @__PURE__ */ new Date()).toISOString();
-        const roundNumber = existingRevisions.length + 1;
-        const newEntry = {
-          id: `rev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          round: roundNumber,
-          feedback: check.feedback,
-          requestedAt: now,
-          requestedBy: verified.claims.email || "Client",
-          status: "open"
-        };
-        const nextRevisionHistory = [...existingRevisions, newEntry];
-        const updatedHistory = appendActivityEvent(
-          brief.briefData.activityHistory,
-          {
-            eventKey: `revision_requested_${orderId}_r${roundNumber}`,
-            action: `Revision Round #${roundNumber} Requested`,
-            details: `Client requested artwork changes: "${check.feedback.slice(0, 200)}"`,
-            actorRole: "client",
-            actorEmail: verified.claims.email,
-            timestamp: now
-          }
-        );
-        await adapter.updateBrief(orderId, {
-          columns: {
-            status: "In Revision",
-            revision_note: check.feedback,
-            revisions_used: roundNumber
-          },
-          briefDataPatch: {
-            status: "In Revision",
-            revisionNotes: check.feedback,
-            revisionRequestedAt: now,
-            revisionHistory: nextRevisionHistory,
-            downloadUnlocked: false,
-            activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
-            updatedAt: now,
-            lastSyncedBy: callerIsAdmin ? "admin_panel" : "client_action"
-          }
-        });
-        await adapter.createNotification({
-          type: "revision_requested",
-          title: `Revision Requested: ${brief.orderNumber}`,
-          body: `${brief.clientName} requested round #${roundNumber}: "${check.feedback.slice(0, 80)}"`,
-          briefId: orderId
-        });
-        res.status(200).json({
-          success: true,
-          orderId,
-          status: "In Revision",
-          round: roundNumber,
-          revisionRequestedAt: now
-        });
-      } catch (err) {
-        if (isIamOrCredentialsError(err)) {
-          res.status(503).json({
-            success: false,
-            code: "SERVER_IAM_NOT_CONFIGURED",
-            error: "Server runtime lacks Supabase service permissions for revision request."
-          });
-          return;
-        }
-        res.status(500).json({
-          success: false,
-          error: err instanceof Error ? err.message : "Failed to request revision."
-        });
+      const brief = await adapter.getBriefById(orderId);
+      if (!brief) {
+        res.status(404).json({ success: false, error: "Order not found." });
+        return;
       }
+      const isOwner = isCallerOrderOwner(verified.claims, brief);
+      const isAdn = await isAuthorizedAdmin(verified.claims, adapter, deps);
+      if (!isOwner && !isAdn) {
+        res.status(403).json({ success: false, error: "Forbidden: caller is not order owner." });
+        return;
+      }
+      res.status(410).json({
+        success: false,
+        code: "LEGACY_REVISION_ENDPOINT_DISABLED",
+        error: "Revision requests must be submitted through the authenticated Client Portal."
+      });
     }
   );
   app.get(
@@ -1838,106 +1351,12 @@ function createApiApp(deps = {}) {
       "/api/orders/:orderId/deliverables/:deliverableId/download",
       "/api/briefs/:orderId/deliverables/:deliverableId/download"
     ],
-    async (req, res) => {
-      const verified = await verifyBearerTokenClaims(req, res, deps);
-      if (!verified) return;
-      const { orderId, deliverableId } = req.params;
-      if (!isValidOrderIdParam(orderId) || !isValidOrderIdParam(deliverableId)) {
-        res.status(400).json({ success: false, error: "Invalid orderId or deliverableId." });
-        return;
-      }
-      const adapter = deps.dataAdapter || createDefaultSupabaseDataAdapter(verified.bearerToken);
-      try {
-        const callerIsAdmin = await isAuthorizedAdmin(verified.claims, adapter, deps);
-        const brief = await adapter.getBriefById(orderId);
-        if (!brief) {
-          res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
-          return;
-        }
-        const callerIsOwner = isCallerOrderOwner(verified.claims, brief);
-        if (!callerIsAdmin && !callerIsOwner) {
-          res.status(403).json({
-            success: false,
-            error: "Forbidden: you do not have access to this order."
-          });
-          return;
-        }
-        const paymentCleared = isPaymentCleared(brief.paymentStatus);
-        const unlocked = paymentCleared && (brief.status === "Completed" || Boolean(brief.acceptedAt));
-        if (!unlocked) {
-          res.status(403).json({
-            success: false,
-            code: "DOWNLOAD_LOCKED",
-            error: "Final unwatermarked deliverable downloads remain locked until payment is verified AND the client accepts final delivery."
-          });
-          return;
-        }
-        const deliverables = Array.isArray(brief.briefData.deliverables) ? brief.briefData.deliverables : [];
-        const target = deliverables.find((item) => item && item.id === deliverableId);
-        if (!target) {
-          res.status(404).json({ success: false, error: `Deliverable ${deliverableId} not found.` });
-          return;
-        }
-        const storagePath = typeof target.storagePath === "string" ? target.storagePath.trim() : "";
-        const fallbackUrl = typeof target.url === "string" ? target.url.trim() : "";
-        const fileName = typeof target.name === "string" ? target.name : "deliverable";
-        const belongsToOrderStorage = storagePath.startsWith(`orders/${orderId}/`) || storagePath.startsWith(`briefs/${orderId}/`) || storagePath.startsWith(`${orderId}/`);
-        if (isValidOrderStoragePath(storagePath) && belongsToOrderStorage) {
-          const signFn = deps.getSignedDownloadUrl || (adapter.getSignedDownloadUrl ? (p) => adapter.getSignedDownloadUrl(p, STORAGE_BUCKET_DELIVERABLES) : void 0);
-          if (signFn) {
-            try {
-              const signedUrl = await signFn(storagePath);
-              res.status(200).json({
-                success: true,
-                orderId,
-                deliverableId,
-                fileName,
-                downloadUrl: signedUrl,
-                accessMethod: "signed_url",
-                expiresInSeconds: 300
-              });
-              return;
-            } catch (signErr) {
-              if (!isSafeExternalUrl(fallbackUrl)) {
-                if (isIamOrCredentialsError(signErr)) {
-                  res.status(503).json({
-                    success: false,
-                    code: "SERVER_IAM_NOT_CONFIGURED",
-                    error: "Server runtime lacks Supabase Storage permissions to mint signed URLs."
-                  });
-                  return;
-                }
-                throw signErr;
-              }
-            }
-          }
-        }
-        if (!isSafeExternalUrl(fallbackUrl)) {
-          res.status(404).json({ success: false, error: "No valid download location available." });
-          return;
-        }
-        res.status(200).json({
-          success: true,
-          orderId,
-          deliverableId,
-          fileName,
-          downloadUrl: fallbackUrl,
-          accessMethod: "direct_https"
-        });
-      } catch (err) {
-        if (isIamOrCredentialsError(err)) {
-          res.status(503).json({
-            success: false,
-            code: "SERVER_IAM_NOT_CONFIGURED",
-            error: "Server runtime lacks Supabase service permissions for deliverable verification."
-          });
-          return;
-        }
-        res.status(500).json({
-          success: false,
-          error: err instanceof Error ? err.message : "Failed to authorize deliverable download."
-        });
-      }
+    async (_req, res) => {
+      res.status(410).json({
+        success: false,
+        code: "LEGACY_DOWNLOAD_ENDPOINT_DISABLED",
+        error: "Use the authenticated portal to request a short-lived private Storage download link."
+      });
     }
   );
   app.post("/api/briefs/send-invitation", async (req, res) => {
@@ -2083,7 +1502,7 @@ function createApiApp(deps = {}) {
       const status = typeof err?.status === "number" ? err.status : 500;
       res.status(status).json({
         success: false,
-        error: err instanceof Error ? err.message : "Unexpected API error."
+        error: status < 500 && err instanceof Error ? err.message : "Unexpected API error."
       });
       return;
     }
@@ -2120,10 +1539,8 @@ if (isEntrypoint && process.env.VITEST !== "true") {
 export {
   DEFAULT_SUPABASE_ANON_KEY,
   DEFAULT_SUPABASE_URL,
-  PRIMARY_ADMIN_EMAIL,
   SUPABASE_PROJECT_ID,
   createApiApp,
-  resolveAllowedAdminEmails,
   startServer,
   validateInvitationPayload
 };

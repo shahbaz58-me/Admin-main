@@ -1,7 +1,7 @@
 import { isSecureTransport, SUPABASE_ANON_KEY, SUPABASE_PROJECT_URL } from './supabase';
 
-export const SUPER_ADMIN_EMAIL = 'txrespect6@gmail.com';
 export const REQUIRED_ADMIN_ROLE = 'admin';
+export const PERMITTED_ADMIN_ROLES: ReadonlySet<string> = new Set(['admin', 'superadmin']);
 export const UNAUTHORIZED_ACCESS_ERROR = 'Unauthorized Access';
 export const ADMIN_USERNAME_REGEX = /^[A-Za-z0-9_.-]{3,64}$/;
 export const GENERIC_LOGIN_ERROR = 'Invalid email/username or password.';
@@ -10,36 +10,68 @@ export const GENERIC_RATE_LIMIT_ERROR =
 export const GENERIC_SERVICE_ERROR =
   'Unable to complete sign-in right now. Please try again shortly.';
 
-/**
- * Resolves an email or username identifier to the Supabase Auth email.
- * If 'PressAdmin' (or case-insensitive) is provided, resolves to txrespect6@gmail.com.
- */
-export function resolveAdminIdentifier(identifier: string): string {
-  const trimmed = identifier.trim();
-  if (trimmed.includes('@')) {
-    return trimmed.toLowerCase();
-  }
-  if (trimmed.toLowerCase() === 'pressadmin') {
-    return SUPER_ADMIN_EMAIL;
-  }
-  return `${trimmed.toLowerCase()}@pressreadyart.internal`;
+export interface VerifiedAdminSessionInput {
+  uid: string | null | undefined;
+  email: string | null | undefined;
+  emailConfirmedAt?: string | null | undefined;
+  confirmedAt?: string | null | undefined;
+  userRole?: string | null | undefined;
+  bannedUntil?: string | null | undefined;
+  profile: {
+    id?: string | null;
+    email?: string | null;
+    role?: string | null;
+  } | null | undefined;
+  adminRecord: {
+    id?: string | null;
+    role?: string | null;
+    username?: string | null;
+    is_active?: boolean | null;
+  } | null | undefined;
+  isAdminRpcResult: boolean;
 }
 
 /**
- * Strict Admin Access Check helper:
- * Verifies that the user's email is txrespect6@gmail.com AND their profile role is 'admin'.
+ * Verifies every required backend and database authorization condition:
+ * - Authenticated user UID and normalized verified email
+ * - Not service_role and not banned
+ * - Matching profiles row with role = 'admin' and matching email
+ * - Active public.admins profile returned from the database with role admin/superadmin
+ * - Database is_admin() RPC confirmed true
  */
-export function isAuthorizedSuperAdmin(
-  email: string | null | undefined,
-  role: string | null | undefined
-): boolean {
-  if (!email || !role) return false;
-  return (
-    email.trim().toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() &&
-    role.trim().toLowerCase() === REQUIRED_ADMIN_ROLE
+export function isVerifiedAdminSessionClaims(input: VerifiedAdminSessionInput): boolean {
+  const uid = (input.uid || '').trim();
+  const normalizedEmail = (input.email || '').trim().toLowerCase();
+  if (!uid || !normalizedEmail) return false;
+
+  const hasVerifiedEmail = Boolean(
+    (typeof input.emailConfirmedAt === 'string' && input.emailConfirmedAt.trim()) ||
+      (typeof input.confirmedAt === 'string' && input.confirmedAt.trim())
   );
-}
+  if (!hasVerifiedEmail) return false;
 
+  if (String(input.userRole || '').trim().toLowerCase() === 'service_role') {
+    return false;
+  }
+
+  if (typeof input.bannedUntil === 'string' && input.bannedUntil.trim()) {
+    const bannedTs = Date.parse(input.bannedUntil);
+    if (Number.isFinite(bannedTs) && bannedTs > Date.now()) {
+      return false;
+    }
+  }
+
+  if (!input.profile || input.profile.id !== uid) return false;
+  if ((input.profile.email || '').trim().toLowerCase() !== normalizedEmail) return false;
+  if ((input.profile.role || '').trim().toLowerCase() !== REQUIRED_ADMIN_ROLE) return false;
+
+  if (!input.adminRecord || input.adminRecord.id !== uid) return false;
+  if (input.adminRecord.is_active === false) return false;
+  const adminRole = (input.adminRecord.role || '').trim().toLowerCase();
+  if (!PERMITTED_ADMIN_ROLES.has(adminRole)) return false;
+
+  return input.isAdminRpcResult === true;
+}
 
 export interface PowChallenge {
   challengeId: string;

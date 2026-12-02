@@ -55,6 +55,7 @@ import {
   adminReviewBrief,
   adminSendPaymentRequest,
   adminSetBriefStatus,
+  adminVerifyPayment,
 } from '../lib/supabaseWorkflow';
 import { buildDeliverableSummaries, sanitizeActivityHistoryForClient } from '../lib/syncMappers';
 import { useAuth } from './AuthContext';
@@ -469,6 +470,15 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         delete baseBriefData[key];
       }
     }
+    // Never store internal admin notes or payment references in client-readable brief_data.
+    for (const sensitiveKey of [
+      'internalAdminNotes',
+      'admin_notes',
+      'paymentReference',
+      'payment_reference',
+    ]) {
+      delete baseBriefData[sensitiveKey];
+    }
 
     const now = new Date().toISOString();
     const updatePayload: TablesUpdate<'briefs'> = {
@@ -597,7 +607,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (noteCheck.valid === false) throw new Error(noteCheck.error);
 
     const amount = Number(params.amount);
-    const currency = params.currency.toUpperCase();
+    const currency = params.currency.toUpperCase() as CurrencyCode;
     const paymentLink = params.paymentLink.trim();
     const paymentInstructions = (params.paymentInstructions || '').trim();
     const quoteBreakdown = (params.quoteBreakdown || '').trim();
@@ -626,7 +636,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       order.orderNumber,
       `pay_req_${now}`
     );
-    await triggerOrderStatusEmailIfNeeded(order, order.status, 'Awaiting Payment').catch(() => {});
+    await triggerOrderStatusEmailIfNeeded(order, order.status, 'Payment Pending').catch(() => {});
   };
 
   const updateDeliveryAndRevisions = async (
@@ -752,48 +762,12 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
 
-    const now = new Date().toISOString();
+    // Use the atomic database RPC fallback so private payment_reference stays in
+    // brief_admin_private and workflow/payment invariants are enforced in Postgres.
+    await adminVerifyPayment(orderId, cleanRef || null);
+    await refreshSupabaseOrders();
+
     const formattedAmount = formatCurrency(order.quoteAmount, order.currency);
-
-    const updatedHistory = appendActivityEvent(order.activityHistory, {
-      eventKey: `payment_verified_${orderId}`,
-      action: 'Payment Manually Verified',
-      details: `Studio Admin verified ${formattedAmount} received${cleanRef ? ` (Ref: ${cleanRef})` : ''}. Order moved to In Progress and Delivery & Revisions locked.`,
-      actorRole: 'admin',
-      actorEmail: adminEmail || undefined,
-      timestamp: now,
-    });
-
-    const { data: authData, error: authError } = await requireSupabase().auth.getUser();
-    if (authError || !authData.user?.id) {
-      throw new Error('Could not verify the signed-in admin identity. Please sign in again.');
-    }
-
-    await updateSupabaseBrief(orderId, {
-      columns: {
-        payment_status: 'verified',
-        payment_verified_at: now,
-        payment_verified_by: authData.user.id,
-        status: 'Order In Progress',
-      },
-      briefDataPatch: {
-        paymentStatus: 'Paid',
-        paymentVerifiedAt: now,
-        paymentReference: cleanRef,
-        deliveryRevisionsUnlocked: false,
-        status: 'In Progress',
-        clientNotification: {
-          type: 'payment_verified',
-          title: `Payment verified for ${order.orderNumber}`,
-          message: `Payment of ${formattedAmount} confirmed. Artwork production is now In Progress.`,
-          createdAt: now,
-        },
-        activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
-        updatedAt: now,
-        lastSyncedBy: 'admin_panel',
-      },
-    });
-
     await createNotification(
       'payment_made',
       `Payment verified for ${order.orderNumber}`,
@@ -825,6 +799,12 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const canonicalStatus = databasePaymentStatus[paymentStatus];
     if (!canonicalStatus) {
       throw new Error('Unsupported payment status.');
+    }
+    if (
+      isPaymentCleared(order.paymentStatus) &&
+      (canonicalStatus === 'unpaid' || canonicalStatus === 'pending')
+    ) {
+      throw new Error('Verified or waived payments cannot be downgraded back to unpaid/pending.');
     }
     if (order.status !== 'Under Review' && order.status !== 'Payment Pending'
         && (canonicalStatus === 'unpaid' || canonicalStatus === 'pending' || canonicalStatus === 'rejected' || canonicalStatus === 'refunded')) {
@@ -1509,19 +1489,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     internalAdminNotes?: string
   ) => {
     getOrderOrThrow(orderId);
-    const now = new Date().toISOString();
-
-    const briefDataPatch: Record<string, unknown> = {
-      updatedAt: now,
-      lastSyncedBy: 'admin_panel',
-    };
-
-    if (briefInstructions !== undefined) {
-      const cleanInstructions = briefInstructions.trim().slice(0, 4000);
-      briefDataPatch.briefInstructions = cleanInstructions;
-      briefDataPatch.description = cleanInstructions;
-      briefDataPatch.instructions = cleanInstructions;
-    }
 
     // Internal notes belong in the admin-only table, never in client-readable briefs.
     if (internalAdminNotes !== undefined) {
@@ -1532,8 +1499,21 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (error) throw error;
     }
 
-    await updateSupabaseBrief(orderId, { briefDataPatch });
-    await refreshSupabaseOrders();
+    if (briefInstructions !== undefined) {
+      const now = new Date().toISOString();
+      const cleanInstructions = briefInstructions.trim().slice(0, 4000);
+      await updateSupabaseBrief(orderId, {
+        briefDataPatch: {
+          briefInstructions: cleanInstructions,
+          description: cleanInstructions,
+          instructions: cleanInstructions,
+          updatedAt: now,
+          lastSyncedBy: 'admin_panel',
+        },
+      });
+    } else if (internalAdminNotes !== undefined) {
+      await refreshSupabaseOrders();
+    }
   };
 
   const updateOrderSpecs = async (

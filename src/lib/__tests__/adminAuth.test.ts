@@ -3,14 +3,13 @@ import {
   GENERIC_LOGIN_ERROR,
   GENERIC_RATE_LIMIT_ERROR,
   GENERIC_SERVICE_ERROR,
+  PERMITTED_ADMIN_ROLES,
   REQUIRED_ADMIN_ROLE,
-  SUPER_ADMIN_EMAIL,
   UNAUTHORIZED_ACCESS_ERROR,
-  isAuthorizedSuperAdmin,
+  isVerifiedAdminSessionClaims,
   loginAdminWithCredentials,
   mapAuthHttpError,
   normalizeAdminRole,
-  resolveAdminIdentifier,
   solvePowChallenge,
   validateAdminCredentialsInput,
 } from '../adminAuth';
@@ -188,40 +187,115 @@ describe('adminAuth challenge & Edge Function login flow', () => {
   });
 });
 
-describe('Strict Admin Access Check & Identifier Resolution', () => {
-  it('correctly maps username PressAdmin and emails to Supabase Auth login emails', () => {
-    expect(resolveAdminIdentifier('PressAdmin')).toBe('txrespect6@gmail.com');
-    expect(resolveAdminIdentifier('pressadmin')).toBe('txrespect6@gmail.com');
-    expect(resolveAdminIdentifier('  PressAdmin  ')).toBe('txrespect6@gmail.com');
-    expect(resolveAdminIdentifier('txrespect6@gmail.com')).toBe('txrespect6@gmail.com');
-    expect(resolveAdminIdentifier('  TXRESPECT6@GMAIL.COM  ')).toBe('txrespect6@gmail.com');
-    expect(resolveAdminIdentifier('user@example.com')).toBe('user@example.com');
-    expect(resolveAdminIdentifier('customUser')).toBe('customuser@pressreadyart.internal');
-  });
+describe('Strict Database-Backed Admin Session Verification', () => {
+  const validSessionInput = {
+    uid: 'uid-admin-1',
+    email: 'ops@pressreadyart.com',
+    emailConfirmedAt: '2026-12-01T10:00:00.000Z',
+    userRole: 'authenticated',
+    bannedUntil: null as string | null,
+    profile: {
+      id: 'uid-admin-1',
+      email: 'ops@pressreadyart.com',
+      role: 'admin',
+    },
+    adminRecord: {
+      id: 'uid-admin-1',
+      role: 'superadmin',
+      username: 'PressAdmin',
+      is_active: true,
+    },
+    isAdminRpcResult: true,
+  };
 
-  it('enforces strict admin check requiring txrespect6@gmail.com AND role admin', () => {
-    expect(SUPER_ADMIN_EMAIL).toBe('txrespect6@gmail.com');
+  it('permits only admin and superadmin roles with matching verified database identity', () => {
     expect(REQUIRED_ADMIN_ROLE).toBe('admin');
     expect(UNAUTHORIZED_ACCESS_ERROR).toBe('Unauthorized Access');
+    expect(Array.from(PERMITTED_ADMIN_ROLES).sort()).toEqual(['admin', 'superadmin']);
 
-    // Authorized
-    expect(isAuthorizedSuperAdmin('txrespect6@gmail.com', 'admin')).toBe(true);
-    expect(isAuthorizedSuperAdmin('TXRESPECT6@GMAIL.COM', 'admin')).toBe(true);
-    expect(isAuthorizedSuperAdmin(' txrespect6@gmail.com ', 'admin')).toBe(true);
+    expect(isVerifiedAdminSessionClaims(validSessionInput)).toBe(true);
+    expect(
+      isVerifiedAdminSessionClaims({
+        ...validSessionInput,
+        adminRecord: { ...validSessionInput.adminRecord, role: 'admin' },
+      })
+    ).toBe(true);
+    expect(
+      isVerifiedAdminSessionClaims({
+        ...validSessionInput,
+        emailConfirmedAt: null,
+        confirmedAt: '2026-12-01T10:00:00.000Z',
+        email: '  OPS@PRESSREADYART.COM ',
+        profile: { ...validSessionInput.profile, email: 'ops@pressreadyart.com' },
+      })
+    ).toBe(true);
+    expect(
+      isVerifiedAdminSessionClaims({
+        ...validSessionInput,
+        bannedUntil: '2020-01-01T00:00:00.000Z',
+      })
+    ).toBe(true);
+  });
 
-    // Unauthorized - wrong email
-    expect(isAuthorizedSuperAdmin('otheradmin@gmail.com', 'admin')).toBe(false);
-    expect(isAuthorizedSuperAdmin('client@gmail.com', 'admin')).toBe(false);
-
-    // Unauthorized - wrong role
-    expect(isAuthorizedSuperAdmin('txrespect6@gmail.com', 'client')).toBe(false);
-    expect(isAuthorizedSuperAdmin('txrespect6@gmail.com', 'user')).toBe(false);
-    expect(isAuthorizedSuperAdmin('txrespect6@gmail.com', '')).toBe(false);
-
-    // Unauthorized - missing credentials
-    expect(isAuthorizedSuperAdmin(null, 'admin')).toBe(false);
-    expect(isAuthorizedSuperAdmin('txrespect6@gmail.com', null)).toBe(false);
-    expect(isAuthorizedSuperAdmin(undefined, undefined)).toBe(false);
+  it('rejects unverified email, banned, service_role, inactive, mismatched, or client accounts', () => {
+    expect(
+      isVerifiedAdminSessionClaims({
+        ...validSessionInput,
+        emailConfirmedAt: null,
+        confirmedAt: null,
+      })
+    ).toBe(false);
+    expect(
+      isVerifiedAdminSessionClaims({ ...validSessionInput, userRole: 'service_role' })
+    ).toBe(false);
+    expect(
+      isVerifiedAdminSessionClaims({ ...validSessionInput, bannedUntil: '2099-01-01T00:00:00.000Z' })
+    ).toBe(false);
+    expect(
+      isVerifiedAdminSessionClaims({
+        ...validSessionInput,
+        adminRecord: { ...validSessionInput.adminRecord, is_active: false },
+      })
+    ).toBe(false);
+    expect(isVerifiedAdminSessionClaims({ ...validSessionInput, adminRecord: null })).toBe(false);
+    expect(isVerifiedAdminSessionClaims({ ...validSessionInput, isAdminRpcResult: false })).toBe(
+      false
+    );
+    expect(
+      isVerifiedAdminSessionClaims({
+        ...validSessionInput,
+        profile: { ...validSessionInput.profile, role: 'client' },
+      })
+    ).toBe(false);
+    expect(
+      isVerifiedAdminSessionClaims({
+        ...validSessionInput,
+        adminRecord: { ...validSessionInput.adminRecord, role: 'designer' },
+      })
+    ).toBe(false);
+    expect(
+      isVerifiedAdminSessionClaims({
+        ...validSessionInput,
+        adminRecord: { ...validSessionInput.adminRecord, role: 'client' },
+      })
+    ).toBe(false);
+    expect(
+      isVerifiedAdminSessionClaims({
+        ...validSessionInput,
+        profile: { ...validSessionInput.profile, id: 'other-uid' },
+      })
+    ).toBe(false);
+    expect(
+      isVerifiedAdminSessionClaims({
+        ...validSessionInput,
+        adminRecord: { ...validSessionInput.adminRecord, id: 'other-uid' },
+      })
+    ).toBe(false);
+    expect(
+      isVerifiedAdminSessionClaims({
+        ...validSessionInput,
+        profile: { ...validSessionInput.profile, email: 'spoofed@pressreadyart.com' },
+      })
+    ).toBe(false);
   });
 });
-

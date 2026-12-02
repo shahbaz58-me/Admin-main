@@ -49,15 +49,22 @@ import type {
   RevisionHistoryEntry,
 } from './src/types/index.ts';
 
-export const PRIMARY_ADMIN_EMAIL = 'txrespect6@gmail.com';
 export const SUPABASE_PROJECT_ID = 'gjafmjbsnkkoofxhybky';
 export const DEFAULT_SUPABASE_URL = 'https://gjafmjbsnkkoofxhybky.supabase.co';
 export const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_a-_vh2tKHtGhP6qY2Wh0BA_R7_KV297';
+
+const SENSITIVE_BRIEF_DATA_KEYS = [
+  'internalAdminNotes',
+  'admin_notes',
+  'paymentReference',
+  'payment_reference',
+] as const;
 
 export interface DecodedTokenClaims {
   uid: string;
   email?: string;
   email_verified?: boolean;
+  role?: string;
 }
 
 export interface ServerBriefRecord {
@@ -94,6 +101,14 @@ export interface ServerDataAdapter {
   isAdminUser: (uid: string, email: string) => Promise<boolean>;
   getBriefById: (orderId: string) => Promise<ServerBriefRecord | null>;
   updateBrief: (orderId: string, patch: ServerBriefUpdatePatch) => Promise<void>;
+  upsertAdminPrivateData?: (
+    orderId: string,
+    data: {
+      paymentReference?: string | null;
+      internalAdminNotes?: string | null;
+      updatedBy?: string | null;
+    }
+  ) => Promise<void>;
   createNotification: (input: {
     recipientId?: string;
     type: 'new_brief' | 'new_message' | 'revision_requested' | 'payment_made' | 'status_change' | 'order_completed';
@@ -107,7 +122,6 @@ export interface ServerDataAdapter {
 export interface ServerDependencies {
   verifyAccessToken?: (token: string) => Promise<DecodedTokenClaims>;
   isSupabaseAdmin?: (uid: string, email: string) => Promise<boolean>;
-  allowedAdminEmails?: string[];
   dataAdapter?: ServerDataAdapter;
   getSignedDownloadUrl?: (storagePath: string) => Promise<string>;
 }
@@ -149,6 +163,26 @@ function createServerSupabaseClient(bearerToken?: string): SupabaseClient {
           },
         }
       : {}),
+  });
+}
+
+function createUserScopedSupabaseClient(bearerToken: string): SupabaseClient {
+  const { url, anonKey } = getSupabaseServerConfig();
+  if (!url || !anonKey) {
+    throw Object.assign(new Error('Supabase auth credentials are not configured.'), {
+      code: 'SERVER_IAM_NOT_CONFIGURED',
+    });
+  }
+  return createClient(url, anonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+    global: {
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+      },
+    },
   });
 }
 
@@ -222,19 +256,40 @@ function createDefaultSupabaseDataAdapter(bearerToken?: string): ServerDataAdapt
 
   return {
     async isAdminUser(uid: string, email: string): Promise<boolean> {
-      if (!uid || !email) return false;
+      const cleanEmail = email.trim().toLowerCase();
+      if (!uid || !cleanEmail) return false;
       try {
         const [{ data: profile }, { data: adminRecord }] = await Promise.all([
-          client.from('profiles').select('role').eq('id', uid).maybeSingle(),
-          client.from('admins').select('is_active, role').eq('user_id', uid).maybeSingle(),
+          client.from('profiles').select('id, email, role').eq('id', uid).maybeSingle(),
+          client
+            .from('admins')
+            .select('user_id, email, is_active, role')
+            .eq('user_id', uid)
+            .maybeSingle(),
         ]);
 
-        if (profile && String(profile.role || '').trim().toLowerCase() === 'admin') {
-          if (!adminRecord || adminRecord.is_active !== false) {
-            return true;
+        if (!profile || profile.id !== uid) return false;
+        if (String(profile.email || '').trim().toLowerCase() !== cleanEmail) return false;
+        if (String(profile.role || '').trim().toLowerCase() !== 'admin') return false;
+
+        if (!adminRecord || adminRecord.user_id !== uid) return false;
+        if (adminRecord.is_active !== true) return false;
+        const adminRole = String(adminRecord.role || '').trim().toLowerCase();
+        if (adminRole !== 'admin' && adminRole !== 'superadmin') return false;
+        const adminEmail = String((adminRecord as { email?: string | null }).email || '')
+          .trim()
+          .toLowerCase();
+        if (adminEmail !== cleanEmail) return false;
+
+        if (bearerToken) {
+          const userScopedClient = createUserScopedSupabaseClient(bearerToken);
+          const { data: isDbAdmin, error: rpcErr } = await userScopedClient.rpc('is_admin');
+          if (rpcErr || isDbAdmin !== true) {
+            return false;
           }
         }
-        return false;
+
+        return true;
       } catch {
         return false;
       }
@@ -280,6 +335,9 @@ function createDefaultSupabaseDataAdapter(bearerToken?: string): ServerDataAdapt
           delete nextBriefData[key];
         }
       }
+      for (const sensitiveKey of SENSITIVE_BRIEF_DATA_KEYS) {
+        delete nextBriefData[sensitiveKey];
+      }
 
       const { error: updateError } = await client
         .from('briefs')
@@ -295,16 +353,39 @@ function createDefaultSupabaseDataAdapter(bearerToken?: string): ServerDataAdapt
       }
     },
 
+    async upsertAdminPrivateData(orderId: string, data): Promise<void> {
+      const payload: Record<string, unknown> = {
+        brief_id: orderId,
+        updated_at: new Date().toISOString(),
+      };
+      if (data.paymentReference !== undefined) {
+        payload.payment_reference = data.paymentReference;
+      }
+      if (data.internalAdminNotes !== undefined) {
+        payload.internal_admin_notes = data.internalAdminNotes;
+      }
+      if (data.updatedBy !== undefined) {
+        payload.updated_by = data.updatedBy;
+      }
+      const { error } = await client
+        .from('brief_admin_private')
+        .upsert(payload, { onConflict: 'brief_id' });
+      if (error) {
+        throw error;
+      }
+    },
+
     async createNotification(input): Promise<void> {
       let recipientId = input.recipientId || '';
       if (!recipientId) {
-        const { data: adminProfile } = await client
-          .from('profiles')
-          .select('id')
-          .eq('role', 'admin')
+        const { data: activeAdmin } = await client
+          .from('admins')
+          .select('user_id')
+          .eq('is_active', true)
+          .in('role', ['admin', 'superadmin'])
           .limit(1)
           .maybeSingle();
-        recipientId = adminProfile?.id || '';
+        recipientId = activeAdmin?.user_id || '';
       }
       if (!recipientId) return;
 
@@ -330,27 +411,6 @@ function createDefaultSupabaseDataAdapter(bearerToken?: string): ServerDataAdapt
       return data.signedUrl;
     },
   };
-}
-
-export function resolveAllowedAdminEmails(extraEmails?: string[]): Set<string> {
-  const allowed = new Set<string>([PRIMARY_ADMIN_EMAIL]);
-  const envList = (process.env.ADMIN_ALLOWED_EMAILS || '')
-    .split(',')
-    .map((entry) => entry.trim().toLowerCase())
-    .filter((entry) => isValidEmail(entry));
-
-  for (const email of envList) {
-    allowed.add(email);
-  }
-  if (Array.isArray(extraEmails)) {
-    for (const raw of extraEmails) {
-      const clean = raw.trim().toLowerCase();
-      if (isValidEmail(clean)) {
-        allowed.add(clean);
-      }
-    }
-  }
-  return allowed;
 }
 
 function isIamOrCredentialsError(err: unknown): boolean {
@@ -442,15 +502,37 @@ export function validateInvitationPayload(
 }
 
 async function defaultVerifySupabaseAccessToken(token: string): Promise<DecodedTokenClaims> {
-  const client = createServerSupabaseClient(token);
+  const client = createUserScopedSupabaseClient(token);
   const { data, error } = await client.auth.getUser(token);
-  if (error || !data?.user) {
+  if (error || !data?.user?.id) {
     throw new Error(error?.message || 'Invalid or expired Supabase access token.');
   }
+
+  const user = data.user as {
+    id: string;
+    email?: string | null;
+    email_confirmed_at?: string | null;
+    confirmed_at?: string | null;
+    role?: string | null;
+    banned_until?: string | null;
+  };
+
+  if (user.banned_until) {
+    const bannedTs = Date.parse(user.banned_until);
+    if (Number.isFinite(bannedTs) && bannedTs > Date.now()) {
+      throw new Error('Account access is suspended.');
+    }
+  }
+
+  if (String(user.role || '').trim().toLowerCase() === 'service_role') {
+    throw new Error('Service role tokens cannot be used as user sessions.');
+  }
+
   return {
-    uid: data.user.id,
-    email: data.user.email || undefined,
-    email_verified: Boolean(data.user.email_confirmed_at || data.user.confirmed_at || data.user.email),
+    uid: user.id,
+    email: user.email || undefined,
+    email_verified: Boolean(user.email_confirmed_at || user.confirmed_at),
+    role: user.role || undefined,
   };
 }
 
@@ -482,6 +564,14 @@ async function verifyBearerTokenClaims(
     return null;
   }
 
+  if (!decoded.uid || String(decoded.role || '').trim().toLowerCase() === 'service_role') {
+    res.status(403).json({
+      success: false,
+      error: 'Authenticated non-service user session required.',
+    });
+    return null;
+  }
+
   const email = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
   if (!decoded.email_verified || !email) {
     res.status(403).json({
@@ -503,9 +593,9 @@ async function isAuthorizedAdmin(
   deps: ServerDependencies = {}
 ): Promise<boolean> {
   const email = (claims.email || '').trim().toLowerCase();
-  if (!email) return false;
-  const allowedEmails = resolveAllowedAdminEmails(deps.allowedAdminEmails);
-  if (allowedEmails.has(email)) return true;
+  if (!claims.uid || !email || claims.email_verified !== true) return false;
+  if (String(claims.role || '').trim().toLowerCase() === 'service_role') return false;
+
   if (deps.isSupabaseAdmin) {
     return deps.isSupabaseAdmin(claims.uid, email);
   }
@@ -652,8 +742,97 @@ async function dispatchRealEmail(payload: InvitationPayload): Promise<
   };
 }
 
+function isAllowedApiOrigin(originHeader: string, hostHeader: string): boolean {
+  if (!originHeader) return true;
+  const configuredRaw = (process.env.ADMIN_ALLOWED_ORIGINS || '').trim();
+  const configured = configuredRaw
+    ? configuredRaw.split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
+  if (configured.includes(originHeader)) return true;
+  try {
+    const parsed = new URL(originHeader);
+    if (hostHeader && parsed.host.toLowerCase() === hostHeader.toLowerCase()) {
+      return true;
+    }
+    if (
+      process.env.NODE_ENV !== 'production' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function createApiApp(deps: ServerDependencies = {}) {
   const app = express();
+  const apiRateWindowMs = 60_000;
+  const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+  app.use('/api', (req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+
+    const originHeader = String(req.headers.origin || '').trim();
+    const hostHeader = String(req.headers.host || '').trim();
+    if (originHeader) {
+      if (!isAllowedApiOrigin(originHeader, hostHeader)) {
+        res.status(403).json({ success: false, error: 'Origin not allowed.' });
+        return;
+      }
+      res.setHeader('Access-Control-Allow-Origin', originHeader);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+
+    const clientIp =
+      String(req.headers['cf-connecting-ip'] || '')
+        .trim()
+        .slice(0, 64) ||
+      String(req.headers['x-forwarded-for'] || '')
+        .split(',')[0]
+        ?.trim()
+        .slice(0, 64) ||
+      req.ip ||
+      'unknown';
+    const bucketKey = `${clientIp}:${req.method}:${req.path.split('/').slice(0, 4).join('/')}`;
+    const now = Date.now();
+    const maxRequests = req.method === 'POST' ? 60 : 120;
+    const entry = apiRateBuckets.get(bucketKey);
+
+    if (apiRateBuckets.size > 2000) {
+      for (const [key, val] of apiRateBuckets.entries()) {
+        if (val.resetAt <= now) apiRateBuckets.delete(key);
+      }
+    }
+
+    if (!entry || entry.resetAt <= now) {
+      apiRateBuckets.set(bucketKey, { count: 1, resetAt: now + apiRateWindowMs });
+    } else if (entry.count >= maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        success: false,
+        error: 'Too many requests. Please wait before retrying.',
+      });
+      return;
+    } else {
+      entry.count += 1;
+    }
+
+    next();
+  });
+
   app.use(express.json({ limit: '128kb' }));
 
   // Protected synchronization architecture & capability status endpoint
@@ -715,6 +894,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
         currency,
         paymentLink,
         orderStatus: brief.status,
+        paymentStatus: brief.paymentStatus,
         deliveryTime,
         numberOfRevisions,
       });
@@ -883,9 +1063,10 @@ export function createApiApp(deps: ServerDependencies = {}) {
         });
         return;
       }
+      console.error('Quote update error:', err instanceof Error ? err.message : 'unknown');
       res.status(500).json({
         success: false,
-        error: err instanceof Error ? err.message : 'Failed to update quote and move to Payment Pending.',
+        error: 'Failed to update quote and move to Payment Pending.',
       });
     }
   });
@@ -929,14 +1110,19 @@ export function createApiApp(deps: ServerDependencies = {}) {
         {
           eventKey: `payment_verified_${orderId}`,
           action: 'Payment Manually Verified',
-          details: `Studio Admin verified ${formattedAmount} received${
-            cleanRef ? ` (Ref: ${cleanRef})` : ''
-          }. Order moved to In Progress and Delivery & Revisions locked.`,
+          details: `Studio Admin verified ${formattedAmount} received. Order moved to In Progress and Delivery & Revisions locked.`,
           actorRole: 'admin',
           actorEmail: adminCtx.claims.email,
           timestamp: now,
         }
       );
+
+      if (cleanRef && adminCtx.adapter.upsertAdminPrivateData) {
+        await adminCtx.adapter.upsertAdminPrivateData(orderId, {
+          paymentReference: cleanRef,
+          updatedBy: adminCtx.claims.uid,
+        });
+      }
 
       await adminCtx.adapter.updateBrief(orderId, {
         columns: {
@@ -950,7 +1136,6 @@ export function createApiApp(deps: ServerDependencies = {}) {
         briefDataPatch: {
           paymentStatus: 'Paid',
           paymentVerifiedAt: now,
-          paymentReference: cleanRef,
           deliveryRevisionsUnlocked: false,
           status: 'In Progress',
           clientNotification: {
@@ -963,6 +1148,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
           updatedAt: now,
           lastSyncedBy: 'admin_panel',
         },
+        briefDataDeleteKeys: [...SENSITIVE_BRIEF_DATA_KEYS],
       });
 
       await adminCtx.adapter.createNotification({
@@ -989,9 +1175,10 @@ export function createApiApp(deps: ServerDependencies = {}) {
         });
         return;
       }
+      console.error('Payment verification error:', err instanceof Error ? err.message : 'unknown');
       res.status(500).json({
         success: false,
-        error: err instanceof Error ? err.message : 'Failed to verify payment.',
+        error: 'Failed to verify payment.',
       });
     }
   });
@@ -1031,7 +1218,31 @@ export function createApiApp(deps: ServerDependencies = {}) {
 
   app.post(
     ['/api/orders/:orderId/request-revision', '/api/briefs/:orderId/request-revision'],
-    async (_req, res) => {
+    async (req, res) => {
+      const verified = await verifyBearerTokenClaims(req, res, deps);
+      if (!verified) return;
+
+      const { orderId } = req.params;
+      if (!isValidOrderIdParam(orderId)) {
+        res.status(400).json({ success: false, error: 'Invalid orderId.' });
+        return;
+      }
+
+      const adapter = deps.dataAdapter || createDefaultSupabaseDataAdapter(verified.bearerToken);
+      const brief = await adapter.getBriefById(orderId);
+      if (!brief) {
+        res.status(404).json({ success: false, error: 'Order not found.' });
+        return;
+      }
+
+      const isOwner = isCallerOrderOwner(verified.claims, brief);
+      const isAdn = await isAuthorizedAdmin(verified.claims, adapter, deps);
+
+      if (!isOwner && !isAdn) {
+        res.status(403).json({ success: false, error: 'Forbidden: caller is not order owner.' });
+        return;
+      }
+
       res.status(410).json({
         success: false,
         code: 'LEGACY_REVISION_ENDPOINT_DISABLED',
@@ -1222,7 +1433,10 @@ export function createApiApp(deps: ServerDependencies = {}) {
           : 500;
       res.status(status).json({
         success: false,
-        error: err instanceof Error ? err.message : 'Unexpected API error.',
+        error:
+          status < 500 && err instanceof Error
+            ? err.message
+            : 'Unexpected API error.',
       });
       return;
     }
