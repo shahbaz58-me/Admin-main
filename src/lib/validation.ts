@@ -2,7 +2,6 @@ import {
   ActivityLogEntry,
   CurrencyCode,
   DeliverableFile,
-  NotificationItem,
   Order,
   OrderStatus,
   PaymentStatus,
@@ -282,7 +281,7 @@ export function isValidOrderStoragePath(storagePath: string | undefined | null):
   if (!storagePath || typeof storagePath !== 'string') return false;
   const trimmed = storagePath.trim();
   if (!trimmed || trimmed.includes('..')) return false;
-  return /^(briefs|orders)\/[a-zA-Z0-9_-]{1,128}\/(deliverables|proofs|references|attachments)\/[a-zA-Z0-9._-]{1,256}$/.test(
+  return /^(deliverables|brief-references|payment-proofs)\/[a-zA-Z0-9_-]{1,128}\/[a-zA-Z0-9_-]{1,128}\/[a-zA-Z0-9._-]{1,256}$/.test(
     trimmed
   );
 }
@@ -503,20 +502,6 @@ export function resolveOpenRevisions(
         }
       : rev
   );
-}
-
-/**
- * Builds deterministic Firestore document IDs for notifications to prevent duplicates
- * across retries or duplicate snapshots.
- */
-export function buildNotificationDocId(
-  type: NotificationItem['type'],
-  orderId: string,
-  dedupKey?: string
-): string | null {
-  if (!dedupKey) return null;
-  const safe = `${type}_${orderId}_${dedupKey}`.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
-  return safe;
 }
 
 export const ARTWORK_COMPLEXITY_OPTIONS = [
