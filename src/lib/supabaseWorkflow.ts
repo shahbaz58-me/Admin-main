@@ -52,6 +52,32 @@ export async function adminListOrderData(): Promise<AdminOrderDataSnapshot> {
   return { briefs, deliverables, privateBriefs };
 }
 
+export async function adminCreateBrief(input: {
+  clientEmail: string;
+  clientName: string;
+  designName: string;
+  briefData: Json;
+  deliveryTime?: string | null;
+  numberOfRevisions?: number | null;
+  quoteAmount?: number;
+  currency?: string;
+  paymentLink?: string | null;
+}) {
+  const { data, error } = await requireSupabase().rpc('admin_create_brief', {
+    p_client_email: input.clientEmail,
+    p_client_name: input.clientName,
+    p_design_name: input.designName,
+    p_brief_data: input.briefData,
+    p_delivery_time: input.deliveryTime ?? null,
+    p_number_of_revisions: input.numberOfRevisions ?? null,
+    p_quote_amount: input.quoteAmount ?? 0,
+    p_currency: input.currency ?? 'USD',
+    p_payment_link: input.paymentLink ?? null,
+  });
+  if (error) throw error;
+  return data;
+}
+
 export async function adminUpdatePrivateBrief(
   briefId: string,
   patch: TablesUpdate<'brief_admin_private'>
