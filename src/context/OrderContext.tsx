@@ -49,7 +49,13 @@ import {
   mapSupabaseBriefRowsToOrders,
   subscribeSupabaseOrderList,
 } from '../lib/supabaseOrderList';
-import { adminListBriefs, adminPublishDelivery, adminSetBriefStatus } from '../lib/supabaseWorkflow';
+import {
+  adminListBriefs,
+  adminPublishDelivery,
+  adminReviewBrief,
+  adminSendPaymentRequest,
+  adminSetBriefStatus,
+} from '../lib/supabaseWorkflow';
 import { buildDeliverableSummaries, sanitizeActivityHistoryForClient } from '../lib/syncMappers';
 import { useAuth } from './AuthContext';
 import { useNotifications } from './NotificationContext';
@@ -533,42 +539,14 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (noteCheck.valid === false) {
       throw new Error(noteCheck.error);
     }
+    const cleanNotes = noteCheck.value;
+
+    // One database transaction updates status, client-visible review notes,
+    // and the audit event. No direct browser UPDATE on public.briefs.
+    await adminReviewBrief(orderId, cleanNotes || null);
+    await refreshSupabaseOrders();
 
     const now = new Date().toISOString();
-    const cleanNotes = noteCheck.value;
-    const updatedHistory = appendActivityEvent(order.activityHistory, {
-      eventKey: `brief_reviewed_${orderId}`,
-      action: 'Brief Reviewed',
-      details: cleanNotes
-        ? `Admin ${adminEmail || 'Studio Admin'} reviewed artwork specs: "${cleanNotes}"`
-        : `Admin ${adminEmail || 'Studio Admin'} reviewed artwork specs and instructions.`,
-      actorRole: 'admin',
-      actorEmail: adminEmail || undefined,
-      timestamp: now,
-    });
-
-    const sanitizedHistory = sanitizeActivityHistoryForClient(updatedHistory);
-    const briefDataPatch: Record<string, unknown> = {
-      status: order.status,
-      activityHistory: sanitizedHistory,
-      updatedAt: now,
-      lastSyncedBy: 'admin_panel',
-    };
-
-    if (cleanNotes) {
-      briefDataPatch.reviewNotes = cleanNotes;
-      briefDataPatch.clientReviewUpdate = cleanNotes;
-      briefDataPatch.reviewRecordedAt = now;
-      briefDataPatch.reviewRecordedBy = 'Press Ready Studio';
-    }
-
-    // The database stores canonical workflow states; the Admin UI uses
-    // friendly labels such as "Under Review". Change status through the RPC.
-    await adminSetBriefStatus(orderId, 'Brief Reviewed');
-    await updateSupabaseBrief(orderId, {
-      briefDataPatch,
-    });
-
     await createNotification(
       'status_change',
       `Brief reviewed for ${order.orderNumber}`,
@@ -591,157 +569,64 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       deliveryTime: params.deliveryTime,
       numberOfRevisions: params.numberOfRevisions,
     });
-    if (check.valid === false) {
-      throw new Error(check.error);
-    }
+    if (check.valid === false) throw new Error(check.error);
 
     const dtCheck =
       params.deliveryTime !== undefined
         ? validateDeliveryTime(params.deliveryTime, false)
         : ({ valid: true, value: order.turnaroundUrgency || '' } as const);
-    if (dtCheck.valid === false) {
-      throw new Error(dtCheck.error);
-    }
+    if (dtCheck.valid === false) throw new Error(dtCheck.error);
 
     const revCheck =
       params.numberOfRevisions !== undefined
         ? validateNumberOfRevisions(params.numberOfRevisions)
         : ({ valid: true, value: order.numberOfRevisions ?? null } as const);
-    if (revCheck.valid === false) {
-      throw new Error(revCheck.error);
-    }
+    if (revCheck.valid === false) throw new Error(revCheck.error);
 
     const deliveryChanged =
       params.deliveryTime !== undefined && dtCheck.value !== (order.turnaroundUrgency || '');
     const revisionsChanged =
       params.numberOfRevisions !== undefined &&
       (revCheck.value ?? undefined) !== order.numberOfRevisions;
-
     if (deliveryChanged || revisionsChanged) {
       const lockCheck = canEditDeliveryAndRevisions(order);
-      if (lockCheck.allowed === false) {
-        throw new Error(lockCheck.reason);
-      }
+      if (lockCheck.allowed === false) throw new Error(lockCheck.reason);
     }
 
     const noteCheck = validateReviewNote(params.reviewNotes);
-    if (noteCheck.valid === false) {
-      throw new Error(noteCheck.error);
-    }
+    if (noteCheck.valid === false) throw new Error(noteCheck.error);
 
-    const cleanLink = params.paymentLink.trim();
-    const cleanInstructions = (params.paymentInstructions || '').trim();
-    const cleanBreakdown = (params.quoteBreakdown || '').trim();
-    const cleanReviewNotes = noteCheck.value;
+    const amount = Number(params.amount);
+    const currency = params.currency.toUpperCase();
+    const paymentLink = params.paymentLink.trim();
+    const paymentInstructions = (params.paymentInstructions || '').trim();
+    const quoteBreakdown = (params.quoteBreakdown || '').trim();
+    const reviewNotes = noteCheck.value;
 
-    const apiOutcome = await callPrivilegedOrderApi(
-      `/api/orders/${encodeURIComponent(orderId)}/quote-update`,
-      {
-        amount: Number(params.amount),
-        currency: params.currency,
-        paymentLink: cleanLink,
-        paymentInstructions: cleanInstructions,
-        quoteBreakdown: cleanBreakdown,
-        reviewNotes: cleanReviewNotes,
-        ...(params.deliveryTime !== undefined ? { deliveryTime: dtCheck.value } : {}),
-        ...(params.numberOfRevisions !== undefined ? { numberOfRevisions: revCheck.value } : {}),
-      }
-    );
+    await adminSendPaymentRequest({
+      briefId: orderId,
+      amount,
+      currency,
+      paymentLink: paymentLink || null,
+      paymentInstructions: paymentInstructions || null,
+      quoteBreakdown: quoteBreakdown || null,
+      reviewNotes: reviewNotes || null,
+      deliveryTime: dtCheck.value || null,
+      numberOfRevisions: revCheck.value,
+    });
 
-    if (apiOutcome.handled) {
-      await refreshSupabaseOrders();
-      return;
-    }
-
+    await refreshSupabaseOrders();
     const now = new Date().toISOString();
-    const formattedAmount = formatCurrency(params.amount, params.currency);
-
-    const deliverySummaryParts: string[] = [];
-    if (dtCheck.value) deliverySummaryParts.push(`Delivery: ${dtCheck.value}`);
-    if (revCheck.value !== null) {
-      deliverySummaryParts.push(`Revisions: ${revCheck.value}`);
-    }
-
-    const updatedHistory = appendActivityEvent(order.activityHistory, {
-      eventKey: `payment_requested_${orderId}_${now}`,
-      action: 'Quote & Payment Pending Updated',
-      details: `Updated fee to ${formattedAmount}${
-        cleanLink ? ' with verified HTTPS external payment link' : ' (no external payment link)'
-      }.${deliverySummaryParts.length > 0 ? ` (${deliverySummaryParts.join(' · ')})` : ''}${
-        cleanReviewNotes ? ` Note: "${cleanReviewNotes}"` : ''
-      }`,
-      actorRole: 'admin',
-      actorEmail: adminEmail || undefined,
-      timestamp: now,
-    });
-
-    const columns: TablesUpdate<'briefs'> = {
-      quote_amount: Number(params.amount),
-      currency: params.currency,
-      payment_link: cleanLink || null,
-      payment_instructions: cleanInstructions || null,
-      payment_status: 'pending',
-      status: 'Payment Pending',
-      ...(params.deliveryTime !== undefined ? { delivery_time: dtCheck.value || null } : {}),
-      ...(params.numberOfRevisions !== undefined ? { number_of_revisions: revCheck.value } : {}),
-    };
-
-    const briefDataPatch: Record<string, unknown> = {
-      quoteAmount: Number(params.amount),
-      amount: Number(params.amount),
-      currency: params.currency,
-      quoteBreakdown: cleanBreakdown,
-      paymentLink: cleanLink,
-      paymentUrl: cleanLink,
-      paymentInstructions: cleanInstructions,
-      paymentStatus: 'Pending Payment',
-      paymentRequestedAt: now,
-      paymentRequestedBy: 'Press Ready Studio',
-      status: 'Payment Pending',
-      clientNotification: {
-        type: 'payment_pending',
-        title: `Quote ready for ${order.orderNumber}`,
-        message: `Price set to ${formattedAmount}. Status moved to Payment Pending.`,
-        createdAt: now,
-      },
-      activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
-      updatedAt: now,
-      lastSyncedBy: 'admin_panel',
-    };
-
-    const briefDataDeleteKeys: string[] = [];
-    if (params.deliveryTime !== undefined) {
-      briefDataPatch.turnaroundUrgency = dtCheck.value;
-      briefDataPatch.deliveryTime = dtCheck.value;
-    }
-    if (params.numberOfRevisions !== undefined) {
-      if (revCheck.value !== null) {
-        briefDataPatch.numberOfRevisions = revCheck.value;
-      } else {
-        briefDataDeleteKeys.push('numberOfRevisions');
-      }
-    }
-    if (cleanReviewNotes) {
-      briefDataPatch.reviewNotes = cleanReviewNotes;
-      briefDataPatch.clientReviewUpdate = cleanReviewNotes;
-      briefDataPatch.reviewRecordedAt = now;
-      briefDataPatch.reviewRecordedBy = 'Press Ready Studio';
-    }
-
-    await updateSupabaseBrief(orderId, {
-      columns,
-      briefDataPatch,
-      briefDataDeleteKeys,
-    });
-
+    const formattedAmount = formatCurrency(amount, currency);
     await createNotification(
       'status_change',
       `Order ${order.orderNumber} moved to Payment Pending`,
-      `Quote set to ${formattedAmount}${cleanLink ? ' with payment link' : ''}.`,
+      `Quote set to ${formattedAmount}${paymentLink ? ' with payment link' : ''}.`,
       orderId,
       order.orderNumber,
       `pay_req_${now}`
     );
+    await triggerOrderStatusEmailIfNeeded(order, order.status, 'Awaiting Payment').catch(() => {});
   };
 
   const updateDeliveryAndRevisions = async (
