@@ -116,6 +116,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             ));
 
         if (isMissingProfileRpc) {
+          console.warn(
+            'Supabase RPC admin_get_my_profile is not yet deployed on this project (PGRST202). Apply migration 20261202200000_harden_admin_auth_rpc_workflow_and_isolation.sql.'
+          );
           const { data: fallbackAdminRow, error: fallbackAdminErr } = await supabase
             .from('admins')
             .select('user_id, email, role, username, is_active')

@@ -40,7 +40,7 @@ import {
   sendEmailViaSendGrid,
 } from './src/lib/statusEmailNotifier.ts';
 import { STORAGE_BUCKET_DELIVERABLES } from './src/lib/supabaseStorage.ts';
-import { isAllowedOrigin, parseConfiguredOrigins } from './src/lib/allowedOrigins.ts';
+import { buildConfiguredOriginsFromEnv, isAllowedOrigin } from './src/lib/allowedOrigins.ts';
 import type {
   ActivityLogEntry,
   CurrencyCode,
@@ -746,18 +746,21 @@ async function dispatchRealEmail(payload: InvitationPayload): Promise<
 export function isAllowedApiOrigin(
   originHeader: string,
   hostHeader: string,
-  forwardedHostHeader?: string
+  forwardedHostHeader?: string,
+  forwardedProtoHeader?: string
 ): boolean {
   return isAllowedOrigin(originHeader, {
-    configuredOrigins: parseConfiguredOrigins(process.env.ADMIN_ALLOWED_ORIGINS),
+    configuredOrigins: buildConfiguredOriginsFromEnv(process.env),
     hostHeader,
     forwardedHostHeader,
+    forwardedProtoHeader,
     isProduction: process.env.NODE_ENV === 'production',
   });
 }
 
 export function createApiApp(deps: ServerDependencies = {}) {
   const app = express();
+  app.set('trust proxy', 1);
   const apiRateWindowMs = 60_000;
   const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
 
@@ -770,8 +773,9 @@ export function createApiApp(deps: ServerDependencies = {}) {
     const originHeader = String(req.headers.origin || '').trim();
     const hostHeader = String(req.headers.host || '').trim();
     const forwardedHost = String(req.headers['x-forwarded-host'] || '').trim();
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '').trim();
     if (originHeader) {
-      if (!isAllowedApiOrigin(originHeader, hostHeader, forwardedHost)) {
+      if (!isAllowedApiOrigin(originHeader, hostHeader, forwardedHost, forwardedProto)) {
         res.status(403).json({ success: false, error: 'Origin not allowed.' });
         return;
       }

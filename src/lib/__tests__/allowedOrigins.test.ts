@@ -1,85 +1,130 @@
 import { describe, it, expect } from 'vitest';
 import {
-  DEFAULT_ALLOWED_ORIGINS,
-  getAllowedOriginsSet,
+  DEFAULT_LOCAL_ORIGINS,
+  DEFAULT_PRODUCTION_ORIGINS,
+  buildConfiguredOriginsFromEnv,
+  extractExactOrigin,
   isAllowedOrigin,
   parseConfiguredOrigins,
 } from '../allowedOrigins';
 
 describe('Authoritative Origin and CORS Allowlist Validation', () => {
-  it('includes production pressreadyart.com domains in DEFAULT_ALLOWED_ORIGINS', () => {
-    expect(DEFAULT_ALLOWED_ORIGINS).toContain('https://pressreadyart.com');
-    expect(DEFAULT_ALLOWED_ORIGINS).toContain('https://www.pressreadyart.com');
-    expect(DEFAULT_ALLOWED_ORIGINS).toContain('https://admin.pressreadyart.com');
-    expect(DEFAULT_ALLOWED_ORIGINS).toContain(
-      'https://ais-dev-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app'
-    );
-    expect(DEFAULT_ALLOWED_ORIGINS).toContain(
-      'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app'
-    );
-    expect(DEFAULT_ALLOWED_ORIGINS).toContain('http://localhost:3000');
-    expect(DEFAULT_ALLOWED_ORIGINS).toContain('http://127.0.0.1:3000');
+  it('keeps only authorized pressreadyart.com production domains in DEFAULT_PRODUCTION_ORIGINS', () => {
+    expect(DEFAULT_PRODUCTION_ORIGINS).toEqual([
+      'https://pressreadyart.com',
+      'https://www.pressreadyart.com',
+      'https://admin.pressreadyart.com',
+    ]);
+    expect(DEFAULT_LOCAL_ORIGINS).toEqual([
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+    ]);
   });
 
   it('allows exact authorized production domains without trailing slashes', () => {
-    expect(isAllowedOrigin('https://pressreadyart.com')).toBe(true);
-    expect(isAllowedOrigin('https://www.pressreadyart.com')).toBe(true);
-    expect(isAllowedOrigin('https://admin.pressreadyart.com')).toBe(true);
-    expect(isAllowedOrigin('https://pressreadyart.com/')).toBe(true);
+    expect(isAllowedOrigin('https://pressreadyart.com', { isProduction: true })).toBe(true);
+    expect(isAllowedOrigin('https://www.pressreadyart.com', { isProduction: true })).toBe(true);
+    expect(isAllowedOrigin('https://admin.pressreadyart.com', { isProduction: true })).toBe(true);
+    expect(isAllowedOrigin('https://pressreadyart.com/', { isProduction: true })).toBe(true);
   });
 
-  it('allows preview and development deployment origins', () => {
+  it('allows env-configured deployment preview origins without hardcoding them', () => {
+    const configured = buildConfiguredOriginsFromEnv({
+      APP_URL: 'https://ais-dev-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app/orders',
+      ADMIN_PREVIEW_ORIGINS:
+        'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+    });
+
+    expect(configured).toContain(
+      'https://ais-dev-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app'
+    );
+    expect(configured).toContain(
+      'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app'
+    );
+
     expect(
       isAllowedOrigin(
-        'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app'
+        'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+        { configuredOrigins: configured, isProduction: true }
       )
     ).toBe(true);
-    expect(
-      isAllowedOrigin(
-        'https://ais-dev-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app'
-      )
-    ).toBe(true);
-    expect(isAllowedOrigin('http://localhost:3000')).toBe(true);
-    expect(isAllowedOrigin('http://127.0.0.1:3000')).toBe(true);
+  });
+
+  it('allows localhost only in non-production unless explicitly configured', () => {
+    expect(isAllowedOrigin('http://localhost:3000', { isProduction: false })).toBe(true);
+    expect(isAllowedOrigin('http://127.0.0.1:3000', { isProduction: false })).toBe(true);
+    expect(isAllowedOrigin('http://localhost:3000', { isProduction: true })).toBe(false);
   });
 
   it('rejects unauthorized or arbitrary origins strictly', () => {
-    expect(isAllowedOrigin('https://evil.attacker.com')).toBe(false);
-    expect(isAllowedOrigin('https://fake-pressreadyart.com')).toBe(false);
-    expect(isAllowedOrigin('https://pressreadyart.com.attacker.com')).toBe(false);
-    expect(isAllowedOrigin('http://pressreadyart.com')).toBe(false); // Insecure HTTP production rejected
+    expect(isAllowedOrigin('https://evil.attacker.com', { isProduction: true })).toBe(false);
+    expect(isAllowedOrigin('https://fake-pressreadyart.com', { isProduction: true })).toBe(false);
+    expect(isAllowedOrigin('https://pressreadyart.com.attacker.com', { isProduction: true })).toBe(
+      false
+    );
+    expect(isAllowedOrigin('http://pressreadyart.com', { isProduction: true })).toBe(false);
   });
 
-  it('parses configured origins and strictly strips wildcards', () => {
+  it('parses configured origins and strictly strips wildcards and credentials', () => {
     const parsed = parseConfiguredOrigins(
-      'https://custom.pressreadyart.com, *, https://preview.domain.app/ '
+      'https://custom.pressreadyart.com, *, https://*.pressreadyart.com, http://insecure.example.com, https://user:pass@pressreadyart.com, https://preview.domain.app/path'
     );
     expect(parsed).toEqual([
       'https://custom.pressreadyart.com',
       'https://preview.domain.app',
     ]);
-    expect(parsed).not.toContain('*');
+    expect(extractExactOrigin('https://*')).toBeNull();
   });
 
-  it('matches origin against hostHeader and trusted forwardedHostHeader', () => {
+  it('never blindly trusts x-forwarded-host for arbitrary or attacker origins', () => {
+    expect(
+      isAllowedOrigin('https://evil.attacker.com', {
+        forwardedHostHeader: 'evil.attacker.com',
+        forwardedProtoHeader: 'https',
+        isProduction: true,
+      })
+    ).toBe(false);
+
+    expect(
+      isAllowedOrigin('https://untrusted-cloudrun.run.app', {
+        forwardedHostHeader: 'untrusted-cloudrun.run.app',
+        forwardedProtoHeader: 'https',
+        isProduction: true,
+      })
+    ).toBe(false);
+
+    expect(
+      isAllowedOrigin(
+        'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+        {
+          forwardedHostHeader:
+            'ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+          forwardedProtoHeader: 'http',
+          isProduction: true,
+        }
+      )
+    ).toBe(false);
+  });
+
+  it('permits trusted Cloud Run preview proxy origin when both pattern and https forwarded headers match', () => {
+    expect(
+      isAllowedOrigin(
+        'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+        {
+          forwardedHostHeader:
+            'ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+          forwardedProtoHeader: 'https',
+          isProduction: true,
+        }
+      )
+    ).toBe(true);
+
     expect(
       isAllowedOrigin('https://studio.pressreadyart.com', {
         hostHeader: 'studio.pressreadyart.com',
+        isProduction: true,
       })
     ).toBe(true);
-
-    expect(
-      isAllowedOrigin('https://custom-proxy.internal.run.app', {
-        forwardedHostHeader: 'custom-proxy.internal.run.app',
-      })
-    ).toBe(true);
-
-    // Mismatched forwarded host is rejected
-    expect(
-      isAllowedOrigin('https://spoofed.attacker.com', {
-        forwardedHostHeader: 'custom-proxy.internal.run.app',
-      })
-    ).toBe(false);
   });
 
   it('treats empty or null origin as same-process/proxy call', () => {

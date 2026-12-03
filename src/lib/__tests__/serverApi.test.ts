@@ -266,7 +266,7 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
   });
 
   it('executes quote-update -> verify-payment with isolated private payment reference and blocks downgrades', async () => {
-    const { briefsStore, privateStore, adapter } = createMockSupabaseAdapter({
+    const { briefsStore, privateStore, notificationsStore, adapter } = createMockSupabaseAdapter({
       ord_1: {
         orderNumber: 'PRA-101',
         clientName: 'Client Co',
@@ -359,6 +359,8 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
       }),
     });
     expect(downgradeQuote.status).toBe(400);
+    // Zero admin self-notifications created on server quote/verify actions
+    expect(notificationsStore).toHaveLength(0);
   });
 
   it('keeps legacy mutation/download endpoints disabled (410) while enforcing caller authorization', async () => {
@@ -472,5 +474,42 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
       body: JSON.stringify({ action: 'challenge' }),
     });
     expect(badOriginResp.status).toBe(403);
+
+    const spoofedForwardedOriginResp = await fetch(`${baseUrl}/api/auth/admin-login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.attacker.com',
+        'X-Forwarded-Host': 'evil.attacker.com',
+        'X-Forwarded-Proto': 'https',
+      },
+      body: JSON.stringify({ action: 'challenge' }),
+    });
+    expect(spoofedForwardedOriginResp.status).toBe(403);
+
+    const prodOriginSyncResp = await fetch(`${baseUrl}/api/sync/status`, {
+      headers: {
+        Authorization: 'Bearer admin-token',
+        Origin: 'https://pressreadyart.com',
+      },
+    });
+    expect(prodOriginSyncResp.status).toBe(200);
+    expect(prodOriginSyncResp.headers.get('access-control-allow-origin')).toBe(
+      'https://pressreadyart.com'
+    );
+
+    const trustedPreviewSyncResp = await fetch(`${baseUrl}/api/sync/status`, {
+      headers: {
+        Authorization: 'Bearer admin-token',
+        Origin: 'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+        'X-Forwarded-Host':
+          'ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+        'X-Forwarded-Proto': 'https',
+      },
+    });
+    expect(trustedPreviewSyncResp.status).toBe(200);
+    expect(trustedPreviewSyncResp.headers.get('access-control-allow-origin')).toBe(
+      'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app'
+    );
   });
 });

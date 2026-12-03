@@ -267,6 +267,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     >
   >(new Map());
   const docCollectionMapRef = useRef<Map<string, 'orders' | 'briefs'>>(new Map());
+  const adminCreatedBriefIdsRef = useRef<Set<string>>(new Set());
 
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -312,6 +313,12 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           mappedOrders.forEach((ord) => {
             const prev = previousOrderStatesRef.current.get(ord.id);
             if (!prev) {
+              if (
+                adminCreatedBriefIdsRef.current.has(ord.id) ||
+                ord.clientUid === user?.uid
+              ) {
+                return;
+              }
               createNotificationRef
                 .current(
                   'new_brief',
@@ -402,6 +409,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       hasInitializedOrdersRef.current = false;
       previousOrderStatesRef.current.clear();
       docCollectionMapRef.current.clear();
+      adminCreatedBriefIdsRef.current.clear();
       unsubscribeSupabase();
     };
   }, [authLoading, user, isAdmin]);
@@ -555,18 +563,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     // and the audit event. No direct browser UPDATE on public.briefs.
     await adminReviewBrief(orderId, cleanNotes || null);
     await refreshSupabaseOrders();
-
-    const now = new Date().toISOString();
-    await createNotification(
-      'status_change',
-      `Brief reviewed for ${order.orderNumber}`,
-      cleanNotes
-        ? `Review note: "${cleanNotes.slice(0, 80)}"`
-        : `${order.designName} reviewed by admin under Under Review.`,
-      orderId,
-      order.orderNumber,
-      `brief_reviewed_${now}`
-    );
   };
 
   const sendPaymentRequest = async (orderId: string, params: SendPaymentRequestParams) => {
@@ -626,16 +622,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     await refreshSupabaseOrders();
-    const now = new Date().toISOString();
-    const formattedAmount = formatCurrency(amount, currency);
-    await createNotification(
-      'status_change',
-      `Order ${order.orderNumber} moved to Payment Pending`,
-      `Quote set to ${formattedAmount}${paymentLink ? ' with payment link' : ''}.`,
-      orderId,
-      order.orderNumber,
-      `pay_req_${now}`
-    );
     await triggerOrderStatusEmailIfNeeded(order, order.status, 'Payment Pending').catch(() => {});
   };
 
@@ -766,16 +752,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     // brief_admin_private and workflow/payment invariants are enforced in Postgres.
     await adminVerifyPayment(orderId, cleanRef || null);
     await refreshSupabaseOrders();
-
-    const formattedAmount = formatCurrency(order.quoteAmount, order.currency);
-    await createNotification(
-      'payment_made',
-      `Payment verified for ${order.orderNumber}`,
-      `Admin confirmed ${formattedAmount}. Production started (In Progress).`,
-      orderId,
-      order.orderNumber,
-      'payment_verified'
-    );
   };
 
   const updatePaymentStatus = async (orderId: string, paymentStatus: PaymentStatus) => {
@@ -845,16 +821,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       status === 'Under Review' ? 'Brief Reviewed' : status;
     await adminSetBriefStatus(orderId, rpcStatus, note);
     await refreshSupabaseOrders();
-
-    const now = new Date().toISOString();
-    await createNotification(
-      'status_change',
-      `Order ${order.orderNumber} updated to ${status}`,
-      `Status changed from ${order.status} to ${status}.`,
-      orderId,
-      order.orderNumber,
-      `status_${status}_${now}`
-    );
 
     await triggerOrderStatusEmailIfNeeded(order, order.status, status).catch(() => {});
   };
@@ -979,17 +945,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           : {}),
       },
     });
-
-    await createNotification(
-      'status_change',
-      publishForReview
-        ? `Deliverables ready for review: ${order.orderNumber}`
-        : `Draft deliverables uploaded: ${order.orderNumber}`,
-      `${uploadedDeliverables.length} file(s) uploaded to private storage.`,
-      orderId,
-      order.orderNumber,
-      `deliv_${now}`
-    );
 
     if (publishForReview) {
       await triggerOrderStatusEmailIfNeeded(
@@ -1335,17 +1290,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       briefDataDeleteKeys: ['finalFilesUrl', 'proofUrl'],
     });
 
-    await createNotification(
-      'status_change',
-      shouldSetReview
-        ? `Delivered for Review: ${order.orderNumber}`
-        : `Private files uploaded: ${order.orderNumber}`,
-      `${newDeliverables.length} private final file(s) registered for the client order.`,
-      orderId,
-      order.orderNumber,
-      `private-delivery-${now}`
-    );
-
     if (shouldSetReview) {
       await triggerOrderStatusEmailIfNeeded(
         { ...order, deliverables: mergedDeliverables },
@@ -1420,14 +1364,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       },
     });
 
-    await createNotification(
-      'status_change',
-      `Revision completed for ${order.orderNumber}`,
-      'Revised private deliverables resubmitted and ready for client review.',
-      orderId,
-      order.orderNumber,
-      `rev_resubmit_${now}`
-    );
     await triggerOrderStatusEmailIfNeeded(order, order.status, 'Delivered').catch(() => {});
     await refreshSupabaseOrders();
   };
@@ -1691,27 +1627,18 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error('Authenticated admin session required to record a new brief.');
     }
 
+    adminCreatedBriefIdsRef.current.add(orderId);
     const { error } = await client.from('briefs').insert({
       ...briefInsert,
       brief_data: briefInsert.brief_data as NonNullable<Json>,
     });
 
     if (error) {
+      adminCreatedBriefIdsRef.current.delete(orderId);
       throw new Error(error.message);
     }
 
     await refreshSupabaseOrders();
-
-    createNotification(
-      'new_brief',
-      `New brief submitted: ${orderNumber}`,
-      `${String(documentData.clientName)} submitted "${String(documentData.designName)}".`,
-      orderId,
-      orderNumber,
-      'brief_submitted'
-    ).catch((notifErr) => {
-      console.warn('Admin notification write failed after brief creation:', notifErr);
-    });
 
     return orderId;
   };

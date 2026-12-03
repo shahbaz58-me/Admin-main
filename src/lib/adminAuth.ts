@@ -4,7 +4,7 @@ export const REQUIRED_ADMIN_ROLE = 'admin';
 export const PERMITTED_ADMIN_ROLES: ReadonlySet<string> = new Set(['admin', 'superadmin']);
 export const UNAUTHORIZED_ACCESS_ERROR = 'Unauthorized Access';
 export const ADMIN_USERNAME_REGEX = /^[A-Za-z0-9_.-]{3,64}$/;
-export const GENERIC_LOGIN_ERROR = 'Invalid email/username or password.';
+export const GENERIC_LOGIN_ERROR = 'Invalid username or password.';
 export const GENERIC_RATE_LIMIT_ERROR =
   'Too many login attempts. Please wait a few minutes before trying again.';
 export const GENERIC_SERVICE_ERROR =
@@ -270,7 +270,13 @@ export async function loginAdminWithCredentials(
 
       if (!challengeResp.ok) {
         const msg = typeof challengeResp.parsed.error === 'string' ? challengeResp.parsed.error : '';
-        if (challengeResp.status === 403 && msg.toLowerCase().includes('origin not allowed')) {
+        if (
+          challengeResp.status === 403 ||
+          challengeResp.status === 502 ||
+          challengeResp.status === 503 ||
+          challengeResp.status === 504 ||
+          msg.toLowerCase().includes('origin not allowed')
+        ) {
           return { kind: 'cors_or_network' };
         }
         throw new Error(GENERIC_SERVICE_ERROR);

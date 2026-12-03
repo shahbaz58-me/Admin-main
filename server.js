@@ -508,6 +508,121 @@ var STORAGE_BUCKET_DELIVERABLES = "deliverables";
 var MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 var DEFAULT_LONG_SIGNED_URL_SECONDS = 60 * 60 * 24 * 7;
 
+// src/lib/allowedOrigins.ts
+var DEFAULT_PRODUCTION_ORIGINS = [
+  "https://pressreadyart.com",
+  "https://www.pressreadyart.com",
+  "https://admin.pressreadyart.com"
+];
+var DEFAULT_LOCAL_ORIGINS = [
+  "http://localhost:3000",
+  "http://127.0.0.1:3000"
+];
+var AI_STUDIO_PREVIEW_HOST_REGEX = /^ais-(?:dev|pre)-[a-z0-9-]+-\d+\.[a-z0-9-]+\.run\.app$/i;
+var AUTHORIZED_PROD_HOST_REGEX = /^(?:[a-z0-9-]+\.)*pressreadyart\.com$/i;
+function isLocalOriginHostname(hostname) {
+  const lower = hostname.trim().toLowerCase();
+  return lower === "localhost" || lower === "127.0.0.1" || lower === "[::1]";
+}
+function extractExactOrigin(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes("*")) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const isHttps = parsed.protocol === "https:";
+    const isLocalHttp = parsed.protocol === "http:" && isLocalOriginHostname(parsed.hostname);
+    if (!isHttps && !isLocalHttp) return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+function parseConfiguredOrigins(rawConfig) {
+  if (!rawConfig || typeof rawConfig !== "string") return [];
+  const results = [];
+  for (const part of rawConfig.split(",")) {
+    const origin = extractExactOrigin(part);
+    if (origin && !results.includes(origin)) {
+      results.push(origin);
+    }
+  }
+  return results;
+}
+function isTrustedCloudRunPreviewOrigin(originUrl) {
+  return originUrl.protocol === "https:" && !originUrl.port && AI_STUDIO_PREVIEW_HOST_REGEX.test(originUrl.hostname);
+}
+function isAuthorizedProductionOrigin(originUrl) {
+  return originUrl.protocol === "https:" && !originUrl.port && AUTHORIZED_PROD_HOST_REGEX.test(originUrl.hostname);
+}
+function buildConfiguredOriginsFromEnv(env) {
+  const collected = [
+    ...parseConfiguredOrigins(env.ADMIN_ALLOWED_ORIGINS),
+    ...parseConfiguredOrigins(env.ADMIN_PREVIEW_ORIGINS)
+  ];
+  for (const singleUrl of [env.APP_URL, env.VITE_APP_URL, env.ADMIN_PANEL_ORIGIN]) {
+    const origin = extractExactOrigin(singleUrl);
+    if (origin && !collected.includes(origin)) {
+      collected.push(origin);
+    }
+  }
+  return collected;
+}
+function getAllowedOriginsSet(extraOrigins = [], options = {}) {
+  const set = new Set(DEFAULT_PRODUCTION_ORIGINS);
+  if (options.includeLocalDefaults) {
+    for (const localOrigin of DEFAULT_LOCAL_ORIGINS) {
+      set.add(localOrigin);
+    }
+  }
+  for (const extra of extraOrigins) {
+    const normalized = extractExactOrigin(extra);
+    if (normalized) {
+      set.add(normalized);
+    }
+  }
+  return set;
+}
+function isAllowedOrigin(originHeader, options = {}) {
+  if (!originHeader || typeof originHeader !== "string") {
+    return true;
+  }
+  const cleanOrigin = extractExactOrigin(originHeader);
+  if (!cleanOrigin) {
+    return false;
+  }
+  const includeLocalDefaults = options.isProduction !== true;
+  const allowedSet = getAllowedOriginsSet(options.configuredOrigins, {
+    includeLocalDefaults
+  });
+  if (allowedSet.has(cleanOrigin)) {
+    return true;
+  }
+  try {
+    const parsed = new URL(cleanOrigin);
+    const originHostLower = parsed.host.toLowerCase();
+    if (options.isProduction !== true && isLocalOriginHostname(parsed.hostname)) {
+      return true;
+    }
+    const rawHost = typeof options.hostHeader === "string" ? options.hostHeader.trim().toLowerCase() : "";
+    const rawForwardedHost = typeof options.forwardedHostHeader === "string" ? options.forwardedHostHeader.split(",")[0].trim().toLowerCase() : "";
+    const rawForwardedProto = typeof options.forwardedProtoHeader === "string" ? options.forwardedProtoHeader.split(",")[0].trim().toLowerCase() : "";
+    const matchesHost = Boolean(rawHost && originHostLower === rawHost);
+    const matchesForwardedHost = Boolean(
+      rawForwardedHost && originHostLower === rawForwardedHost && (!rawForwardedProto || rawForwardedProto === "https")
+    );
+    if (matchesHost || matchesForwardedHost) {
+      if (isAuthorizedProductionOrigin(parsed) || isTrustedCloudRunPreviewOrigin(parsed)) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 // server.ts
 var SUPABASE_PROJECT_ID = "gjafmjbsnkkoofxhybky";
 var DEFAULT_SUPABASE_URL = "https://gjafmjbsnkkoofxhybky.supabase.co";
@@ -933,26 +1048,18 @@ async function dispatchRealEmail(payload) {
     error: "Email provider is not configured. Missing SENDGRID_API_KEY (or MAILGUN_API_KEY + MAILGUN_DOMAIN) in environment variables. Brief created successfully in Supabase, but automated email dispatch is disabled until a provider is configured."
   };
 }
-function isAllowedApiOrigin(originHeader, hostHeader) {
-  if (!originHeader) return true;
-  const configuredRaw = (process.env.ADMIN_ALLOWED_ORIGINS || "").trim();
-  const configured = configuredRaw ? configuredRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
-  if (configured.includes(originHeader)) return true;
-  try {
-    const parsed = new URL(originHeader);
-    if (hostHeader && parsed.host.toLowerCase() === hostHeader.toLowerCase()) {
-      return true;
-    }
-    if (process.env.NODE_ENV !== "production" && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")) {
-      return true;
-    }
-  } catch {
-    return false;
-  }
-  return false;
+function isAllowedApiOrigin(originHeader, hostHeader, forwardedHostHeader, forwardedProtoHeader) {
+  return isAllowedOrigin(originHeader, {
+    configuredOrigins: buildConfiguredOriginsFromEnv(process.env),
+    hostHeader,
+    forwardedHostHeader,
+    forwardedProtoHeader,
+    isProduction: process.env.NODE_ENV === "production"
+  });
 }
 function createApiApp(deps = {}) {
   const app = express();
+  app.set("trust proxy", 1);
   const apiRateWindowMs = 6e4;
   const apiRateBuckets = /* @__PURE__ */ new Map();
   app.use("/api", (req, res, next) => {
@@ -962,8 +1069,10 @@ function createApiApp(deps = {}) {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     const originHeader = String(req.headers.origin || "").trim();
     const hostHeader = String(req.headers.host || "").trim();
+    const forwardedHost = String(req.headers["x-forwarded-host"] || "").trim();
+    const forwardedProto = String(req.headers["x-forwarded-proto"] || "").trim();
     if (originHeader) {
-      if (!isAllowedApiOrigin(originHeader, hostHeader)) {
+      if (!isAllowedApiOrigin(originHeader, hostHeader, forwardedHost, forwardedProto)) {
         res.status(403).json({ success: false, error: "Origin not allowed." });
         return;
       }
@@ -1219,13 +1328,6 @@ function createApiApp(deps = {}) {
         briefDataPatch,
         briefDataDeleteKeys
       });
-      await adminCtx.adapter.createNotification({
-        recipientId: adminCtx.claims.uid,
-        type: "status_change",
-        title: `Order ${brief.orderNumber} moved to Payment Pending`,
-        body: `Quote updated to ${formattedAmount}${paymentLink ? " with external payment link" : ""}.`,
-        briefId: orderId
-      });
       res.status(200).json({
         success: true,
         orderId,
@@ -1318,13 +1420,6 @@ function createApiApp(deps = {}) {
           lastSyncedBy: "admin_panel"
         },
         briefDataDeleteKeys: [...SENSITIVE_BRIEF_DATA_KEYS]
-      });
-      await adminCtx.adapter.createNotification({
-        recipientId: adminCtx.claims.uid,
-        type: "payment_made",
-        title: `Payment verified for ${brief.orderNumber}`,
-        body: `Admin confirmed ${formattedAmount}. Production started (In Progress).`,
-        briefId: orderId
       });
       res.status(200).json({
         success: true,
@@ -1594,6 +1689,7 @@ export {
   DEFAULT_SUPABASE_URL,
   SUPABASE_PROJECT_ID,
   createApiApp,
+  isAllowedApiOrigin,
   startServer,
   validateInvitationPayload
 };

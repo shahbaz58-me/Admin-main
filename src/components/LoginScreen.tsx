@@ -111,6 +111,11 @@ export const LoginScreen: React.FC = () => {
       return;
     }
 
+    if (trimmedUsername.includes('@')) {
+      setLocalError('Sign in using your assigned admin username (e.g. PressAdmin), not your email address.');
+      return;
+    }
+
     if (turnstileSiteKey && !captchaToken) {
       setLocalError('Please complete the security verification check.');
       return;

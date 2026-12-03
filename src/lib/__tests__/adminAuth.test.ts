@@ -233,6 +233,63 @@ describe('adminAuth challenge & Edge Function login flow', () => {
     expect(result.session.access_token).toBe('proxy-access-tok');
     expect(result.admin.role).toBe('superadmin');
   });
+
+  it('falls back to /api/auth/admin-login when PoW challenge step hits 403 without body message', async () => {
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('', { status: 403 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            mode: 'pow',
+            challenge: {
+              challengeId: '33333333-3333-4333-8333-333333333333',
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+              difficulty: 2,
+              signature: 'sig-proxy',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            session: {
+              access_token: 'pow-proxy-access',
+              refresh_token: 'pow-proxy-refresh',
+              expires_in: 3600,
+              token_type: 'bearer',
+            },
+            admin: {
+              id: 'admin-uuid-1',
+              username: 'PressAdmin',
+              role: 'superadmin',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+    const result = await loginAdminWithCredentials({
+      username: 'PressAdmin',
+      password: 'ValidPassword123',
+      supabaseUrl: 'https://gjafmjbsnkkoofxhybky.supabase.co',
+      anonKey: 'anon-test-key',
+      fetchImpl: mockFetch as unknown as typeof fetch,
+      secureTransportOverride: true,
+      allowSameOriginProxyFallback: true,
+    });
+
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(mockFetch.mock.calls[0][0]).toBe(
+      'https://gjafmjbsnkkoofxhybky.supabase.co/functions/v1/admin-login'
+    );
+    expect(mockFetch.mock.calls[1][0]).toBe('/api/auth/admin-login');
+    expect(mockFetch.mock.calls[2][0]).toBe('/api/auth/admin-login');
+    expect(result.session.access_token).toBe('pow-proxy-access');
+    expect(GENERIC_LOGIN_ERROR).toBe('Invalid username or password.');
+  });
 });
 
 describe('Strict Database-Backed Admin Session Verification', () => {

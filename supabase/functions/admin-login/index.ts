@@ -97,28 +97,45 @@ function isHttpsRequest(req: Request): boolean {
   return false;
 }
 
-const DEFAULT_ALLOWED_ORIGINS: readonly string[] = [
+const DEFAULT_PRODUCTION_ORIGINS: readonly string[] = [
   'https://pressreadyart.com',
   'https://www.pressreadyart.com',
   'https://admin.pressreadyart.com',
-  'https://ais-dev-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
-  'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+];
+
+const DEFAULT_LOCAL_ORIGINS: readonly string[] = [
   'http://localhost:3000',
   'http://127.0.0.1:3000',
 ];
 
+function extractExactOrigin(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes('*')) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const isHttps = parsed.protocol === 'https:';
+    const isLocalHttp = parsed.protocol === 'http:' && isLocalHostname(parsed.hostname);
+    if (!isHttps && !isLocalHttp) return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function parseConfiguredOrigins(rawConfig: string): string[] {
+  const results: string[] = [];
+  for (const part of rawConfig.split(',')) {
+    const origin = extractExactOrigin(part);
+    if (origin && !results.includes(origin)) {
+      results.push(origin);
+    }
+  }
+  return results;
+}
+
 function resolveCorsHeaders(req: Request): Record<string, string> | null {
   const origin = req.headers.get('origin')?.trim() || '';
-  const configuredRaw = Deno.env.get('ADMIN_ALLOWED_ORIGINS')?.trim() || '';
-  const configuredList = configuredRaw
-    ? configuredRaw
-        .split(',')
-        .map((s: string) => s.trim().replace(/\/+$/, ''))
-        .filter((s: string) => s.length > 0 && !s.includes('*'))
-    : [];
-
-  const allowedSet = new Set([...DEFAULT_ALLOWED_ORIGINS, ...configuredList]);
-
   if (!origin) {
     return {
       'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
@@ -126,7 +143,26 @@ function resolveCorsHeaders(req: Request): Record<string, string> | null {
     };
   }
 
-  const cleanOrigin = origin.replace(/\/+$/, '');
+  const cleanOrigin = extractExactOrigin(origin);
+  if (!cleanOrigin) {
+    return null;
+  }
+
+  const isProdEnv =
+    (Deno.env.get('ADMIN_ENVIRONMENT') || 'production').trim().toLowerCase() === 'production';
+
+  const configuredList = [
+    ...parseConfiguredOrigins(Deno.env.get('ADMIN_ALLOWED_ORIGINS') || ''),
+    ...parseConfiguredOrigins(Deno.env.get('ADMIN_PREVIEW_ORIGINS') || ''),
+    ...parseConfiguredOrigins(Deno.env.get('ADMIN_PANEL_ORIGIN') || ''),
+  ];
+
+  const allowedSet = new Set<string>([
+    ...DEFAULT_PRODUCTION_ORIGINS,
+    ...(isProdEnv ? [] : DEFAULT_LOCAL_ORIGINS),
+    ...configuredList,
+  ]);
+
   if (!allowedSet.has(cleanOrigin)) {
     return null;
   }

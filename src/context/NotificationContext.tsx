@@ -1,8 +1,15 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { requireSupabase, supabase } from '../lib/supabase';
 import type { Tables } from '../lib/supabase.types';
 import { NotificationItem } from '../types';
 import { buildNotificationDocId } from '../lib/validation';
+import { filterClientNotifications, isClientNotification } from '../lib/notificationFilter';
+import {
+  buildClientMessageNotification,
+  hasDuplicateRecentMessageNotification,
+  isInboundClientMessage,
+  type IncomingMessagePayload,
+} from '../lib/clientMessageNotification';
 import { useAuth } from './AuthContext';
 
 interface NotificationContextType {
@@ -69,6 +76,86 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const hasInitializedRef = useRef<boolean>(false);
   const seenIdsRef = useRef<Set<string>>(new Set());
   const seenDedupKeysRef = useRef<Set<string>>(new Set());
+  const seenMessageIdsRef = useRef<Set<string>>(new Set());
+  const notificationsRef = useRef<NotificationItem[]>([]);
+  const briefMetaCacheRef = useRef<
+    Map<string, { orderNumber?: string | null; clientName?: string | null }>
+  >(new Map());
+
+  notificationsRef.current = notifications;
+
+  const createNotification = useCallback(
+    async (
+      type: NotificationItem['type'],
+      title: string,
+      message: string,
+      orderId: string,
+      orderNumber: string,
+      dedupKey?: string
+    ) => {
+      if (!user?.uid || !isAdmin || !supabase) return;
+
+      // Enforce zero admin self-notifications at the persistence boundary
+      if (!isClientNotification({ type, title, message })) {
+        return;
+      }
+
+      const resolvedDedupId = buildNotificationDocId(type, orderId, dedupKey);
+      if (resolvedDedupId && seenDedupKeysRef.current.has(resolvedDedupId)) {
+        return;
+      }
+
+      const briefId = UUID_REGEX.test(orderId) ? orderId : null;
+      const cleanTitle = title.slice(0, 128);
+      const bodyText = (orderNumber && !cleanTitle.includes(orderNumber)
+        ? `[${orderNumber}] ${message}`
+        : message
+      ).slice(0, 500);
+
+      try {
+        if (resolvedDedupId) {
+          seenDedupKeysRef.current.add(resolvedDedupId);
+        }
+
+        const { data, error } = await supabase
+          .from('notifications')
+          .insert({
+            recipient_id: user.uid,
+            brief_id: briefId,
+            type,
+            title: cleanTitle,
+            body: bodyText,
+            read_at: null,
+          })
+          .select('*')
+          .single();
+
+        if (error) {
+          console.warn('Could not persist notification to Supabase:', error.message);
+          return;
+        }
+
+        if (data) {
+          const mapped = mapSupabaseNotificationRow(data);
+          if (isClientNotification(mapped)) {
+            seenIdsRef.current.add(mapped.id);
+            setNotifications((prev) =>
+              [mapped, ...prev.filter((item) => item.id !== mapped.id)].slice(0, 60)
+            );
+            setLiveAlertNotifications((prev) =>
+              [mapped, ...prev.filter((item) => item.id !== mapped.id)].slice(0, 4)
+            );
+          }
+        }
+      } catch (err) {
+        console.warn('Could not persist notification:', err);
+      }
+    },
+    [user?.uid, isAdmin]
+  );
+
+  const createNotificationRef = useRef(createNotification);
+  createNotificationRef.current = createNotification;
 
   useEffect(() => {
     if (authLoading || !user || !isAdmin || !supabase) {
@@ -77,6 +164,8 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
       hasInitializedRef.current = false;
       seenIdsRef.current.clear();
       seenDedupKeysRef.current.clear();
+      seenMessageIdsRef.current.clear();
+      briefMetaCacheRef.current.clear();
       setLoading(authLoading);
       return;
     }
@@ -99,7 +188,8 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return;
       }
 
-      const items = (data ?? []).map(mapSupabaseNotificationRow);
+      // Preserve historical DB rows without deleting them, but show ONLY genuine client updates.
+      const items = filterClientNotifications((data ?? []).map(mapSupabaseNotificationRow));
       const newlyAddedUnread: NotificationItem[] = [];
 
       items.forEach((item) => {
@@ -132,10 +222,68 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
       setLoading(false);
     };
 
+    const resolveBriefMeta = async (briefId: string) => {
+      const cached = briefMetaCacheRef.current.get(briefId);
+      if (cached) return cached;
+
+      const { data: briefRow } = await client
+        .from('briefs')
+        .select('order_number, client_name')
+        .eq('id', briefId)
+        .maybeSingle();
+
+      const meta = {
+        orderNumber: briefRow?.order_number ?? null,
+        clientName: briefRow?.client_name ?? null,
+      };
+      briefMetaCacheRef.current.set(briefId, meta);
+      return meta;
+    };
+
+    const handleIncomingClientMessage = async (rawRow: unknown) => {
+      if (!active) return;
+      const row = rawRow as Partial<IncomingMessagePayload> | null | undefined;
+      if (!isInboundClientMessage(row, user.uid)) {
+        return;
+      }
+
+      if (seenMessageIdsRef.current.has(row.id)) {
+        return;
+      }
+      seenMessageIdsRef.current.add(row.id);
+
+      const briefMeta = await resolveBriefMeta(row.brief_id).catch(() => ({
+        orderNumber: null,
+        clientName: null,
+      }));
+      if (!active) return;
+
+      const built = buildClientMessageNotification(row, briefMeta);
+
+      if (
+        hasDuplicateRecentMessageNotification(
+          notificationsRef.current,
+          built,
+          row.created_at
+        )
+      ) {
+        return;
+      }
+
+      await createNotificationRef.current(
+        'new_message',
+        built.title,
+        built.message,
+        built.orderId,
+        built.orderNumber,
+        built.dedupKey
+      );
+    };
+
     void fetchNotifications();
 
-    const channel = client
-      .channel('admin-notifications')
+    const notificationsChannel = client
+      .channel(`admin-notifications-${user.uid}`)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'notifications' },
@@ -143,11 +291,32 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
           void fetchNotifications();
         }
       )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED' && hasInitializedRef.current) {
+          void fetchNotifications();
+        }
+      });
+
+    const messagesChannel = client
+      .channel(`admin-inbound-client-messages-${user.uid}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'messages',
+          filter: 'sender_role=eq.client',
+        },
+        (payload) => {
+          void handleIncomingClientMessage(payload.new);
+        }
+      )
       .subscribe();
 
     return () => {
       active = false;
-      void client.removeChannel(channel);
+      void client.removeChannel(notificationsChannel);
+      void client.removeChannel(messagesChannel);
     };
   }, [authLoading, user, isAdmin]);
 
@@ -192,60 +361,6 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
     const { error } = await requireSupabase().from('notifications').delete().eq('id', id);
     if (error) {
       throw new Error(error.message);
-    }
-  };
-
-  const createNotification = async (
-    type: NotificationItem['type'],
-    title: string,
-    message: string,
-    orderId: string,
-    orderNumber: string,
-    dedupKey?: string
-  ) => {
-    if (!user?.uid || !supabase) return;
-
-    const resolvedDedupId = buildNotificationDocId(type, orderId, dedupKey);
-    if (resolvedDedupId && seenDedupKeysRef.current.has(resolvedDedupId)) {
-      return;
-    }
-
-    const briefId = UUID_REGEX.test(orderId) ? orderId : null;
-    const cleanTitle = title.slice(0, 128);
-    const bodyText = (orderNumber && !cleanTitle.includes(orderNumber)
-      ? `[${orderNumber}] ${message}`
-      : message
-    ).slice(0, 500);
-
-    try {
-      if (resolvedDedupId) {
-        seenDedupKeysRef.current.add(resolvedDedupId);
-      }
-
-      const { data, error } = await supabase
-        .from('notifications')
-        .insert({
-          recipient_id: user.uid,
-          brief_id: briefId,
-          type,
-          title: cleanTitle,
-          body: bodyText,
-          read_at: null,
-        })
-        .select('*')
-        .single();
-
-      if (error) {
-        console.warn('Could not persist notification to Supabase:', error.message);
-        return;
-      }
-
-      if (data) {
-        const mapped = mapSupabaseNotificationRow(data);
-        setNotifications((prev) => [mapped, ...prev.filter((item) => item.id !== mapped.id)].slice(0, 60));
-      }
-    } catch (err) {
-      console.warn('Could not persist notification:', err);
     }
   };
 
