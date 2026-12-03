@@ -97,45 +97,43 @@ function isHttpsRequest(req: Request): boolean {
   return false;
 }
 
+const DEFAULT_ALLOWED_ORIGINS: readonly string[] = [
+  'https://pressreadyart.com',
+  'https://www.pressreadyart.com',
+  'https://admin.pressreadyart.com',
+  'https://ais-dev-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+  'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+];
+
 function resolveCorsHeaders(req: Request): Record<string, string> | null {
   const origin = req.headers.get('origin')?.trim() || '';
   const configuredRaw = Deno.env.get('ADMIN_ALLOWED_ORIGINS')?.trim() || '';
-  const defaultAllowedOrigins = [
-    'https://ais-dev-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
-    'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app',
-    'http://localhost:3000',
-  ];
-  const allowedList = configuredRaw
-    ? configuredRaw.split(',').map((s: string) => s.trim()).filter(Boolean)
-    : defaultAllowedOrigins;
+  const configuredList = configuredRaw
+    ? configuredRaw
+        .split(',')
+        .map((s: string) => s.trim().replace(/\/+$/, ''))
+        .filter((s: string) => s.length > 0 && !s.includes('*'))
+    : [];
 
-  let allowedOrigin = '';
-  if (allowedList.length > 0) {
-    if (origin && allowedList.includes(origin)) {
-      allowedOrigin = origin;
-    } else if (!origin) {
-      return {
-        'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-        'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      };
-    } else {
-      return null;
-    }
-  } else if (origin) {
-    try {
-      const parsed = new URL(origin);
-      if (parsed.protocol === 'https:' || isLocalHostname(parsed.hostname)) {
-        allowedOrigin = origin;
-      } else {
-        return null;
-      }
-    } catch {
-      return null;
-    }
+  const allowedSet = new Set([...DEFAULT_ALLOWED_ORIGINS, ...configuredList]);
+
+  if (!origin) {
+    return {
+      'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+      'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    };
+  }
+
+  const cleanOrigin = origin.replace(/\/+$/, '');
+  if (!allowedSet.has(cleanOrigin)) {
+    return null;
   }
 
   return {
-    ...(allowedOrigin ? { 'Access-Control-Allow-Origin': allowedOrigin, Vary: 'Origin' } : {}),
+    'Access-Control-Allow-Origin': cleanOrigin,
+    Vary: 'Origin',
     'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
   };

@@ -40,6 +40,7 @@ import {
   sendEmailViaSendGrid,
 } from './src/lib/statusEmailNotifier.ts';
 import { STORAGE_BUCKET_DELIVERABLES } from './src/lib/supabaseStorage.ts';
+import { isAllowedOrigin, parseConfiguredOrigins } from './src/lib/allowedOrigins.ts';
 import type {
   ActivityLogEntry,
   CurrencyCode,
@@ -742,28 +743,17 @@ async function dispatchRealEmail(payload: InvitationPayload): Promise<
   };
 }
 
-function isAllowedApiOrigin(originHeader: string, hostHeader: string): boolean {
-  if (!originHeader) return true;
-  const configuredRaw = (process.env.ADMIN_ALLOWED_ORIGINS || '').trim();
-  const configured = configuredRaw
-    ? configuredRaw.split(',').map((s) => s.trim()).filter(Boolean)
-    : [];
-  if (configured.includes(originHeader)) return true;
-  try {
-    const parsed = new URL(originHeader);
-    if (hostHeader && parsed.host.toLowerCase() === hostHeader.toLowerCase()) {
-      return true;
-    }
-    if (
-      process.env.NODE_ENV !== 'production' &&
-      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
-    ) {
-      return true;
-    }
-  } catch {
-    return false;
-  }
-  return false;
+export function isAllowedApiOrigin(
+  originHeader: string,
+  hostHeader: string,
+  forwardedHostHeader?: string
+): boolean {
+  return isAllowedOrigin(originHeader, {
+    configuredOrigins: parseConfiguredOrigins(process.env.ADMIN_ALLOWED_ORIGINS),
+    hostHeader,
+    forwardedHostHeader,
+    isProduction: process.env.NODE_ENV === 'production',
+  });
 }
 
 export function createApiApp(deps: ServerDependencies = {}) {
@@ -779,8 +769,9 @@ export function createApiApp(deps: ServerDependencies = {}) {
 
     const originHeader = String(req.headers.origin || '').trim();
     const hostHeader = String(req.headers.host || '').trim();
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '').trim();
     if (originHeader) {
-      if (!isAllowedApiOrigin(originHeader, hostHeader)) {
+      if (!isAllowedApiOrigin(originHeader, hostHeader, forwardedHost)) {
         res.status(403).json({ success: false, error: 'Origin not allowed.' });
         return;
       }
@@ -1106,13 +1097,6 @@ export function createApiApp(deps: ServerDependencies = {}) {
         briefDataDeleteKeys,
       });
 
-      await adminCtx.adapter.createNotification({
-        recipientId: adminCtx.claims.uid,
-        type: 'status_change',
-        title: `Order ${brief.orderNumber} moved to Payment Pending`,
-        body: `Quote updated to ${formattedAmount}${paymentLink ? ' with external payment link' : ''}.`,
-        briefId: orderId,
-      });
 
       res.status(200).json({
         success: true,
@@ -1218,13 +1202,6 @@ export function createApiApp(deps: ServerDependencies = {}) {
         briefDataDeleteKeys: [...SENSITIVE_BRIEF_DATA_KEYS],
       });
 
-      await adminCtx.adapter.createNotification({
-        recipientId: adminCtx.claims.uid,
-        type: 'payment_made',
-        title: `Payment verified for ${brief.orderNumber}`,
-        body: `Admin confirmed ${formattedAmount}. Production started (In Progress).`,
-        briefId: orderId,
-      });
 
       res.status(200).json({
         success: true,
