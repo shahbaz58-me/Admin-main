@@ -38,6 +38,7 @@ export interface ReferenceFile {
   name: string;
   url: string;
   storagePath?: string;
+  bucket?: string;
   fileSize?: string;
   fileType?: string;
 }

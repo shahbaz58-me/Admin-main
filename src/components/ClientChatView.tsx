@@ -7,12 +7,23 @@ import {
   CheckCircle2,
   AlertTriangle,
   Paperclip,
+  Download,
 } from 'lucide-react';
 import { Order } from '../types';
 import { useOrders } from '../context/OrderContext';
 import { useOrderMessages } from '../hooks/useOrderMessages';
 import { STATUS_CONFIG } from '../lib/statusConfig';
-import { isSafeExternalUrl } from '../lib/validation';
+import {
+  extractSupabaseStorageLocation,
+  isSafeDataPreviewUrl,
+  isSafeExternalUrl,
+  isValidReferenceStoragePath,
+} from '../lib/validation';
+import {
+  STORAGE_BUCKET_BRIEF_REFERENCES,
+  resolveAuthorizedReferenceFileUrl,
+  triggerAuthorizedFileDownload,
+} from '../lib/supabaseStorage';
 
 interface ClientChatViewProps {
   onSelectOrder: (order: Order) => void;
@@ -275,20 +286,43 @@ export const ClientChatView: React.FC<ClientChatViewProps> = ({
                       ) : null}
                       {hasAttachments && (
                         <div className="space-y-1 pt-1">
-                          {m.attachments!.map((att, idx) =>
-                            att.url && isSafeExternalUrl(att.url) ? (
-                              <a
+                          {m.attachments!.map((att, idx) => {
+                            const canDownloadAtt =
+                              (att.url &&
+                                (isSafeExternalUrl(att.url) ||
+                                  isSafeDataPreviewUrl(att.url) ||
+                                  Boolean(extractSupabaseStorageLocation(att.url)))) ||
+                              isValidReferenceStoragePath(att.storagePath);
+                            return canDownloadAtt ? (
+                              <button
                                 key={`${m.id}_att_${idx}`}
-                                href={att.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className={`flex items-center gap-1.5 text-xs underline ${
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    const resolved = await resolveAuthorizedReferenceFileUrl(
+                                      {
+                                        name: att.name,
+                                        url: att.url,
+                                        storagePath: att.storagePath,
+                                      },
+                                      {
+                                        defaultBucket: STORAGE_BUCKET_BRIEF_REFERENCES,
+                                        download: true,
+                                      }
+                                    );
+                                    await triggerAuthorizedFileDownload(resolved, att.name);
+                                  } catch {
+                                    // ignore silent failure; user sees unchanged state
+                                  }
+                                }}
+                                className={`flex items-center gap-1.5 text-xs underline cursor-pointer text-left ${
                                   isAdmin ? 'text-emerald-50 hover:text-white' : 'text-emerald-700 hover:text-emerald-800'
                                 }`}
                               >
                                 <Paperclip className="w-3.5 h-3.5 shrink-0" />
                                 <span className="truncate">{att.name}</span>
-                              </a>
+                                <Download className="w-3 h-3 shrink-0" />
+                              </button>
                             ) : (
                               <div
                                 key={`${m.id}_att_${idx}`}
@@ -297,8 +331,8 @@ export const ClientChatView: React.FC<ClientChatViewProps> = ({
                                 <Paperclip className="w-3.5 h-3.5 shrink-0" />
                                 <span className="truncate">{att.name}</span>
                               </div>
-                            )
-                          )}
+                            );
+                          })}
                         </div>
                       )}
                     </div>

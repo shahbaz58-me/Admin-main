@@ -23,6 +23,7 @@ import {
   FileCheck,
   Link2,
   Paperclip,
+  Loader2,
 } from 'lucide-react';
 import { CurrencyCode, DeliverableFile, Order, OrderStatus } from '../types';
 import { ORDER_STATUS_STEPS, STATUS_CONFIG, PAYMENT_STATUS_CONFIG } from '../lib/statusConfig';
@@ -31,15 +32,19 @@ import {
   SUPPORTED_CURRENCIES,
   TURNAROUND_OPTIONS,
   canEditDeliveryAndRevisions,
+  extractSupabaseStorageLocation,
   formatCurrency,
   formatFileSize,
   inferDeliverableFileNameFromUrl,
   inferDeliverableFileType,
   isImageFile,
   isPdfFile,
+  isSafeDataPreviewUrl,
   isSafeExternalUrl,
+  isSafePreviewUrl,
   isValidHttpsUrl,
   isValidOrderStoragePath,
+  isValidReferenceStoragePath,
   validateDeliverableUpload,
   validateDeliveryTime,
   validateNumberOfRevisions,
@@ -49,7 +54,10 @@ import {
 import {
   STORAGE_BUCKET_BRIEF_REFERENCES,
   STORAGE_BUCKET_DELIVERABLES,
+  createPreviewUrlForAuthorizedFile,
   getAuthorizedOrderFileUrl,
+  resolveAuthorizedReferenceFileUrl,
+  triggerAuthorizedFileDownload,
   uploadOrderStorageObject,
 } from '../lib/supabaseStorage';
 import { useAuth } from '../context/AuthContext';
@@ -119,7 +127,22 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     url: string;
     fileType?: string;
     isBlobUrl?: boolean;
+    loadError?: boolean;
+    sourceFile?: {
+      id?: string;
+      name: string;
+      url: string;
+      fileType?: string;
+      storagePath?: string;
+      bucket?: string;
+    };
+    sourceBucket?: string;
   } | null>(null);
+  const [busyFileAction, setBusyFileAction] = useState<{
+    key: string;
+    type: 'preview' | 'download';
+  } | null>(null);
+  const [downloadingAllRefs, setDownloadingAllRefs] = useState<boolean>(false);
   const activePreviewBlobUrlRef = useRef<string | null>(null);
 
   // Internal notes
@@ -236,39 +259,104 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     };
   }, [order.id]);
 
+  const resolveFileAccessUrl = async (
+    file: {
+      name: string;
+      url: string;
+      storagePath?: string;
+      bucket?: string;
+    },
+    bucket: string,
+    download: boolean
+  ): Promise<string> => {
+    if (bucket === STORAGE_BUCKET_BRIEF_REFERENCES) {
+      return resolveAuthorizedReferenceFileUrl(file, {
+        defaultBucket: bucket,
+        download,
+      });
+    }
+
+    if (isValidOrderStoragePath(file.storagePath)) {
+      try {
+        return await getAuthorizedOrderFileUrl(
+          file.storagePath!,
+          file.bucket || bucket,
+          300,
+          download ? { download: file.name || true } : undefined
+        );
+      } catch {
+        // Fall back to extracted storage URL or safe external URL
+      }
+    }
+
+    const extracted = extractSupabaseStorageLocation(file.url);
+    if (extracted) {
+      try {
+        return await getAuthorizedOrderFileUrl(
+          extracted.storagePath,
+          extracted.bucket,
+          300,
+          download ? { download: file.name || true } : undefined
+        );
+      } catch {
+        // Fall back to verified HTTPS URL
+      }
+    }
+
+    if (isSafeExternalUrl(file.url) || isSafeDataPreviewUrl(file.url)) {
+      return file.url;
+    }
+
+    throw new Error(
+      download
+        ? 'No valid download link found for this file.'
+        : 'No valid authorized URL found for this file.'
+    );
+  };
+
   const openAuthorizedPreview = async (
     file: {
+      id?: string;
       name: string;
       url: string;
       fileType?: string;
       storagePath?: string;
+      bucket?: string;
     },
     bucket: string = STORAGE_BUCKET_DELIVERABLES
   ) => {
+    const actionKey = file.id || file.storagePath || file.url || file.name;
+    setBusyFileAction({ key: actionKey, type: 'preview' });
+    setFeedbackError(null);
+
     if (activePreviewBlobUrlRef.current) {
       URL.revokeObjectURL(activePreviewBlobUrlRef.current);
       activePreviewBlobUrlRef.current = null;
     }
 
-    if (isValidOrderStoragePath(file.storagePath)) {
-      try {
-        const signedUrl = await getAuthorizedOrderFileUrl(file.storagePath!, bucket);
-        setPreviewFile({
-          name: file.name,
-          url: signedUrl,
-          fileType: file.fileType,
-          isBlobUrl: false,
-        });
-        return;
-      } catch {
-        // Fall back to verified HTTPS URL if signed URL generation fails
+    try {
+      const resolvedUrl = await resolveFileAccessUrl(file, bucket, false);
+      const previewTarget = await createPreviewUrlForAuthorizedFile(
+        resolvedUrl,
+        file.name,
+        file.fileType
+      );
+      if (previewTarget.isBlobUrl) {
+        activePreviewBlobUrlRef.current = previewTarget.url;
       }
-    }
-
-    if (isSafeExternalUrl(file.url)) {
-      setPreviewFile({ name: file.name, url: file.url, fileType: file.fileType });
-    } else {
-      showError('No valid authorized URL found for this file.');
+      setPreviewFile({
+        name: file.name,
+        url: previewTarget.url,
+        fileType: file.fileType,
+        isBlobUrl: previewTarget.isBlobUrl,
+        loadError: false,
+        sourceFile: file,
+        sourceBucket: bucket,
+      });
+    } catch (err) {
+      showError(err);
+    } finally {
+      setBusyFileAction(null);
     }
   };
 
@@ -281,41 +369,62 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
   };
 
   const downloadAuthorizedFile = async (
-    file: { name: string; url: string; storagePath?: string },
+    file: {
+      id?: string;
+      name: string;
+      url: string;
+      storagePath?: string;
+      bucket?: string;
+    },
     bucket: string = STORAGE_BUCKET_DELIVERABLES
   ) => {
-    if (isValidOrderStoragePath(file.storagePath)) {
-      try {
-        const signedUrl = await getAuthorizedOrderFileUrl(file.storagePath!, bucket);
-        const a = document.createElement('a');
-        a.href = signedUrl;
-        a.download = file.name;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        return;
-      } catch {
-        // Fall back to verified HTTPS URL
-      }
+    const actionKey = file.id || file.storagePath || file.url || file.name;
+    setBusyFileAction({ key: actionKey, type: 'download' });
+    setFeedbackError(null);
+    try {
+      const resolvedUrl = await resolveFileAccessUrl(file, bucket, true);
+      await triggerAuthorizedFileDownload(resolvedUrl, file.name);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setBusyFileAction(null);
     }
-    if (isSafeExternalUrl(file.url)) {
-      const a = document.createElement('a');
-      a.href = file.url;
-      a.download = file.name;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      return;
-    }
-    showError('No valid download link found for this file.');
   };
 
   const downloadAdminDeliverable = async (file: DeliverableFile) => {
     await downloadAuthorizedFile(file, STORAGE_BUCKET_DELIVERABLES);
+  };
+
+  const isReferenceFileAccessible = (file: {
+    url: string;
+    storagePath?: string;
+  }) =>
+    isSafeExternalUrl(file.url) ||
+    isSafeDataPreviewUrl(file.url) ||
+    isValidReferenceStoragePath(file.storagePath) ||
+    Boolean(extractSupabaseStorageLocation(file.url));
+
+  const handleDownloadAllReferences = async () => {
+    const validFiles = (order.referenceFiles || []).filter(isReferenceFileAccessible);
+    if (validFiles.length === 0) {
+      showError('No valid reference attachments found to download.');
+      return;
+    }
+    setDownloadingAllRefs(true);
+    setFeedbackError(null);
+    try {
+      for (let idx = 0; idx < validFiles.length; idx++) {
+        await downloadAuthorizedFile(validFiles[idx], STORAGE_BUCKET_BRIEF_REFERENCES);
+        if (idx < validFiles.length - 1) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+      showSuccess(`Initiated download for ${validFiles.length} reference attachment(s).`);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setDownloadingAllRefs(false);
+    }
   };
 
   const isCompleted = order.status === 'Completed';
@@ -1036,13 +1145,28 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
               {/* Card 2: Reference Files */}
               <div className="bg-white rounded-2xl border border-black/[0.06] p-6 shadow-xs space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-3">
                   <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
                     Reference Artwork ({order.referenceFiles?.length || 0})
                   </h3>
+                  {(order.referenceFiles || []).filter(isReferenceFileAccessible).length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadAllReferences}
+                      disabled={downloadingAllRefs}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+                    >
+                      {downloadingAllRefs ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      <span>Download All</span>
+                    </button>
+                  )}
                 </div>
 
-                {order.referenceFiles?.length === 0 ? (
+                {!order.referenceFiles || order.referenceFiles.length === 0 ? (
                   <p className="text-sm text-slate-400">
                     No reference files attached to this brief.
                   </p>
@@ -1050,7 +1174,18 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                   <div className="divide-y divide-black/[0.05] border border-black/[0.06] rounded-xl bg-white overflow-hidden">
                     {order.referenceFiles.map((file) => {
                       const safeUrl = isSafeExternalUrl(file.url);
-                      const hasStoragePath = isValidOrderStoragePath(file.storagePath);
+                      const isSupabaseUrl = Boolean(extractSupabaseStorageLocation(file.url));
+                      const canAccess = isReferenceFileAccessible(file);
+                      const canPreview =
+                        canAccess &&
+                        (isImageFile(file.name, file.fileType) ||
+                          isPdfFile(file.name, file.fileType));
+                      const actionKey = file.id || file.storagePath || file.url || file.name;
+                      const isPreviewLoading =
+                        busyFileAction?.key === actionKey && busyFileAction.type === 'preview';
+                      const isDownloadLoading =
+                        busyFileAction?.key === actionKey && busyFileAction.type === 'download';
+
                       return (
                         <div
                           key={file.id}
@@ -1068,42 +1203,50 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                             </div>
                           </div>
 
-                          {safeUrl || hasStoragePath ? (
+                          {canAccess ? (
                             <div className="flex items-center gap-2 shrink-0">
-                              {(isImageFile(file.name, file.fileType) ||
-                                isPdfFile(file.name, file.fileType)) && (
+                              {canPreview && (
                                 <button
                                   type="button"
+                                  disabled={Boolean(busyFileAction)}
                                   onClick={() =>
                                     openAuthorizedPreview(file, STORAGE_BUCKET_BRIEF_REFERENCES)
                                   }
-                                  className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg transition-colors cursor-pointer"
+                                  className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
                                 >
-                                  <Eye className="w-3.5 h-3.5" />
+                                  {isPreviewLoading ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Eye className="w-3.5 h-3.5" />
+                                  )}
                                   <span>Preview</span>
                                 </button>
                               )}
-                              {safeUrl ? (
+                              <button
+                                type="button"
+                                disabled={Boolean(busyFileAction)}
+                                onClick={() =>
+                                  downloadAuthorizedFile(file, STORAGE_BUCKET_BRIEF_REFERENCES)
+                                }
+                                className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+                              >
+                                {isDownloadLoading ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Download className="w-3.5 h-3.5" />
+                                )}
+                                <span>Download</span>
+                              </button>
+                              {safeUrl && !isSupabaseUrl && (
                                 <a
                                   href={file.url}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors"
+                                  title="Open external link in new tab"
+                                  className="inline-flex items-center justify-center p-1.5 text-slate-500 hover:text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors"
                                 >
-                                  <Download className="w-3.5 h-3.5" />
-                                  <span>Open</span>
+                                  <ExternalLink className="w-3.5 h-3.5" />
                                 </a>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    downloadAuthorizedFile(file, STORAGE_BUCKET_BRIEF_REFERENCES)
-                                  }
-                                  className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
-                                >
-                                  <Download className="w-3.5 h-3.5" />
-                                  <span>Open</span>
-                                </button>
                               )}
                             </div>
                           ) : (
@@ -1115,21 +1258,59 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                   </div>
                 )}
 
-                {previewFile && (previewFile.isBlobUrl || isSafeExternalUrl(previewFile.url)) && (
+                {previewFile && (previewFile.isBlobUrl || isSafePreviewUrl(previewFile.url)) && (
                   <div className="mt-3 p-4 bg-black/[0.02] border border-black/[0.06] rounded-xl space-y-3">
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-xs font-mono font-semibold text-slate-800 truncate">
                         Preview: {previewFile.name}
                       </span>
-                      <button
-                        type="button"
-                        onClick={closePreview}
-                        className="text-xs font-medium text-slate-500 hover:text-slate-900 cursor-pointer shrink-0"
-                      >
-                        Close
-                      </button>
+                      <div className="flex items-center gap-3 shrink-0">
+                        {previewFile.sourceFile && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              downloadAuthorizedFile(
+                                previewFile.sourceFile!,
+                                previewFile.sourceBucket || STORAGE_BUCKET_BRIEF_REFERENCES
+                              )
+                            }
+                            className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800 cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Download</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={closePreview}
+                          className="text-xs font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
+                        >
+                          Close
+                        </button>
+                      </div>
                     </div>
-                    {isPdfFile(previewFile.name, previewFile.fileType) ? (
+                    {previewFile.loadError ? (
+                      <div className="bg-white border border-black/[0.06] rounded-lg p-6 text-center space-y-2">
+                        <p className="text-xs text-slate-500">
+                          Inline preview could not be rendered for this file format.
+                        </p>
+                        {previewFile.sourceFile && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              downloadAuthorizedFile(
+                                previewFile.sourceFile!,
+                                previewFile.sourceBucket || STORAGE_BUCKET_BRIEF_REFERENCES
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-black rounded-lg transition-colors cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Download {previewFile.name}</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : isPdfFile(previewFile.name, previewFile.fileType) ? (
                       <iframe
                         src={previewFile.url}
                         title={previewFile.name}
@@ -1140,6 +1321,9 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                         <img
                           src={previewFile.url}
                           alt={previewFile.name}
+                          onError={() =>
+                            setPreviewFile((prev) => (prev ? { ...prev, loadError: true } : prev))
+                          }
                           className="max-h-80 object-contain rounded"
                         />
                       </div>
@@ -1855,8 +2039,12 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                   <div className="bg-white border border-black/[0.06] rounded-2xl divide-y divide-black/[0.05] overflow-hidden shadow-xs">
                     {[...order.deliverables].reverse().map((deliv) => {
                       const validUrl = isSafeExternalUrl(deliv.url);
+                      const canAccessDeliv =
+                        validUrl ||
+                        isValidOrderStoragePath(deliv.storagePath) ||
+                        Boolean(extractSupabaseStorageLocation(deliv.url));
                       const canPreview =
-                        validUrl &&
+                        canAccessDeliv &&
                         (isImageFile(deliv.name, deliv.fileType) ||
                           isPdfFile(deliv.name, deliv.fileType));
                       const isProofMatch =
@@ -1971,21 +2159,59 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
               </div>
 
               {/* Inline File Preview Drawer */}
-              {previewFile && (previewFile.isBlobUrl || isSafeExternalUrl(previewFile.url)) && (
+              {previewFile && (previewFile.isBlobUrl || isSafePreviewUrl(previewFile.url)) && (
                 <div className="p-5 bg-white border border-black/[0.06] rounded-2xl shadow-xs space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-3">
                     <span className="text-xs font-semibold text-slate-900 font-mono truncate">
                       Preview: {previewFile.name}
                     </span>
-                    <button
-                      type="button"
-                      onClick={closePreview}
-                      className="text-xs font-semibold text-slate-500 hover:text-slate-900 cursor-pointer transition-colors"
-                    >
-                      Close
-                    </button>
+                    <div className="flex items-center gap-3 shrink-0">
+                      {previewFile.sourceFile && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadAuthorizedFile(
+                              previewFile.sourceFile!,
+                              previewFile.sourceBucket || STORAGE_BUCKET_DELIVERABLES
+                            )
+                          }
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:text-emerald-800 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={closePreview}
+                        className="text-xs font-semibold text-slate-500 hover:text-slate-900 cursor-pointer transition-colors"
+                      >
+                        Close
+                      </button>
+                    </div>
                   </div>
-                  {isPdfFile(previewFile.name, previewFile.fileType) ? (
+                  {previewFile.loadError ? (
+                    <div className="bg-[#F5F5F7]/40 border border-black/[0.06] rounded-xl p-6 text-center space-y-2">
+                      <p className="text-xs text-slate-500">
+                        Inline preview could not be rendered for this file format.
+                      </p>
+                      {previewFile.sourceFile && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadAuthorizedFile(
+                              previewFile.sourceFile!,
+                              previewFile.sourceBucket || STORAGE_BUCKET_DELIVERABLES
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-black rounded-lg transition-colors cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download {previewFile.name}</span>
+                        </button>
+                      )}
+                    </div>
+                  ) : isPdfFile(previewFile.name, previewFile.fileType) ? (
                     <iframe
                       src={previewFile.url}
                       title={previewFile.name}
@@ -1996,6 +2222,9 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                       <img
                         src={previewFile.url}
                         alt={previewFile.name}
+                        onError={() =>
+                          setPreviewFile((prev) => (prev ? { ...prev, loadError: true } : prev))
+                        }
                         className="max-h-96 object-contain rounded-lg"
                       />
                     </div>
@@ -2079,20 +2308,38 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                           ) : null}
                           {hasAttachments && (
                             <div className="space-y-1 pt-1">
-                              {m.attachments!.map((att, idx) =>
-                                att.url && isSafeExternalUrl(att.url) ? (
-                                  <a
+                              {m.attachments!.map((att, idx) => {
+                                const canDownloadAtt =
+                                  (att.url &&
+                                    (isSafeExternalUrl(att.url) ||
+                                      isSafeDataPreviewUrl(att.url) ||
+                                      Boolean(extractSupabaseStorageLocation(att.url)))) ||
+                                  isValidReferenceStoragePath(att.storagePath);
+                                return canDownloadAtt ? (
+                                  <button
                                     key={`${m.id}_att_${idx}`}
-                                    href={att.url}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className={`flex items-center gap-1.5 text-xs underline ${
-                                      isAdminMsg ? 'text-emerald-300 hover:text-emerald-200' : 'text-emerald-700 hover:text-emerald-800'
+                                    type="button"
+                                    onClick={() =>
+                                      downloadAuthorizedFile(
+                                        {
+                                          id: `${m.id}_att_${idx}`,
+                                          name: att.name,
+                                          url: att.url || '',
+                                          storagePath: att.storagePath,
+                                        },
+                                        STORAGE_BUCKET_BRIEF_REFERENCES
+                                      )
+                                    }
+                                    className={`flex items-center gap-1.5 text-xs underline cursor-pointer text-left ${
+                                      isAdminMsg
+                                        ? 'text-emerald-300 hover:text-emerald-200'
+                                        : 'text-emerald-700 hover:text-emerald-800'
                                     }`}
                                   >
                                     <Paperclip className="w-3.5 h-3.5 shrink-0" />
                                     <span className="truncate">{att.name}</span>
-                                  </a>
+                                    <Download className="w-3 h-3 shrink-0" />
+                                  </button>
                                 ) : (
                                   <div
                                     key={`${m.id}_att_${idx}`}
@@ -2101,8 +2348,8 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                                     <Paperclip className="w-3.5 h-3.5 shrink-0" />
                                     <span className="truncate">{att.name}</span>
                                   </div>
-                                )
-                              )}
+                                );
+                              })}
                             </div>
                           )}
                         </div>

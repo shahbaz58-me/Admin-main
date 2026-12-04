@@ -2,11 +2,15 @@ import { CurrencyCode, Order, OrderStatus, PaymentStatus, ReferenceFile } from '
 import type { AdminBriefRow } from './supabaseWorkflow';
 import {
   appendActivityEvent,
+  extractSupabaseStorageLocation,
   formatCurrency,
+  formatFileSize,
   generateNextOrderNumber,
   isPaymentCleared,
+  isSafeExternalUrl,
   isValidEmail,
   isValidHttpsUrl,
+  isValidReferenceStoragePath,
   normalizeArtworkComplexity,
   normalizeCurrency,
   normalizeOrderStatus,
@@ -61,53 +65,149 @@ export function mapReferenceFiles(
   return rawFilesInput
     .map((item: unknown, idx: number): ReferenceFile | null => {
       if (typeof item === 'string' && item.trim()) {
-        const url = item.trim();
-        const tail = url.split('?')[0].split('/').pop() || `reference_${idx + 1}`;
+        const raw = item.trim();
+        const extracted = extractSupabaseStorageLocation(raw);
+        const isStoragePathString =
+          !isSafeExternalUrl(raw) &&
+          !extracted &&
+          isValidReferenceStoragePath(raw, { allowSingleSegment: false });
+        const storagePath = extracted
+          ? extracted.storagePath
+          : isStoragePathString
+          ? raw.replace(/^\/+/, '')
+          : undefined;
+        const bucket = extracted?.bucket;
+        const tailSource = storagePath || raw.split('?')[0];
+        const tail = tailSource.split('/').pop() || `reference_${idx + 1}`;
+        let decodedName = tail;
+        try {
+          decodedName = decodeURIComponent(tail);
+        } catch {
+          // keep raw basename
+        }
         return {
           id: `ref_${idx + 1}`,
-          name: decodeURIComponent(tail).slice(0, 128) || `reference_${idx + 1}`,
-          url,
+          name: decodedName.slice(0, 128) || `reference_${idx + 1}`,
+          url: isStoragePathString ? '' : raw,
+          ...(storagePath ? { storagePath } : {}),
+          ...(bucket ? { bucket } : {}),
           fileType: 'Reference File',
           fileSize: '',
         };
       }
       if (item && typeof item === 'object') {
         const f = item as Record<string, unknown>;
-        const url =
-          typeof f.url === 'string'
-            ? f.url
-            : typeof f.downloadUrl === 'string'
-            ? f.downloadUrl
-            : typeof f.fileUrl === 'string'
-            ? f.fileUrl
-            : '';
-        const storagePath =
-          typeof f.storagePath === 'string' && f.storagePath.trim()
-            ? f.storagePath.trim()
-            : typeof f.storage_path === 'string' && f.storage_path.trim()
-            ? f.storage_path.trim()
-            : undefined;
-        if (!url.trim() && !storagePath) return null;
+        const rawUrl = readFirstNonEmptyString(f, [
+          'url',
+          'downloadUrl',
+          'download_url',
+          'fileUrl',
+          'file_url',
+          'signedUrl',
+          'signed_url',
+          'publicUrl',
+          'public_url',
+          'src',
+          'href',
+        ]);
+        const rawStoragePath = readFirstNonEmptyString(f, [
+          'storagePath',
+          'storage_path',
+          'path',
+          'filePath',
+          'file_path',
+          'objectPath',
+          'object_path',
+          'storageKey',
+          'storage_key',
+          'key',
+        ]);
+        const explicitBucket = readFirstNonEmptyString(f, [
+          'bucket',
+          'storageBucket',
+          'storage_bucket',
+          'bucketName',
+          'bucket_name',
+          'bucketId',
+          'bucket_id',
+        ]);
+
+        const extractedFromUrl = extractSupabaseStorageLocation(rawUrl);
+        const urlIsBareStoragePath =
+          Boolean(rawUrl) &&
+          !isSafeExternalUrl(rawUrl) &&
+          !extractedFromUrl &&
+          isValidReferenceStoragePath(rawUrl, { allowSingleSegment: false });
+
+        const storagePath = rawStoragePath
+          ? rawStoragePath.replace(/^\/+/, '')
+          : extractedFromUrl
+          ? extractedFromUrl.storagePath
+          : urlIsBareStoragePath
+          ? rawUrl.replace(/^\/+/, '')
+          : undefined;
+
+        const bucket = explicitBucket || extractedFromUrl?.bucket || undefined;
+        const normalizedUrl = urlIsBareStoragePath ? '' : rawUrl;
+
+        if (!normalizedUrl && !storagePath) return null;
+
+        const fallbackBasenameSource = storagePath || normalizedUrl.split('?')[0];
+        const rawTail = fallbackBasenameSource.split('/').pop() || '';
+        let decodedTail = rawTail;
+        try {
+          decodedTail = rawTail ? decodeURIComponent(rawTail) : '';
+        } catch {
+          // keep raw tail
+        }
+
         const name =
-          typeof f.name === 'string'
-            ? f.name
-            : typeof f.fileName === 'string'
-            ? f.fileName
-            : typeof f.title === 'string'
-            ? f.title
-            : `reference_${idx + 1}`;
+          readFirstNonEmptyString(f, [
+            'name',
+            'fileName',
+            'file_name',
+            'filename',
+            'originalName',
+            'original_name',
+            'title',
+          ]) ||
+          decodedTail.slice(0, 128) ||
+          `reference_${idx + 1}`;
+
+        const fileType =
+          readFirstNonEmptyString(f, [
+            'fileType',
+            'file_type',
+            'contentType',
+            'content_type',
+            'mimeType',
+            'mime_type',
+            'type',
+          ]) || 'Reference File';
+
+        let fileSize = readFirstNonEmptyString(f, [
+          'fileSize',
+          'file_size',
+          'sizeFormatted',
+          'size_formatted',
+        ]);
+        if (!fileSize) {
+          const numericSize = readOptionalFiniteNumber(
+            f.fileSize ?? f.file_size ?? f.size ?? f.sizeBytes ?? f.size_bytes
+          );
+          if (numericSize !== undefined && numericSize > 0) {
+            fileSize = formatFileSize(numericSize);
+          }
+        }
+
         return {
-          id: typeof f.id === 'string' && f.id.trim() ? f.id : `ref_${idx + 1}`,
+          id: readFirstNonEmptyString(f, ['id']) || `ref_${idx + 1}`,
           name,
-          url: url.trim(),
+          url: normalizedUrl,
           ...(storagePath ? { storagePath } : {}),
-          fileType:
-            typeof f.fileType === 'string'
-              ? f.fileType
-              : typeof f.contentType === 'string'
-              ? f.contentType
-              : 'Reference File',
-          fileSize: typeof f.fileSize === 'string' ? f.fileSize : '',
+          ...(bucket ? { bucket } : {}),
+          fileType,
+          fileSize,
         };
       }
       return null;
@@ -154,6 +254,18 @@ export function mapSupabaseBriefToOrder(row: AdminBriefRow): Order {
     ? briefData.attachments
     : Array.isArray(briefData.reference_files)
     ? briefData.reference_files
+    : Array.isArray(briefData.referenceArtwork)
+    ? briefData.referenceArtwork
+    : Array.isArray(briefData.reference_artwork)
+    ? briefData.reference_artwork
+    : Array.isArray(briefData.artworkFiles)
+    ? briefData.artworkFiles
+    : Array.isArray(briefData.artwork_files)
+    ? briefData.artwork_files
+    : Array.isArray(briefData.uploadedFiles)
+    ? briefData.uploadedFiles
+    : Array.isArray(briefData.uploaded_files)
+    ? briefData.uploaded_files
     : [];
   const referenceFiles = mapReferenceFiles(rawFilesInput);
 

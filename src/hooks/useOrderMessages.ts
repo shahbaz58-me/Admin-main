@@ -4,6 +4,11 @@ import { Message } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { requireSupabase, supabase } from '../lib/supabase';
 import { insertMessageWithKindFallback } from '../lib/supabaseWorkflow';
+import {
+  extractSupabaseStorageLocation,
+  isSafeExternalUrl,
+  isValidReferenceStoragePath,
+} from '../lib/validation';
 import type { Json, Tables } from '../lib/supabase.types';
 
 export interface MappedOrderMessage extends Message {
@@ -44,15 +49,33 @@ function normalizeAttachments(
   for (let i = 0; i < raw.length; i++) {
     const item = raw[i];
     if (typeof item === 'string' && item.trim()) {
-      const url = item.trim();
-      const tail = url.split('?')[0].split('/').pop() || `attachment_${i + 1}`;
+      const rawStr = item.trim();
+      const extracted = extractSupabaseStorageLocation(rawStr);
+      const isBarePath =
+        !isSafeExternalUrl(rawStr) &&
+        !extracted &&
+        isValidReferenceStoragePath(rawStr, { allowSingleSegment: false });
+      const storagePath = extracted
+        ? extracted.storagePath
+        : isBarePath
+        ? rawStr.replace(/^\/+/, '')
+        : undefined;
+      const tailSource = storagePath || rawStr.split('?')[0];
+      const tail = tailSource.split('/').pop() || `attachment_${i + 1}`;
+      let decodedName = tail;
+      try {
+        decodedName = decodeURIComponent(tail);
+      } catch {
+        // keep raw tail
+      }
       result.push({
-        name: decodeURIComponent(tail).slice(0, 128) || `attachment_${i + 1}`,
-        url,
+        name: decodedName.slice(0, 128) || `attachment_${i + 1}`,
+        url: isBarePath ? '' : rawStr,
+        ...(storagePath ? { storagePath } : {}),
       });
     } else if (item && typeof item === 'object') {
       const file = item as Record<string, unknown>;
-      const url =
+      const rawUrl =
         typeof file.url === 'string'
           ? file.url.trim()
           : typeof file.downloadUrl === 'string'
@@ -60,10 +83,28 @@ function normalizeAttachments(
           : typeof file.fileUrl === 'string'
           ? file.fileUrl.trim()
           : '';
-      const storagePath =
+      const rawStoragePath =
         typeof file.storagePath === 'string' && file.storagePath.trim()
           ? file.storagePath.trim()
-          : undefined;
+          : typeof file.storage_path === 'string' && file.storage_path.trim()
+          ? file.storage_path.trim()
+          : typeof file.path === 'string' && file.path.trim()
+          ? file.path.trim()
+          : '';
+      const extracted = extractSupabaseStorageLocation(rawUrl);
+      const isBarePath =
+        Boolean(rawUrl) &&
+        !isSafeExternalUrl(rawUrl) &&
+        !extracted &&
+        isValidReferenceStoragePath(rawUrl, { allowSingleSegment: false });
+      const storagePath = rawStoragePath
+        ? rawStoragePath.replace(/^\/+/, '')
+        : extracted
+        ? extracted.storagePath
+        : isBarePath
+        ? rawUrl.replace(/^\/+/, '')
+        : undefined;
+      const url = isBarePath ? '' : rawUrl;
       if (!url && !storagePath) continue;
       const name =
         (typeof file.name === 'string' && file.name.trim()) ||

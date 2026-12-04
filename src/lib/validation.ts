@@ -136,6 +136,19 @@ export function isSafeExternalUrl(rawUrl: string | undefined | null): boolean {
   }
 }
 
+export function isSafeDataPreviewUrl(rawUrl: string | undefined | null): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  return /^data:(image\/(?:png|jpe?g|gif|webp|bmp|avif|svg\+xml)|application\/pdf);base64,[a-zA-Z0-9+/=\s]+$/i.test(
+    trimmed
+  );
+}
+
+export function isSafePreviewUrl(rawUrl: string | undefined | null): boolean {
+  return isSafeExternalUrl(rawUrl) || isSafeDataPreviewUrl(rawUrl);
+}
+
 export function normalizeEmail(email: string | null | undefined): string {
   return typeof email === 'string' ? email.trim().toLowerCase() : '';
 }
@@ -292,6 +305,89 @@ export function isValidOrderStoragePath(storagePath: string | undefined | null):
   );
 }
 
+/**
+ * Validates client-uploaded reference/attachment storage paths.
+ * Supports client-scoped (<uid>/<file>, <uid>/<briefId>/<file>), brief-scoped
+ * (briefs/<id>/references/<file>, <id>/client-uploads/<file>), and filenames
+ * containing spaces or common safe punctuation while blocking traversal/URIs.
+ */
+export function isValidReferenceStoragePath(
+  storagePath: string | undefined | null,
+  options: { allowSingleSegment?: boolean } = {}
+): boolean {
+  if (!storagePath || typeof storagePath !== 'string') return false;
+  const trimmed = storagePath.trim().replace(/^\/+/, '');
+  if (!trimmed || trimmed.length > 512) return false;
+  if (trimmed.includes('..') || trimmed.includes('\\') || /[?#\x00-\x1f\x7f]/.test(trimmed)) {
+    return false;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return false;
+  }
+  const segments = trimmed.split('/');
+  const allowSingle = options.allowSingleSegment !== false;
+  if (!allowSingle && segments.length < 2) {
+    return false;
+  }
+  return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+}
+
+export function extractSupabaseStorageLocation(
+  rawUrl: string | undefined | null
+): { bucket: string; storagePath: string } | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  const supabaseProtoMatch = trimmed.match(/^supabase:\/\/([a-z0-9][a-z0-9._-]{1,62})\/(.+)$/i);
+  if (supabaseProtoMatch) {
+    const bucket = supabaseProtoMatch[1];
+    let storagePath = supabaseProtoMatch[2].split(/[?#]/)[0];
+    try {
+      storagePath = decodeURIComponent(storagePath);
+    } catch {
+      // keep raw path if malformed URI sequence
+    }
+    if (isValidReferenceStoragePath(storagePath)) {
+      return { bucket, storagePath: storagePath.replace(/^\/+/, '') };
+    }
+    return null;
+  }
+
+  let pathname = '';
+  if (trimmed.startsWith('/storage/v1/')) {
+    pathname = trimmed.split(/[?#]/)[0];
+  } else {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+      const host = parsed.hostname.toLowerCase();
+      if (!host.endsWith('.supabase.co') && !host.endsWith('.supabase.in')) {
+        return null;
+      }
+      pathname = parsed.pathname;
+    } catch {
+      return null;
+    }
+  }
+
+  const match = pathname.match(
+    /^\/storage\/v1\/(?:object|render\/image)\/(?:public|authenticated|sign)\/([a-z0-9][a-z0-9._-]{1,62})\/(.+)$/i
+  );
+  if (!match) return null;
+
+  const bucket = match[1];
+  let storagePath = match[2];
+  try {
+    storagePath = decodeURIComponent(storagePath);
+  } catch {
+    // keep raw path if malformed URI sequence
+  }
+  storagePath = storagePath.replace(/^\/+/, '');
+  if (!isValidReferenceStoragePath(storagePath)) return null;
+  return { bucket, storagePath };
+}
+
 export function redactUrlTokens(raw: string): string {
   return raw.replace(/([?&]token=)[^&\s"']+/gi, '$1[REDACTED]');
 }
@@ -319,7 +415,9 @@ export function isImageFile(name: string, fileType?: string): boolean {
     lowerType.includes('jpg') ||
     lowerType.includes('svg') ||
     lowerType.includes('webp') ||
-    /\.(png|jpe?g|gif|webp|svg)$/i.test(lowerName)
+    lowerType.includes('avif') ||
+    lowerType.includes('bmp') ||
+    /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(lowerName)
   );
 }
 
