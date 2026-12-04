@@ -117,38 +117,12 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
           seenDedupKeysRef.current.add(resolvedDedupId);
         }
 
-        const { data, error } = await supabase
-          .from('notifications')
-          .insert({
-            recipient_id: user.uid,
-            brief_id: briefId,
-            type,
-            title: cleanTitle,
-            body: bodyText,
-            read_at: null,
-          })
-          .select('*')
-          .single();
-
-        if (error) {
-          console.warn('Could not persist notification to Supabase:', error.message);
-          return;
-        }
-
-        if (data) {
-          const mapped = mapSupabaseNotificationRow(data);
-          if (isClientNotification(mapped)) {
-            seenIdsRef.current.add(mapped.id);
-            setNotifications((prev) =>
-              [mapped, ...prev.filter((item) => item.id !== mapped.id)].slice(0, 60)
-            );
-            setLiveAlertNotifications((prev) =>
-              [mapped, ...prev.filter((item) => item.id !== mapped.id)].slice(0, 4)
-            );
-          }
-        }
+        // Single-Writer architecture: Persistent notification routing is handled
+        // authoritatively by Supabase database triggers on order_events and messages.
+        // Direct frontend inserts into public.notifications are removed to eliminate
+        // duplicate rows, self-alerts, and RLS insert violations.
       } catch (err) {
-        console.warn('Could not persist notification:', err);
+        console.warn('Could not process notification event:', err);
       }
     },
     [user?.uid, isAdmin]
@@ -286,7 +260,12 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
       .channel(`admin-notifications-${user.uid}`)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'notifications' },
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notifications',
+          filter: `recipient_id=eq.${user.uid}`,
+        },
         () => {
           void fetchNotifications();
         }
