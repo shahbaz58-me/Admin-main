@@ -489,17 +489,17 @@ async function sendEmailViaSendGrid(params) {
 import { createClient } from "@supabase/supabase-js";
 var SUPABASE_PROJECT_URL = import.meta.env?.VITE_SUPABASE_URL || "https://gjafmjbsnkkoofxhybky.supabase.co";
 var SUPABASE_ANON_KEY = import.meta.env?.VITE_SUPABASE_ANON_KEY || "sb_publishable_a-_vh2tKHtGhP6qY2Wh0BA_R7_KV297";
-var sessionStorageAdapter = typeof window !== "undefined" && typeof window.sessionStorage !== "undefined" ? {
-  getItem: (key) => window.sessionStorage.getItem(key),
-  setItem: (key, value) => window.sessionStorage.setItem(key, value),
-  removeItem: (key) => window.sessionStorage.removeItem(key)
+var localStorageAdapter = typeof window !== "undefined" && typeof window.localStorage !== "undefined" ? {
+  getItem: (key) => window.localStorage.getItem(key),
+  setItem: (key, value) => window.localStorage.setItem(key, value),
+  removeItem: (key) => window.localStorage.removeItem(key)
 } : void 0;
 var supabase = SUPABASE_PROJECT_URL && SUPABASE_ANON_KEY ? createClient(SUPABASE_PROJECT_URL, SUPABASE_ANON_KEY, {
   auth: {
     autoRefreshToken: true,
     persistSession: true,
     detectSessionInUrl: false,
-    ...sessionStorageAdapter ? { storage: sessionStorageAdapter } : {}
+    ...localStorageAdapter ? { storage: localStorageAdapter } : {}
   }
 }) : null;
 
