@@ -48,6 +48,10 @@ class InAppNotificationSound {
     };
   }
 
+  public cancelPending(): void {
+    this.pendingSound = null;
+  }
+
   public unlockFromUserGesture(): void {
     this.interactionUnlocked = true;
     const context = this.ensureContext();
