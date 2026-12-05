@@ -3,19 +3,19 @@ import { requireSupabase, supabase } from '../lib/supabase';
 import type { Tables } from '../lib/supabase.types';
 import { NotificationItem } from '../types';
 import { buildNotificationDocId } from '../lib/validation';
-import { filterClientNotifications, isClientNotification } from '../lib/notificationFilter';
 import {
-  buildClientMessageNotification,
-  hasDuplicateRecentMessageNotification,
-  isInboundClientMessage,
-  type IncomingMessagePayload,
-} from '../lib/clientMessageNotification';
+  filterClientNotifications,
+  isClientNotification,
+  normalizeNotificationType,
+} from '../lib/notificationFilter';
 import { useAuth } from './AuthContext';
 
 interface NotificationContextType {
   notifications: NotificationItem[];
   unreadCount: number;
   loading: boolean;
+  soundEnabled: boolean;
+  setSoundEnabled: (enabled: boolean) => void;
   liveAlertNotifications: NotificationItem[];
   dismissLiveToast: (id: string) => void;
   markAsRead: (id: string) => Promise<void>;
@@ -34,25 +34,10 @@ interface NotificationContextType {
 const NotificationContext = createContext<NotificationContextType | undefined>(undefined);
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const VALID_NOTIFICATION_TYPES: ReadonlyArray<NotificationItem['type']> = [
-  'new_brief',
-  'new_message',
-  'revision_requested',
-  'payment_made',
-  'status_change',
-  'order_completed',
-];
-
+const NOTIFICATION_SOUND_PREFERENCE_KEY = 'pra-admin-notification-sound-enabled';
 function extractOrderNumber(title: string, body: string): string {
   const match = `${title} ${body}`.match(/\b(PRA-\d{2,10})\b/i);
   return match ? match[1].toUpperCase() : '';
-}
-
-function normalizeNotificationType(rawType: string): NotificationItem['type'] {
-  if ((VALID_NOTIFICATION_TYPES as readonly string[]).includes(rawType)) {
-    return rawType as NotificationItem['type'];
-  }
-  return 'status_change';
 }
 
 function mapSupabaseNotificationRow(row: Tables<'notifications'>): NotificationItem {
@@ -73,16 +58,30 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [liveAlertNotifications, setLiveAlertNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [soundEnabled, setSoundEnabledState] = useState<boolean>(() => {
+    try {
+      return typeof window === 'undefined'
+        ? true
+        : window.localStorage.getItem(NOTIFICATION_SOUND_PREFERENCE_KEY) !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const hasInitializedRef = useRef<boolean>(false);
   const seenIdsRef = useRef<Set<string>>(new Set());
   const seenDedupKeysRef = useRef<Set<string>>(new Set());
-  const seenMessageIdsRef = useRef<Set<string>>(new Set());
   const notificationsRef = useRef<NotificationItem[]>([]);
-  const briefMetaCacheRef = useRef<
-    Map<string, { orderNumber?: string | null; clientName?: string | null }>
-  >(new Map());
 
   notificationsRef.current = notifications;
+
+  const setSoundEnabled = useCallback((enabled: boolean) => {
+    setSoundEnabledState(enabled);
+    try {
+      window.localStorage.setItem(NOTIFICATION_SOUND_PREFERENCE_KEY, String(enabled));
+    } catch {
+      // Sound preference remains available for the current app session.
+    }
+  }, []);
 
   const createNotification = useCallback(
     async (
@@ -138,8 +137,6 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
       hasInitializedRef.current = false;
       seenIdsRef.current.clear();
       seenDedupKeysRef.current.clear();
-      seenMessageIdsRef.current.clear();
-      briefMetaCacheRef.current.clear();
       setLoading(authLoading);
       return;
     }
@@ -196,64 +193,6 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
       setLoading(false);
     };
 
-    const resolveBriefMeta = async (briefId: string) => {
-      const cached = briefMetaCacheRef.current.get(briefId);
-      if (cached) return cached;
-
-      const { data: briefRow } = await client
-        .from('briefs')
-        .select('order_number, client_name')
-        .eq('id', briefId)
-        .maybeSingle();
-
-      const meta = {
-        orderNumber: briefRow?.order_number ?? null,
-        clientName: briefRow?.client_name ?? null,
-      };
-      briefMetaCacheRef.current.set(briefId, meta);
-      return meta;
-    };
-
-    const handleIncomingClientMessage = async (rawRow: unknown) => {
-      if (!active) return;
-      const row = rawRow as Partial<IncomingMessagePayload> | null | undefined;
-      if (!isInboundClientMessage(row, user.uid)) {
-        return;
-      }
-
-      if (seenMessageIdsRef.current.has(row.id)) {
-        return;
-      }
-      seenMessageIdsRef.current.add(row.id);
-
-      const briefMeta = await resolveBriefMeta(row.brief_id).catch(() => ({
-        orderNumber: null,
-        clientName: null,
-      }));
-      if (!active) return;
-
-      const built = buildClientMessageNotification(row, briefMeta);
-
-      if (
-        hasDuplicateRecentMessageNotification(
-          notificationsRef.current,
-          built,
-          row.created_at
-        )
-      ) {
-        return;
-      }
-
-      await createNotificationRef.current(
-        'new_message',
-        built.title,
-        built.message,
-        built.orderId,
-        built.orderNumber,
-        built.dedupKey
-      );
-    };
-
     void fetchNotifications();
 
     const notificationsChannel = client
@@ -276,26 +215,9 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
         }
       });
 
-    const messagesChannel = client
-      .channel(`admin-inbound-client-messages-${user.uid}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'messages',
-          filter: 'sender_role=eq.client',
-        },
-        (payload) => {
-          void handleIncomingClientMessage(payload.new);
-        }
-      )
-      .subscribe();
-
     return () => {
       active = false;
       void client.removeChannel(notificationsChannel);
-      void client.removeChannel(messagesChannel);
     };
   }, [authLoading, user, isAdmin]);
 
@@ -351,6 +273,8 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
         notifications,
         unreadCount,
         loading,
+        soundEnabled,
+        setSoundEnabled,
         liveAlertNotifications,
         dismissLiveToast,
         markAsRead,
