@@ -1,5 +1,34 @@
 import type { NotificationItem } from '../types';
 
+
+export function normalizeNotificationType(rawType: string): NotificationItem['type'] {
+  switch ((rawType || '').trim().toLowerCase()) {
+    case 'new_brief':
+    case 'brief_submitted':
+      return 'new_brief';
+    case 'new_message':
+    case 'message':
+      return 'new_message';
+    case 'revision_requested':
+    case 'revision_request':
+      return 'revision_requested';
+    case 'payment_made':
+    case 'payment_confirmed':
+    case 'payment_confirmation':
+      return 'payment_made';
+    case 'order_completed':
+    case 'delivery_accepted':
+      return 'order_completed';
+    case 'status_change':
+    case 'status_changed':
+    case 'delivery_uploaded':
+    case 'proof_uploaded':
+    case 'payment_verified':
+    default:
+      return 'status_change';
+  }
+}
+
 /**
  * Filter to ensure ONLY genuine client updates appear in the Admin Notification Center.
  * Admin's own activities (reviews, status changes, manual verifications, uploads, etc.)
