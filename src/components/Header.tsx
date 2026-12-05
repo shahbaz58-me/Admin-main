@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Bell, Plus, Search } from 'lucide-react';
+import { Bell, Plus, Search, Volume2, VolumeX } from 'lucide-react';
 import { useNotifications } from '../context/NotificationContext';
 
 interface HeaderProps {
@@ -17,7 +17,7 @@ export const Header: React.FC<HeaderProps> = ({
   searchQuery,
   setSearchQuery,
 }) => {
-  const { unreadCount, notifications, markAsRead } = useNotifications();
+  const { unreadCount, notifications, markAsRead, soundEnabled, setSoundEnabled } = useNotifications();
   const [showNotifMenu, setShowNotifMenu] = useState(false);
   const notifContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -117,18 +117,30 @@ export const Header: React.FC<HeaderProps> = ({
 
             {showNotifMenu && (
               <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white/95 backdrop-blur-2xl border border-black/[0.08] rounded-2xl shadow-xl py-2 z-50">
-                <div className="flex items-center justify-between px-4 py-2.5 border-b border-black/[0.05]">
+                <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-black/[0.05]">
                   <span className="text-sm font-semibold text-slate-900">Notifications</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowNotifMenu(false);
-                      onNavigateNotifications();
-                    }}
-                    className="text-xs font-medium text-emerald-700 hover:underline transition-colors cursor-pointer"
-                  >
-                    View All ({notifications.length})
-                  </button>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setSoundEnabled(!soundEnabled)}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
+                      title={soundEnabled ? 'Mute in-app notification sound' : 'Enable in-app notification sound'}
+                      aria-label={soundEnabled ? 'Mute notification sound' : 'Enable notification sound'}
+                    >
+                      {soundEnabled ? <Volume2 className="w-3.5 h-3.5 text-emerald-700" /> : <VolumeX className="w-3.5 h-3.5" />}
+                      <span>{soundEnabled ? 'Sound On' : 'Sound Off'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowNotifMenu(false);
+                        onNavigateNotifications();
+                      }}
+                      className="text-xs font-medium text-emerald-700 hover:underline transition-colors cursor-pointer"
+                    >
+                      View All ({notifications.length})
+                    </button>
+                  </div>
                 </div>
                 <div className="max-h-80 overflow-y-auto divide-y divide-black/[0.04]">
                   {notifications.length === 0 ? (
