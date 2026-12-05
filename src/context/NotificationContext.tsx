@@ -9,6 +9,7 @@ import {
   normalizeNotificationType,
 } from '../lib/notificationFilter';
 import { useAuth } from './AuthContext';
+import { inAppNotificationSound } from '../lib/notificationSound';
 
 interface NotificationContextType {
   notifications: NotificationItem[];
@@ -70,12 +71,9 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const hasInitializedRef = useRef<boolean>(false);
   const seenIdsRef = useRef<Set<string>>(new Set());
   const seenDedupKeysRef = useRef<Set<string>>(new Set());
-  const notificationsRef = useRef<NotificationItem[]>([]);
-
-  notificationsRef.current = notifications;
-
   const setSoundEnabled = useCallback((enabled: boolean) => {
     setSoundEnabledState(enabled);
+    if (!enabled) inAppNotificationSound.cancelPending();
     try {
       window.localStorage.setItem(NOTIFICATION_SOUND_PREFERENCE_KEY, String(enabled));
     } catch {
@@ -126,9 +124,6 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
     },
     [user?.uid, isAdmin]
   );
-
-  const createNotificationRef = useRef(createNotification);
-  createNotificationRef.current = createNotification;
 
   useEffect(() => {
     if (authLoading || !user || !isAdmin || !supabase) {
