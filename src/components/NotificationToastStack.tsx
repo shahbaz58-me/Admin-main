@@ -12,32 +12,7 @@ import {
 import { useNotifications } from '../context/NotificationContext';
 import { useOrders } from '../context/OrderContext';
 import { NotificationItem } from '../types';
-
-function playNotificationCue(isUrgent: boolean) {
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(isUrgent ? 784 : 659.25, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(isUrgent ? 1046.5 : 880, ctx.currentTime + 0.12);
-    gain.gain.setValueAtTime(0.06, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.28);
-    setTimeout(() => {
-      void ctx.close().catch(() => {});
-    }, 350);
-  } catch {
-    // Ignore audio cue blocks in headless/autoplay-restricted browsers
-  }
-}
+import { inAppNotificationSound } from '../lib/notificationSound';
 
 function getToastMeta(type: NotificationItem['type']) {
   switch (type) {
@@ -93,19 +68,23 @@ function getToastMeta(type: NotificationItem['type']) {
 }
 
 export const NotificationToastStack: React.FC = () => {
-  const { liveAlertNotifications, dismissLiveToast, markAsRead } = useNotifications();
+  const { liveAlertNotifications, dismissLiveToast, markAsRead, soundEnabled } = useNotifications();
   const { orders, setSelectedOrder } = useOrders();
-  const lastSoundIdRef = useRef<string | null>(null);
+  const seenSoundIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => inAppNotificationSound.bindAutoplayUnlock(), []);
 
   useEffect(() => {
-    if (liveAlertNotifications.length === 0) return;
-    const top = liveAlertNotifications[0];
-    if (lastSoundIdRef.current !== top.id) {
-      lastSoundIdRef.current = top.id;
-      const meta = getToastMeta(top.type);
-      playNotificationCue(meta.urgent);
-    }
-  }, [liveAlertNotifications]);
+    const unseen = liveAlertNotifications.filter((item) => !seenSoundIdsRef.current.has(item.id));
+    liveAlertNotifications.forEach((item) => seenSoundIdsRef.current.add(item.id));
+
+    if (!soundEnabled || unseen.length === 0) return;
+
+    // One chime for each realtime notification batch; newest notification is first.
+    const newest = unseen[0];
+    const meta = getToastMeta(newest.type);
+    inAppNotificationSound.play(newest.id, meta.urgent, newest.createdAt);
+  }, [liveAlertNotifications, soundEnabled]);
 
   if (liveAlertNotifications.length === 0) {
     return null;
