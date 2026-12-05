@@ -32,12 +32,13 @@ declare global {
 }
 
 export const LoginScreen: React.FC = () => {
-  const { user, isAdmin, loading, authError, signIn, signOut, dismissError } = useAuth();
+  const { user, isAdmin, loading, authError, signIn, signInWithGoogle, signOut, dismissError } = useAuth();
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [googleSigningIn, setGoogleSigningIn] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [captchaToken, setCaptchaToken] = useState<string>('');
   const [challengeMode, setChallengeMode] = useState<'loading' | 'turnstile' | 'pow' | 'error'>(
@@ -227,6 +228,22 @@ export const LoginScreen: React.FC = () => {
     }
   };
 
+  const handleGoogleSignIn = async () => {
+    if (submitting || loading || googleSigningIn) return;
+
+    setLocalError(null);
+    dismissError();
+    setGoogleSigningIn(true);
+
+    try {
+      await signInWithGoogle();
+    } finally {
+      if (mountedRef.current) {
+        setGoogleSigningIn(false);
+      }
+    }
+  };
+
   const displayedError = localError || authError;
   const isBusy = submitting || loading;
 
@@ -394,6 +411,32 @@ export const LoginScreen: React.FC = () => {
                 </>
               )}
             </button>
+
+            <div className="flex items-center gap-3 py-1" aria-hidden="true">
+              <div className="h-px flex-1 bg-slate-200" />
+              <span className="text-[10px] font-semibold tracking-wider text-slate-400">OR</span>
+              <div className="h-px flex-1 bg-slate-200" />
+            </div>
+
+            <button
+              type="button"
+              onClick={handleGoogleSignIn}
+              disabled={isBusy || googleSigningIn}
+              className="w-full flex items-center justify-center gap-3 py-3 px-5 rounded-2xl text-sm font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 transition-colors shadow-2xs disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+            >
+              {googleSigningIn ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <span className="w-5 h-5 flex items-center justify-center rounded-full border border-slate-200 text-sm font-extrabold text-[#4285F4]">
+                  G
+                </span>
+              )}
+              <span>{googleSigningIn ? 'Connecting to Google...' : 'Continue with Google'}</span>
+            </button>
+
+            <p className="text-[10px] leading-relaxed text-center text-slate-400">
+              Google sign-in is restricted to pre-authorized, active studio administrators.
+            </p>
           </form>
         )}
 
