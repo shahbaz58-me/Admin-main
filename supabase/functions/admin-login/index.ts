@@ -254,9 +254,20 @@ Deno.serve(async (req: Request) => {
   }
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim() || '';
-  const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY')?.trim() || '';
+  const configuredSupabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY')?.trim() || '';
+  const legacyAnonKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdqYWZtamJzbmtrb29meGh5Ymt5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxMjczMjgsImV4cCI6MjExMTcwMzMyOH0.PCGIqdRXkyy85nAjLCBy1RKQ371fs2Nap-d24wLQPNg';
+  const supabaseAnonKey =
+    !configuredSupabaseAnonKey ||
+    configuredSupabaseAnonKey.startsWith('sb_publishable_') ||
+    configuredSupabaseAnonKey.startsWith('sb_secret_')
+      ? legacyAnonKey
+      : configuredSupabaseAnonKey;
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() || '';
   const turnstileSecret = Deno.env.get('TURNSTILE_SECRET_KEY')?.trim() || '';
+  const turnstileSiteKey = Deno.env.get('TURNSTILE_SITE_KEY')?.trim() || '';
+  // Turnstile is active only when both halves of the key pair exist.
+  // Otherwise use the existing signed, single-use Proof-of-Work challenge.
+  const turnstileEnabled = Boolean(turnstileSecret && turnstileSiteKey);
   const explicitChallengeSecret = Deno.env.get('ADMIN_LOGIN_CHALLENGE_SECRET')?.trim() || '';
 
   if (!supabaseUrl || !supabaseAnonKey || !serviceRoleKey) {
@@ -323,10 +334,10 @@ Deno.serve(async (req: Request) => {
 
   // Action 1: Issue abuse-prevention challenge metadata / PoW challenge
   if (body.action === 'challenge') {
-    if (turnstileSecret) {
+    if (turnstileEnabled) {
       return jsonResponse(
         200,
-        { mode: 'turnstile' },
+        { mode: 'turnstile', siteKey: turnstileSiteKey },
         corsHeaders
       );
     }
@@ -407,7 +418,7 @@ Deno.serve(async (req: Request) => {
   }
 
   // Verify CAPTCHA or signed single-use Proof-of-Work challenge
-  if (turnstileSecret) {
+  if (turnstileEnabled) {
     const turnstileOk = await verifyTurnstileToken(turnstileSecret, captchaToken, clientIp);
     if (!turnstileOk) {
       await adminClient.rpc('admin_record_login_failure', { p_bucket_keys: rateBuckets });
