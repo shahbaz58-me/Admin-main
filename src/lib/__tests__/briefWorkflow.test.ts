@@ -8,6 +8,7 @@ import {
   validateReviewNote,
   validateDeliverablesAndProofInput,
   validateStatusTransition,
+  normalizeOrderStatus,
   isValidOrderStoragePath,
 } from '../validation';
 import { buildNewBriefSupabasePayload, mapRecordToOrder } from '../orderMapper';
@@ -49,6 +50,17 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
     expect(isPaymentCleared('Paid')).toBe(true);
     expect(isPaymentCleared('Waived')).toBe(true);
     expect(isPaymentCleared('Refunded')).toBe(false);
+  });
+
+  it('normalizes canonical database status strings including Order Delivered accurately', () => {
+    expect(normalizeOrderStatus('Submitted')).toBe('Under Review');
+    expect(normalizeOrderStatus('Brief Reviewed')).toBe('Under Review');
+    expect(normalizeOrderStatus('Payment Pending')).toBe('Payment Pending');
+    expect(normalizeOrderStatus('Order In Progress')).toBe('In Progress');
+    expect(normalizeOrderStatus('Order Delivered')).toBe('Delivered');
+    expect(normalizeOrderStatus('Ready for Review')).toBe('Delivered');
+    expect(normalizeOrderStatus('Revision')).toBe('In Revision');
+    expect(normalizeOrderStatus('Order Completed')).toBe('Completed');
   });
 
   it('enforces download lock unless payment is cleared AND client has accepted delivery', () => {

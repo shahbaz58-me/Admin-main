@@ -53,7 +53,7 @@ import {
 import {
   adminDeleteBriefCompletely,
   adminListBriefs,
-  adminPublishDelivery,
+  adminPublishDeliveryWithStageRecovery,
   adminReviewBrief,
   adminSendPaymentRequest,
   adminSetBriefStatus,
@@ -798,6 +798,10 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: now,
     });
 
+    const shouldStartProduction =
+      paymentStatus === 'Waived' &&
+      (order.status === 'Under Review' || order.status === 'Payment Pending');
+
     await updateSupabaseBrief(orderId, {
       columns: { payment_status: canonicalStatus },
       briefDataPatch: {
@@ -806,7 +810,13 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         updatedAt: now,
         lastSyncedBy: 'admin_panel',
       },
+      skipRefresh: shouldStartProduction,
     });
+
+    if (shouldStartProduction) {
+      await adminSetBriefStatus(orderId, 'Order In Progress');
+      await refreshSupabaseOrders();
+    }
   };
 
   const updateOrderStatus = async (orderId: string, status: OrderStatus, note?: string) => {
@@ -845,57 +855,81 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error('Payment must be verified or waived before publishing deliverables.');
     }
 
+    let effectiveStatus: OrderStatus = order.status;
+    if (effectiveStatus === 'Under Review' || effectiveStatus === 'Payment Pending') {
+      await adminSetBriefStatus(orderId, 'Order In Progress');
+      effectiveStatus = 'In Progress';
+    }
+
     const shouldResubmit = Boolean(options.resubmitRevision) && order.status === 'In Revision';
     const publishForReview =
       options.markAsDelivered !== false &&
-      (order.status === 'In Progress' || order.status === 'Delivered' || shouldResubmit);
+      (effectiveStatus === 'In Progress' || effectiveStatus === 'Delivered' || shouldResubmit);
     const uploadedDeliverables: DeliverableFile[] = [];
+    const uploadedStoragePaths: string[] = [];
 
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      const uploaded = await uploadOrderStorageObject(
-        orderId,
-        'deliverables',
-        file,
-        (pct) => onProgress?.(i, pct),
-        STORAGE_BUCKET_DELIVERABLES
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const uploaded = await uploadOrderStorageObject(
+          orderId,
+          'deliverables',
+          file,
+          (pct) => onProgress?.(i, pct),
+          STORAGE_BUCKET_DELIVERABLES
+        );
+        uploadedStoragePaths.push(uploaded.storagePath);
+
+        const publishedResult = await adminPublishDeliveryWithStageRecovery(
+          {
+            briefId: orderId,
+            name: file.name,
+            storagePath: uploaded.storagePath,
+            contentType: file.type || 'application/octet-stream',
+            sizeBytes: uploaded.sizeBytes,
+            isPreview: false,
+            notes: (options.notes || '').trim(),
+            idempotencyKey: `admin-upload:${orderId}:${uploaded.storagePath}`,
+            publishForReview,
+          },
+          { status: effectiveStatus, paymentStatus: order.paymentStatus }
+        );
+        if (publishedResult.transitionedToInProgress) {
+          effectiveStatus = 'In Progress';
+        }
+        const published = publishedResult.data as {
+          id: string;
+          name: string;
+          storage_path: string;
+          content_type: string;
+          size_bytes: number;
+          version: number;
+          created_at: string;
+          notes: string | null;
+        };
+
+        uploadedDeliverables.push({
+          id: published.id,
+          name: published.name,
+          // Never persist a bearer signed URL in brief_data. The Client Panel
+          // requests a fresh, short-lived URL only after the server-side gates pass.
+          url: '',
+          storagePath: published.storage_path,
+          version: published.version,
+          fileType: options.fileTypeLabel || published.content_type || 'Production File',
+          fileSize: formatFileSize(published.size_bytes),
+          uploadedAt: published.created_at || new Date().toISOString(),
+          uploadedBy: adminEmail || 'Admin',
+          notes: published.notes || (options.notes || '').trim(),
+        });
+      }
+    } catch (err) {
+      await Promise.all(
+        uploadedStoragePaths.map((storagePath) =>
+          removePrivateFile(STORAGE_BUCKET_DELIVERABLES, storagePath).catch(() => {})
+        )
       );
-
-      const published = await adminPublishDelivery({
-        briefId: orderId,
-        name: file.name,
-        storagePath: uploaded.storagePath,
-        contentType: file.type || 'application/octet-stream',
-        sizeBytes: uploaded.sizeBytes,
-        isPreview: false,
-        notes: (options.notes || '').trim(),
-        idempotencyKey: `admin-upload:${orderId}:${uploaded.storagePath}`,
-        publishForReview,
-      }) as {
-        id: string;
-        name: string;
-        storage_path: string;
-        content_type: string;
-        size_bytes: number;
-        version: number;
-        created_at: string;
-        notes: string | null;
-      };
-
-      uploadedDeliverables.push({
-        id: published.id,
-        name: published.name,
-        // Never persist a bearer signed URL in brief_data. The Client Panel
-        // requests a fresh, short-lived URL only after the server-side gates pass.
-        url: '',
-        storagePath: published.storage_path,
-        version: published.version,
-        fileType: options.fileTypeLabel || published.content_type || 'Production File',
-        fileSize: formatFileSize(published.size_bytes),
-        uploadedAt: published.created_at || new Date().toISOString(),
-        uploadedBy: adminEmail || 'Admin',
-        notes: published.notes || (options.notes || '').trim(),
-      });
+      throw err;
     }
 
     const now = new Date().toISOString();
@@ -986,17 +1020,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       STORAGE_BUCKET_DELIVERABLES
     );
     const publishForReview = order.status === 'Delivered' || order.status === 'In Revision';
-    const published = await adminPublishDelivery({
-      briefId: orderId,
-      name: file.name,
-      storagePath: uploaded.storagePath,
-      contentType: file.type || 'application/octet-stream',
-      sizeBytes: uploaded.sizeBytes,
-      isPreview: false,
-      notes: 'Replacement deliverable',
-      idempotencyKey: `admin-replace:${orderId}:${uploaded.storagePath}`,
-      publishForReview,
-    }) as {
+    let published: {
       id: string;
       name: string;
       storage_path: string;
@@ -1006,6 +1030,26 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       created_at: string;
       notes: string | null;
     };
+    try {
+      const result = await adminPublishDeliveryWithStageRecovery(
+        {
+          briefId: orderId,
+          name: file.name,
+          storagePath: uploaded.storagePath,
+          contentType: file.type || 'application/octet-stream',
+          sizeBytes: uploaded.sizeBytes,
+          isPreview: false,
+          notes: 'Replacement deliverable',
+          idempotencyKey: `admin-replace:${orderId}:${uploaded.storagePath}`,
+          publishForReview,
+        },
+        { status: order.status, paymentStatus: order.paymentStatus }
+      );
+      published = result.data as typeof published;
+    } catch (err) {
+      await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, uploaded.storagePath).catch(() => {});
+      throw err;
+    }
 
     const now = new Date().toISOString();
     const replacement: DeliverableFile = {
@@ -1080,17 +1124,27 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       onProgress,
       STORAGE_BUCKET_DELIVERABLES
     );
-    const published = await adminPublishDelivery({
-      briefId: orderId,
-      name: file.name,
-      storagePath: uploaded.storagePath,
-      contentType: file.type || 'image/png',
-      sizeBytes: uploaded.sizeBytes,
-      isPreview: true,
-      notes: 'Watermarked proof preview',
-      idempotencyKey: `admin-preview:${orderId}:${uploaded.storagePath}`,
-      publishForReview: true,
-    }) as { id: string; storage_path: string; created_at: string };
+    let published: { id: string; storage_path: string; created_at: string };
+    try {
+      const result = await adminPublishDeliveryWithStageRecovery(
+        {
+          briefId: orderId,
+          name: file.name,
+          storagePath: uploaded.storagePath,
+          contentType: file.type || 'image/png',
+          sizeBytes: uploaded.sizeBytes,
+          isPreview: true,
+          notes: 'Watermarked proof preview',
+          idempotencyKey: `admin-preview:${orderId}:${uploaded.storagePath}`,
+          publishForReview: true,
+        },
+        { status: order.status, paymentStatus: order.paymentStatus }
+      );
+      published = result.data as typeof published;
+    } catch (err) {
+      await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, uploaded.storagePath).catch(() => {});
+      throw err;
+    }
 
     const now = new Date().toISOString();
     const shortLivedPreviewUrl = await createPrivateDownloadUrl(
@@ -1125,6 +1179,9 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     params: SaveDeliverablesAndProofParams
   ): Promise<{ statusChangedToReview: boolean }> => {
     const order = getOrderOrThrow(orderId);
+    if (order.status === 'Completed') {
+      throw new Error('Order is completed and locked.');
+    }
     const paymentCleared = isPaymentCleared(order.paymentStatus);
     if (!paymentCleared) {
       throw new Error('Payment must be verified or waived before publishing delivery files.');
@@ -1156,8 +1213,9 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error('Upload at least one new private final print-ready file before publishing delivery for review.');
     }
 
+    let currentWorkflowStatus: OrderStatus = order.status;
     const newDeliverables: DeliverableFile[] = [];
-    for (const [index, item] of finalItems.entries()) {
+    for (const [, item] of finalItems.entries()) {
       const sizeBytes = Number((item as DeliverableFile & { sizeBytes?: number }).sizeBytes || 0);
       const contentType =
         (item as DeliverableFile & { contentType?: string }).contentType ||
@@ -1171,17 +1229,24 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         throw new Error(`Invalid private Storage path for "${item.name}".`);
       }
 
-      const published = await adminPublishDelivery({
-        briefId: orderId,
-        name: item.name,
-        storagePath: item.storagePath!,
-        contentType,
-        sizeBytes,
-        isPreview: false,
-        notes: (item.notes || cleanDeliveryMessage || '').trim(),
-        idempotencyKey: `admin-delivery:${orderId}:${item.storagePath}`,
-        publishForReview: false,
-      }) as {
+      const publishedResult = await adminPublishDeliveryWithStageRecovery(
+        {
+          briefId: orderId,
+          name: item.name,
+          storagePath: item.storagePath!,
+          contentType,
+          sizeBytes,
+          isPreview: false,
+          notes: (item.notes || cleanDeliveryMessage || '').trim(),
+          idempotencyKey: `admin-delivery:${orderId}:${item.storagePath}`,
+          publishForReview: false,
+        },
+        { status: currentWorkflowStatus, paymentStatus: order.paymentStatus }
+      );
+      if (publishedResult.transitionedToInProgress) {
+        currentWorkflowStatus = 'In Progress';
+      }
+      const published = publishedResult.data as {
         id: string;
         name: string;
         storage_path: string;
@@ -1214,17 +1279,24 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
       // Preview metadata is registered separately and remains non-downloadable
       // as a final file until the client accepts the verified delivery.
-      const preview = await adminPublishDelivery({
-        briefId: orderId,
-        name: 'Watermarked proof preview',
-        storagePath: previewPath,
-        contentType: params.watermarkedProofContentType || 'image/png',
-        sizeBytes: Number(params.watermarkedProofSizeBytes || 0),
-        isPreview: true,
-        notes: cleanDeliveryMessage || 'Watermarked proof preview',
-        idempotencyKey: `admin-preview:${orderId}:${previewPath}`,
-        publishForReview: false,
-      }) as { storage_path: string };
+      const previewResult = await adminPublishDeliveryWithStageRecovery(
+        {
+          briefId: orderId,
+          name: 'Watermarked proof preview',
+          storagePath: previewPath,
+          contentType: params.watermarkedProofContentType || 'image/png',
+          sizeBytes: Number(params.watermarkedProofSizeBytes || 0),
+          isPreview: true,
+          notes: cleanDeliveryMessage || 'Watermarked proof preview',
+          idempotencyKey: `admin-preview:${orderId}:${previewPath}`,
+          publishForReview: false,
+        },
+        { status: currentWorkflowStatus, paymentStatus: order.paymentStatus }
+      );
+      if (previewResult.transitionedToInProgress) {
+        currentWorkflowStatus = 'In Progress';
+      }
+      const preview = previewResult.data as { storage_path: string };
       publishedPreviewPath = preview.storage_path;
     }
 

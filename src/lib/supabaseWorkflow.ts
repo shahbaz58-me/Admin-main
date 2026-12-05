@@ -1,4 +1,6 @@
 import { requireSupabase } from './supabase';
+import type { OrderStatus, PaymentStatus } from '../types';
+import { isPaymentCleared, normalizeOrderStatus, normalizePaymentStatus } from './validation';
 import type { Tables, TablesInsert } from './supabase.types';
 import {
   deleteBriefAndStorageCompletely,
@@ -169,6 +171,62 @@ export async function adminPublishDelivery(input: {
   });
   if (error) throw error;
   return data;
+}
+
+export function isDeliveryWorkflowStageError(error: unknown): boolean {
+  const parts: string[] = [];
+  if (error instanceof Error) {
+    parts.push(error.message);
+  }
+  if (error && typeof error === 'object') {
+    const rec = error as Record<string, unknown>;
+    for (const key of ['message', 'code', 'details', 'hint']) {
+      if (typeof rec[key] === 'string') {
+        parts.push(rec[key] as string);
+      }
+    }
+  }
+  const combined = parts.join(' ').toLowerCase();
+  return (
+    combined.includes('delivery unavailable at current workflow stage') ||
+    (combined.includes('p0001') && combined.includes('workflow stage'))
+  );
+}
+
+export async function adminPublishDeliveryWithStageRecovery(
+  input: Parameters<typeof adminPublishDelivery>[0],
+  context: {
+    status: OrderStatus | string;
+    paymentStatus: PaymentStatus | string;
+  }
+): Promise<{ data: unknown; transitionedToInProgress: boolean }> {
+  const normalizedStatus = normalizeOrderStatus(context.status);
+  const normalizedPayment = normalizePaymentStatus(context.paymentStatus);
+
+  if (normalizedStatus === 'Completed') {
+    throw new Error('Order is completed and locked.');
+  }
+  if (!isPaymentCleared(normalizedPayment)) {
+    throw new Error('Payment must be verified or waived before publishing delivery files.');
+  }
+
+  let transitionedToInProgress = false;
+  if (normalizedStatus === 'Under Review' || normalizedStatus === 'Payment Pending') {
+    await adminSetBriefStatus(input.briefId, 'Order In Progress');
+    transitionedToInProgress = true;
+  }
+
+  try {
+    const data = await adminPublishDelivery(input);
+    return { data, transitionedToInProgress };
+  } catch (err) {
+    if (!transitionedToInProgress && isDeliveryWorkflowStageError(err)) {
+      await adminSetBriefStatus(input.briefId, 'Order In Progress');
+      const data = await adminPublishDelivery(input);
+      return { data, transitionedToInProgress: true };
+    }
+    throw err;
+  }
 }
 
 const MESSAGE_KIND_FALLBACK_CANDIDATES = [

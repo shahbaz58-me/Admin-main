@@ -39,6 +39,7 @@ import {
   inferDeliverableFileNameFromUrl,
   inferDeliverableFileType,
   isImageFile,
+  isPaymentCleared,
   isPdfFile,
   isSafeDataPreviewUrl,
   isSafeExternalUrl,
@@ -57,6 +58,7 @@ import {
   STORAGE_BUCKET_DELIVERABLES,
   createPreviewUrlForAuthorizedFile,
   getAuthorizedOrderFileUrl,
+  removePrivateFile,
   resolveAuthorizedReferenceFileUrl,
   triggerAuthorizedFileDownload,
   uploadOrderStorageObject,
@@ -432,6 +434,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
   const isCompleted = order.status === 'Completed';
   const isPaymentVerified = order.paymentStatus === 'Paid';
+  const isDeliveryPaymentCleared = isPaymentCleared(order.paymentStatus);
   const isRevisionRequested =
     order.status === 'In Revision' || (order.status as string) === 'Revision Requested';
   const latestRevisionNote = (() => {
@@ -662,6 +665,8 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     setFeedbackError(null);
     setDeliveryUploadProgress({});
 
+    const uploadedStoragePaths: string[] = [];
+
     try {
       const now = new Date().toISOString();
       const cleanMessage = deliveryMessage.trim();
@@ -686,6 +691,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
           (pct) => setDeliveryUploadProgress((prev) => ({ ...prev, [i]: pct })),
           STORAGE_BUCKET_DELIVERABLES
         );
+        uploadedStoragePaths.push(uploaded.storagePath);
         const fileType = inferDeliverableFileType(file.name);
         batchItems.push({
           file,
@@ -713,6 +719,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
           undefined,
           STORAGE_BUCKET_DELIVERABLES
         );
+        uploadedStoragePaths.push(uploadedPreview.storagePath);
         previewUpload = {
           storagePath: uploadedPreview.storagePath,
           sizeBytes: uploadedPreview.sizeBytes,
@@ -765,6 +772,11 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
           : `Project delivered to ${order.clientName} (${order.orderNumber}).`
       );
     } catch (err) {
+      await Promise.all(
+        uploadedStoragePaths.map((storagePath) =>
+          removePrivateFile(STORAGE_BUCKET_DELIVERABLES, storagePath).catch(() => {})
+        )
+      );
       showError(err);
     } finally {
       setIsDelivering(false);
@@ -1795,28 +1807,50 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                     </span>
                   </div>
 
+                  {!isDeliveryPaymentCleared && (
+                    <div className="p-4 bg-amber-50/90 border border-amber-200/80 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-2.5 text-xs text-amber-950">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <span>
+                          Verify or waive payment before delivering final artwork files.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('payment')}
+                        className="px-3.5 py-1.5 text-xs font-semibold text-amber-950 bg-white hover:bg-amber-100 border border-amber-300 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Go to Payment Tab
+                      </button>
+                    </div>
+                  )}
+
                   {/* Single Multi-File Upload & Link Dropzone */}
                   <div className="space-y-3">
                     <div
                       onDragOver={(e) => {
                         e.preventDefault();
-                        if (!isDelivering) setIsDraggingFiles(true);
+                        if (!isDelivering && isDeliveryPaymentCleared) setIsDraggingFiles(true);
                       }}
                       onDragLeave={() => setIsDraggingFiles(false)}
                       onDrop={(e) => {
                         e.preventDefault();
                         setIsDraggingFiles(false);
-                        if (!isDelivering && e.dataTransfer.files?.length) {
+                        if (!isDelivering && isDeliveryPaymentCleared && e.dataTransfer.files?.length) {
                           handleAddDeliveryFiles(e.dataTransfer.files);
                         }
                       }}
                       onClick={() => {
-                        if (!isDelivering) deliveryFilesInputRef.current?.click();
+                        if (!isDelivering && isDeliveryPaymentCleared) {
+                          deliveryFilesInputRef.current?.click();
+                        }
                       }}
-                      className={`flex flex-col items-center justify-center gap-2.5 p-7 rounded-2xl border border-dashed transition-all cursor-pointer select-none ${
-                        isDraggingFiles
-                          ? 'border-emerald-500 bg-emerald-50/60'
-                          : 'border-black/[0.14] bg-[#F5F5F7]/60 hover:bg-[#F5F5F7] hover:border-black/25'
+                      className={`flex flex-col items-center justify-center gap-2.5 p-7 rounded-2xl border border-dashed transition-all select-none ${
+                        !isDeliveryPaymentCleared
+                          ? 'border-black/[0.08] bg-slate-100/70 opacity-60 cursor-not-allowed'
+                          : isDraggingFiles
+                          ? 'border-emerald-500 bg-emerald-50/60 cursor-pointer'
+                          : 'border-black/[0.14] bg-[#F5F5F7]/60 hover:bg-[#F5F5F7] hover:border-black/25 cursor-pointer'
                       }`}
                     >
                       <div className="w-10 h-10 rounded-full bg-white border border-black/[0.06] shadow-2xs flex items-center justify-center">
@@ -1835,7 +1869,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                         type="file"
                         multiple
                         accept=".ai,.eps,.pdf,.png,.jpg,.jpeg,.svg,.dst,.zip,image/*,application/pdf"
-                        disabled={isDelivering}
+                        disabled={isDelivering || !isDeliveryPaymentCleared}
                         className="hidden"
                         onChange={(e) => {
                           if (e.target.files?.length) {
@@ -1850,9 +1884,9 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <button
                         type="button"
-                        disabled={isDelivering}
+                        disabled={isDelivering || !isDeliveryPaymentCleared}
                         onClick={() => setShowLinkInput((prev) => !prev)}
-                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         <Link2 className="w-3.5 h-3.5" />
                         <span>{showLinkInput ? 'Hide HTTPS link input' : '+ Attach HTTPS file link'}</span>
@@ -2025,8 +2059,8 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                   <div className="pt-1 flex justify-end">
                     <button
                       type="submit"
-                      disabled={isDelivering}
-                      className="inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-2xl transition-all shadow-xs disabled:opacity-50 cursor-pointer"
+                      disabled={isDelivering || !isDeliveryPaymentCleared}
+                      className="inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-2xl transition-all shadow-xs disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
                       <Send className="w-4 h-4" />
                       <span>

@@ -52,6 +52,7 @@ export function normalizeOrderStatus(rawStatus: unknown): OrderStatus {
     case 'in progress':
     case 'processing':
       return 'In Progress';
+    case 'order delivered':
     case 'ready for review':
     case 'delivered':
       return 'Delivered';
