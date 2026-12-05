@@ -5,6 +5,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
   appendActivityEvent,
   appendDeliverablesUnique,
+  canDeleteBriefOrder,
   canEditDeliveryAndRevisions,
   formatCurrency,
   inferDeliverableFileNameFromUrl,
@@ -40,6 +41,7 @@ import {
   sendEmailViaSendGrid,
 } from './src/lib/statusEmailNotifier.ts';
 import { STORAGE_BUCKET_DELIVERABLES } from './src/lib/supabaseStorage.ts';
+import { deleteBriefAndStorageCompletely } from './src/lib/briefDeletion.ts';
 import { buildConfiguredOriginsFromEnv, isAllowedOrigin } from './src/lib/allowedOrigins.ts';
 import type {
   ActivityLogEntry,
@@ -118,6 +120,7 @@ export interface ServerDataAdapter {
     briefId: string | null;
   }) => Promise<void>;
   getSignedDownloadUrl?: (storagePath: string, bucket?: string) => Promise<string>;
+  deleteBriefCompletely?: (orderId: string) => Promise<{ deletedFilesCount: number }>;
 }
 
 export interface ServerDependencies {
@@ -410,6 +413,11 @@ function createDefaultSupabaseDataAdapter(bearerToken?: string): ServerDataAdapt
         throw error || new Error('Could not mint signed download URL.');
       }
       return data.signedUrl;
+    },
+
+    async deleteBriefCompletely(orderId: string): Promise<{ deletedFilesCount: number }> {
+      const result = await deleteBriefAndStorageCompletely(client, orderId);
+      return { deletedFilesCount: result.deletedFilesCount };
     },
   };
 }
@@ -782,7 +790,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
       res.setHeader('Access-Control-Allow-Origin', originHeader);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     }
 
     if (req.method === 'OPTIONS') {
@@ -802,7 +810,7 @@ export function createApiApp(deps: ServerDependencies = {}) {
       'unknown';
     const bucketKey = `${clientIp}:${req.method}:${req.path.split('/').slice(0, 4).join('/')}`;
     const now = Date.now();
-    const maxRequests = req.method === 'POST' ? 60 : 120;
+    const maxRequests = req.method === 'POST' || req.method === 'DELETE' ? 60 : 120;
     const entry = apiRateBuckets.get(bucketKey);
 
     if (apiRateBuckets.size > 2000) {
@@ -1230,6 +1238,78 @@ export function createApiApp(deps: ServerDependencies = {}) {
       });
     }
   });
+
+  // Privileged delete: completely remove Completed orders or unverified-payment briefs (DB + Storage)
+  const handleCompleteBriefDelete = async (req: express.Request, res: express.Response) => {
+    const adminCtx = await verifyBearerAdminToken(req, res, deps);
+    if (!adminCtx) return;
+
+    const { orderId } = req.params;
+    if (!isValidOrderIdParam(orderId)) {
+      res.status(400).json({ success: false, error: 'Invalid orderId.' });
+      return;
+    }
+
+    try {
+      const brief = await adminCtx.adapter.getBriefById(orderId);
+      if (!brief) {
+        res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
+        return;
+      }
+
+      const eligibility = canDeleteBriefOrder({
+        status: brief.status,
+        paymentStatus: brief.paymentStatus,
+        paymentVerifiedAt: brief.paymentVerifiedAt,
+      });
+      if (eligibility.allowed === false) {
+        res.status(409).json({ success: false, error: eligibility.reason });
+        return;
+      }
+
+      if (!adminCtx.adapter.deleteBriefCompletely) {
+        res.status(503).json({
+          success: false,
+          code: 'SERVER_IAM_NOT_CONFIGURED',
+          error: 'Server runtime lacks Supabase permissions to completely delete briefs.',
+        });
+        return;
+      }
+
+      const result = await adminCtx.adapter.deleteBriefCompletely(orderId);
+      res.status(200).json({
+        success: true,
+        orderId,
+        reason: eligibility.reason,
+        deletedFilesCount: result.deletedFilesCount,
+      });
+    } catch (err) {
+      if (isIamOrCredentialsError(err)) {
+        res.status(503).json({
+          success: false,
+          code: 'SERVER_IAM_NOT_CONFIGURED',
+          error: 'Server runtime lacks Supabase service permissions to delete briefs completely.',
+        });
+        return;
+      }
+      const errStatus = (err as { status?: unknown })?.status;
+      if (errStatus === 404 || errStatus === 409) {
+        res.status(errStatus).json({
+          success: false,
+          error: err instanceof Error ? err.message : 'Cannot delete this brief.',
+        });
+        return;
+      }
+      console.error('Brief delete error:', err instanceof Error ? err.message : 'unknown');
+      res.status(500).json({
+        success: false,
+        error: 'Failed to delete brief and associated backend data.',
+      });
+    }
+  };
+
+  app.delete(['/api/orders/:orderId', '/api/briefs/:orderId'], handleCompleteBriefDelete);
+  app.post(['/api/orders/:orderId/delete', '/api/briefs/:orderId/delete'], handleCompleteBriefDelete);
 
   // Privileged Step 7 & 10: Mark order Delivered / resubmit revised deliverables
   // Legacy URL-based delivery endpoint is intentionally disabled.

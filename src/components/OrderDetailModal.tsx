@@ -31,6 +31,7 @@ import {
   CURRENCY_SYMBOLS,
   SUPPORTED_CURRENCIES,
   TURNAROUND_OPTIONS,
+  canDeleteBriefOrder,
   canEditDeliveryAndRevisions,
   extractSupabaseStorageLocation,
   formatCurrency,
@@ -88,6 +89,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     removeDeliverable,
     updateOrderNotes,
     resolveOrderCollection,
+    deleteOrder,
   } = useOrders();
 
   const [activeTab, setActiveTab] = useState<'brief' | 'payment' | 'deliverables' | 'chat'>(
@@ -162,6 +164,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     | { type: 'verify_payment' }
     | { type: 'reopen_delivery_revisions' }
     | { type: 'remove_deliverable'; deliverable: DeliverableFile }
+    | { type: 'delete_order' }
   >(null);
 
   // Live order chat
@@ -449,6 +452,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
   const statusMeta = STATUS_CONFIG[order.status] || STATUS_CONFIG['Under Review'];
   const paymentMeta = PAYMENT_STATUS_CONFIG[order.paymentStatus] || PAYMENT_STATUS_CONFIG['Unquoted'];
   const currSymbol = CURRENCY_SYMBOLS[order.currency || 'USD'] || '$';
+  const deleteEligibility = canDeleteBriefOrder(order);
 
   // Detect the first queued image so admin sees which file will populate proofUrl
   const firstQueuedImageKey = (() => {
@@ -590,6 +594,11 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
       } else if (confirmAction.type === 'remove_deliverable') {
         await removeDeliverable(order.id, confirmAction.deliverable.id);
         showSuccess(`Removed deliverable "${confirmAction.deliverable.name}".`);
+      } else if (confirmAction.type === 'delete_order') {
+        await deleteOrder(order.id);
+        setConfirmAction(null);
+        onClose();
+        return;
       }
       setConfirmAction(null);
     } catch (err) {
@@ -867,6 +876,25 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                 ))}
               </select>
             </div>
+
+            {deleteEligibility.allowed && (
+              <button
+                type="button"
+                disabled={actionBusy || isDelivering}
+                onClick={() => setConfirmAction({ type: 'delete_order' })}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200/80 rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+                title={
+                  deleteEligibility.reason === 'completed'
+                    ? 'Permanently delete completed task'
+                    : 'Permanently delete unverified brief'
+                }
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">
+                  {deleteEligibility.reason === 'completed' ? 'Delete Task' : 'Delete Brief'}
+                </span>
+              </button>
+            )}
 
             <button
               onClick={onClose}
@@ -2504,6 +2532,32 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
         onConfirm={executeConfirmedAction}
         onCancel={() => setConfirmAction(null)}
       />
+
+      <ConfirmDialog
+        open={confirmAction?.type === 'delete_order'}
+        title={`Permanently Delete ${order.orderNumber}?`}
+        description="This permanently removes the brief and all related backend records, chat messages, notifications, payment proofs, reference artwork, and deliverable files. This action cannot be undone."
+        confirmLabel="Delete Permanently"
+        variant="danger"
+        busy={actionBusy}
+        onConfirm={executeConfirmedAction}
+        onCancel={() => {
+          if (!actionBusy) setConfirmAction(null);
+        }}
+      >
+        <div className="text-xs text-slate-700 space-y-1 font-mono break-all">
+          <div>
+            <strong>Order:</strong> {order.orderNumber} · {order.designName}
+          </div>
+          <div>
+            <strong>Client:</strong> {order.clientName} ({order.clientEmail})
+          </div>
+          <div>
+            <strong>Status / Payment:</strong> {order.status} · {order.paymentStatus} (
+            {formatCurrency(order.quoteAmount, order.currency || 'USD')})
+          </div>
+        </div>
+      </ConfirmDialog>
     </div>
   );
 };

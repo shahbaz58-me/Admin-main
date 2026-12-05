@@ -23,6 +23,7 @@ import {
 import {
   appendActivityEvent,
   appendDeliverablesUnique,
+  canDeleteBriefOrder,
   canEditDeliveryAndRevisions,
   formatCurrency,
   formatFileSize,
@@ -50,6 +51,7 @@ import {
   subscribeSupabaseOrderList,
 } from '../lib/supabaseOrderList';
 import {
+  adminDeleteBriefCompletely,
   adminListBriefs,
   adminPublishDelivery,
   adminReviewBrief,
@@ -1671,10 +1673,22 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteOrder = async (orderId: string) => {
-    const { error } = await requireSupabase().from('briefs').delete().eq('id', orderId);
-    if (error) {
-      throw new Error(error.message);
+    const order = getOrderOrThrow(orderId);
+    const eligibility = canDeleteBriefOrder(order);
+    if (eligibility.allowed === false) {
+      throw new Error(eligibility.reason);
     }
+
+    const apiOutcome = await callPrivilegedOrderApi(
+      `/api/orders/${encodeURIComponent(orderId)}/delete`,
+      {}
+    );
+
+    if (!apiOutcome.handled) {
+      await adminDeleteBriefCompletely(orderId);
+    }
+
+    setOrders((prev) => prev.filter((item) => item.id !== orderId));
     if (selectedOrderId === orderId) {
       setSelectedOrderId(null);
     }

@@ -13,13 +13,15 @@ import {
   RefreshCw,
   Bell,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import { Order, OrderStatus } from '../types';
 import { ORDER_STATUS_STEPS, STATUS_CONFIG, PAYMENT_STATUS_CONFIG } from '../lib/statusConfig';
-import { CURRENCY_SYMBOLS } from '../lib/validation';
+import { CURRENCY_SYMBOLS, canDeleteBriefOrder, formatCurrency } from '../lib/validation';
 import { computeOrderDashboardStats } from '../lib/orderMetrics';
 import { useOrders } from '../context/OrderContext';
 import { OrdersSummaryDashboard } from './OrdersSummaryDashboard';
+import { ConfirmDialog } from './ConfirmDialog';
 
 interface OrdersBoardProps {
   onSelectOrder: (order: Order) => void;
@@ -32,10 +34,13 @@ export const OrdersBoard: React.FC<OrdersBoardProps> = ({
   onOpenChat,
   searchQuery,
 }) => {
-  const { orders, loading, syncError, updateOrderStatus } = useOrders();
+  const { orders, loading, syncError, updateOrderStatus, deleteOrder } = useOrders();
   const [selectedStatusTab, setSelectedStatusTab] = useState<string>('all');
   const [viewMode, setViewMode] = useState<'table' | 'pipeline'>('table');
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [deleteSuccess, setDeleteSuccess] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Order | null>(null);
+  const [deletingOrder, setDeletingOrder] = useState<boolean>(false);
 
   const stats = useMemo(() => computeOrderDashboardStats(orders), [orders]);
 
@@ -88,10 +93,32 @@ export const OrdersBoard: React.FC<OrdersBoardProps> = ({
 
   const handleQuickStatusChange = async (orderId: string, newStatus: OrderStatus) => {
     setStatusError(null);
+    setDeleteSuccess(null);
     try {
       await updateOrderStatus(orderId, newStatus);
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : 'Failed to update order status.');
+    }
+  };
+
+  const executeDeleteOrder = async () => {
+    if (!deleteTarget) return;
+    setDeletingOrder(true);
+    setStatusError(null);
+    setDeleteSuccess(null);
+    try {
+      await deleteOrder(deleteTarget.id);
+      setDeleteSuccess(
+        `Completely deleted ${deleteTarget.orderNumber} (${deleteTarget.designName}) from dashboard and backend.`
+      );
+      setDeleteTarget(null);
+    } catch (err) {
+      setStatusError(
+        err instanceof Error ? err.message : 'Failed to delete order and backend data.'
+      );
+      setDeleteTarget(null);
+    } finally {
+      setDeletingOrder(false);
     }
   };
 
@@ -111,6 +138,21 @@ export const OrdersBoard: React.FC<OrdersBoardProps> = ({
               Dismiss
             </button>
           )}
+        </div>
+      )}
+
+      {deleteSuccess && (
+        <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl text-sm text-emerald-900 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+            <span>{deleteSuccess}</span>
+          </div>
+          <button
+            onClick={() => setDeleteSuccess(null)}
+            className="text-xs font-bold text-emerald-700 hover:underline cursor-pointer"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -384,6 +426,7 @@ export const OrdersBoard: React.FC<OrdersBoardProps> = ({
                     Boolean(order.clientPaymentConfirmedAt) &&
                     order.paymentStatus !== 'Paid' &&
                     order.paymentStatus !== 'Waived';
+                  const deleteCheck = canDeleteBriefOrder(order);
 
                   return (
                     <tr
@@ -473,13 +516,35 @@ export const OrdersBoard: React.FC<OrdersBoardProps> = ({
                       <td className="py-3.5 px-5 text-right" onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center justify-end gap-1.5">
                           <button
+                            type="button"
                             onClick={() => onOpenChat(order)}
                             className="p-1.5 text-slate-400 hover:text-slate-900 hover:bg-black/[0.04] rounded-lg transition-colors cursor-pointer"
                             title="Open Client Chat"
                           >
                             <MessageSquare className="w-4 h-4" />
                           </button>
+                          {deleteCheck.allowed && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setStatusError(null);
+                                setDeleteSuccess(null);
+                                setDeleteTarget(order);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200/70 rounded-lg transition-colors cursor-pointer"
+                              title={
+                                deleteCheck.reason === 'completed'
+                                  ? 'Delete completed task completely'
+                                  : 'Delete unverified brief completely'
+                              }
+                              aria-label={`Delete ${order.orderNumber}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Delete</span>
+                            </button>
+                          )}
                           <button
+                            type="button"
                             onClick={() => onSelectOrder(order)}
                             className="flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-black/[0.04] hover:bg-black/[0.08] rounded-lg transition-colors cursor-pointer"
                           >
@@ -527,6 +592,7 @@ export const OrdersBoard: React.FC<OrdersBoardProps> = ({
                       statusOrders.map((order) => {
                         const sym = CURRENCY_SYMBOLS[order.currency] || '$';
                         const isRev = order.status === 'In Revision';
+                        const deleteCheck = canDeleteBriefOrder(order);
                         return (
                           <div
                             key={order.id}
@@ -561,14 +627,36 @@ export const OrdersBoard: React.FC<OrdersBoardProps> = ({
                                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
                                 )}
                               </span>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-1.5">
                                 {order.deliverables?.length > 0 && (
                                   <span className="flex items-center gap-1 text-slate-600 font-medium text-xs">
                                     <FileCheck className="w-3.5 h-3.5 text-emerald-600" />
                                     <span className="font-mono">{order.deliverables.length}</span>
                                   </span>
                                 )}
+                                {deleteCheck.allowed && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setStatusError(null);
+                                      setDeleteSuccess(null);
+                                      setDeleteTarget(order);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-md transition-colors cursor-pointer"
+                                    title={
+                                      deleteCheck.reason === 'completed'
+                                        ? 'Delete completed task completely'
+                                        : 'Delete unverified brief completely'
+                                    }
+                                    aria-label={`Delete ${order.orderNumber}`}
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Delete</span>
+                                  </button>
+                                )}
                                 <button
+                                  type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     onOpenChat(order);
@@ -591,6 +679,39 @@ export const OrdersBoard: React.FC<OrdersBoardProps> = ({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title={
+          deleteTarget
+            ? `Permanently Delete ${deleteTarget.orderNumber}?`
+            : 'Permanently Delete Brief?'
+        }
+        description="This permanently removes the brief and all related backend data (database record, client messages, notifications, payment proofs, reference artwork, and deliverable files). This action cannot be undone."
+        confirmLabel="Delete Permanently"
+        variant="danger"
+        busy={deletingOrder}
+        onConfirm={executeDeleteOrder}
+        onCancel={() => {
+          if (!deletingOrder) setDeleteTarget(null);
+        }}
+      >
+        {deleteTarget && (
+          <div className="text-xs text-slate-700 space-y-1 font-mono break-all">
+            <div>
+              <strong>Order:</strong> {deleteTarget.orderNumber} · {deleteTarget.designName}
+            </div>
+            <div>
+              <strong>Client:</strong> {deleteTarget.clientName} ({deleteTarget.clientEmail})
+            </div>
+            <div>
+              <strong>Status / Payment:</strong> {deleteTarget.status} ·{' '}
+              {deleteTarget.paymentStatus} (
+              {formatCurrency(deleteTarget.quoteAmount, deleteTarget.currency || 'USD')})
+            </div>
+          </div>
+        )}
+      </ConfirmDialog>
     </div>
   );
 };

@@ -1086,4 +1086,37 @@ export function validateReviewNote(
   return { valid: true, value: clean };
 }
 
+export function canDeleteBriefOrder(
+  order:
+    | {
+        status?: OrderStatus | string | null;
+        paymentStatus?: PaymentStatus | string | null;
+        paymentVerifiedAt?: string | null;
+      }
+    | null
+    | undefined
+): { allowed: true; reason: 'completed' | 'payment_unverified' } | { allowed: false; reason: string } {
+  if (!order) {
+    return { allowed: false, reason: 'Brief not found.' };
+  }
+
+  const normalizedStatus = normalizeOrderStatus(order.status);
+  if (normalizedStatus === 'Completed') {
+    return { allowed: true, reason: 'completed' };
+  }
+
+  const normalizedPayment = normalizePaymentStatus(order.paymentStatus);
+  const hasVerifiedTimestamp =
+    typeof order.paymentVerifiedAt === 'string' && Boolean(order.paymentVerifiedAt.trim());
+  if (!isPaymentCleared(normalizedPayment) && !hasVerifiedTimestamp) {
+    return { allowed: true, reason: 'payment_unverified' };
+  }
+
+  return {
+    allowed: false,
+    reason: 'Only Completed tasks or briefs with unverified payment can be deleted.',
+  };
+}
+
+
 

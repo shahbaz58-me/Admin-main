@@ -1,5 +1,9 @@
 import { requireSupabase } from './supabase';
 import type { Tables, TablesInsert } from './supabase.types';
+import {
+  deleteBriefAndStorageCompletely,
+  type CompleteBriefDeleteResult,
+} from './briefDeletion';
 
 export type AdminBriefRow = Tables<'briefs'> & {
   private_payment_reference?: string | null;
@@ -387,3 +391,10 @@ export async function adminSubscribeBrief(
     void client.removeChannel(channel);
   };
 }
+
+export async function adminDeleteBriefCompletely(
+  orderId: string
+): Promise<CompleteBriefDeleteResult> {
+  return deleteBriefAndStorageCompletely(requireSupabase(), orderId);
+}
+

@@ -139,6 +139,19 @@ function createMockSupabaseAdapter(
     async createNotification(input) {
       notificationsStore.push({ ...input });
     },
+    async deleteBriefCompletely(orderId: string) {
+      if (!briefsStore[orderId]) {
+        throw Object.assign(new Error(`Order ${orderId} not found.`), { status: 404 });
+      }
+      delete briefsStore[orderId];
+      delete privateStore[orderId];
+      for (let i = notificationsStore.length - 1; i >= 0; i--) {
+        if (notificationsStore[i].briefId === orderId) {
+          notificationsStore.splice(i, 1);
+        }
+      }
+      return { deletedFilesCount: 2 };
+    },
   };
 
   return { briefsStore, privateStore, notificationsStore, adapter };
@@ -512,4 +525,75 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
       'https://ais-pre-zbiqagsafmmudq5xfy4sd3-125886533352.asia-southeast1.run.app'
     );
   });
+
+  it('completely deletes Completed tasks and unverified briefs for authorized admins while rejecting active paid orders and non-admins', async () => {
+    const { briefsStore, privateStore, adapter } = createMockSupabaseAdapter({
+      ord_completed: {
+        orderNumber: 'PRA-201',
+        status: 'Completed',
+        paymentStatus: 'Paid',
+        paymentVerifiedAt: '2026-12-01T09:00:00Z',
+      },
+      ord_unverified: {
+        orderNumber: 'PRA-202',
+        status: 'Payment Pending',
+        paymentStatus: 'Pending Payment',
+        paymentVerifiedAt: null,
+      },
+      ord_active_paid: {
+        orderNumber: 'PRA-203',
+        status: 'In Progress',
+        paymentStatus: 'Paid',
+        paymentVerifiedAt: '2026-12-01T10:00:00Z',
+      },
+    });
+    privateStore.ord_completed = { paymentReference: 'INV-201' };
+
+    const { server, baseUrl } = await startTestServer(adapter, tokens);
+    activeServers.push(server);
+
+    const clientDelete = await fetch(`${baseUrl}/api/orders/ord_completed/delete`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token' },
+    });
+    expect(clientDelete.status).toBe(403);
+    expect(briefsStore.ord_completed).toBeDefined();
+
+    const activePaidDelete = await fetch(`${baseUrl}/api/orders/ord_active_paid/delete`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-token' },
+    });
+    expect(activePaidDelete.status).toBe(409);
+    expect(briefsStore.ord_active_paid).toBeDefined();
+
+    const completedDelete = await fetch(`${baseUrl}/api/orders/ord_completed`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer admin-token' },
+    });
+    expect(completedDelete.status).toBe(200);
+    const completedJson = (await completedDelete.json()) as {
+      success: boolean;
+      reason: string;
+      deletedFilesCount: number;
+    };
+    expect(completedJson.success).toBe(true);
+    expect(completedJson.reason).toBe('completed');
+    expect(completedJson.deletedFilesCount).toBe(2);
+    expect(briefsStore.ord_completed).toBeUndefined();
+    expect(privateStore.ord_completed).toBeUndefined();
+
+    const unverifiedDelete = await fetch(`${baseUrl}/api/orders/ord_unverified/delete`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-token' },
+    });
+    expect(unverifiedDelete.status).toBe(200);
+    const unverifiedJson = (await unverifiedDelete.json()) as {
+      success: boolean;
+      reason: string;
+    };
+    expect(unverifiedJson.success).toBe(true);
+    expect(unverifiedJson.reason).toBe('payment_unverified');
+    expect(briefsStore.ord_unverified).toBeUndefined();
+  });
 });
+

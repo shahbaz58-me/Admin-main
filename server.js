@@ -111,6 +111,70 @@ function isValidEmail(email) {
   if (!clean || clean.length > 128) return false;
   return isLowercaseEmailId(clean);
 }
+function isValidReferenceStoragePath(storagePath, options = {}) {
+  if (!storagePath || typeof storagePath !== "string") return false;
+  const trimmed = storagePath.trim().replace(/^\/+/, "");
+  if (!trimmed || trimmed.length > 512) return false;
+  if (trimmed.includes("..") || trimmed.includes("\\") || /[?#\x00-\x1f\x7f]/.test(trimmed)) {
+    return false;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return false;
+  }
+  const segments = trimmed.split("/");
+  const allowSingle = options.allowSingleSegment !== false;
+  if (!allowSingle && segments.length < 2) {
+    return false;
+  }
+  return segments.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+}
+function extractSupabaseStorageLocation(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  const supabaseProtoMatch = trimmed.match(/^supabase:\/\/([a-z0-9][a-z0-9._-]{1,62})\/(.+)$/i);
+  if (supabaseProtoMatch) {
+    const bucket2 = supabaseProtoMatch[1];
+    let storagePath2 = supabaseProtoMatch[2].split(/[?#]/)[0];
+    try {
+      storagePath2 = decodeURIComponent(storagePath2);
+    } catch {
+    }
+    if (isValidReferenceStoragePath(storagePath2)) {
+      return { bucket: bucket2, storagePath: storagePath2.replace(/^\/+/, "") };
+    }
+    return null;
+  }
+  let pathname = "";
+  if (trimmed.startsWith("/storage/v1/")) {
+    pathname = trimmed.split(/[?#]/)[0];
+  } else {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+      const host = parsed.hostname.toLowerCase();
+      if (!host.endsWith(".supabase.co") && !host.endsWith(".supabase.in")) {
+        return null;
+      }
+      pathname = parsed.pathname;
+    } catch {
+      return null;
+    }
+  }
+  const match = pathname.match(
+    /^\/storage\/v1\/(?:object|render\/image)\/(?:public|authenticated|sign)\/([a-z0-9][a-z0-9._-]{1,62})\/(.+)$/i
+  );
+  if (!match) return null;
+  const bucket = match[1];
+  let storagePath = match[2];
+  try {
+    storagePath = decodeURIComponent(storagePath);
+  } catch {
+  }
+  storagePath = storagePath.replace(/^\/+/, "");
+  if (!isValidReferenceStoragePath(storagePath)) return null;
+  return { bucket, storagePath };
+}
 function validatePaymentRequestInput(input) {
   const statusStr = String(input.orderStatus || "").trim();
   const paymentStr = String(input.paymentStatus || "").trim().toLowerCase();
@@ -173,6 +237,9 @@ function validatePaymentVerification(order) {
   }
   return { valid: true };
 }
+function isPaymentCleared(paymentStatus) {
+  return paymentStatus === "Paid" || paymentStatus === "Waived";
+}
 function appendActivityEvent(existingHistory, entry) {
   const list = Array.isArray(existingHistory) ? [...existingHistory] : [];
   if (entry.eventKey && list.some((e) => e.eventKey === entry.eventKey)) {
@@ -233,6 +300,24 @@ function validateReviewNote(note) {
     return { valid: false, error: "Review update must be 2,000 characters or fewer." };
   }
   return { valid: true, value: clean };
+}
+function canDeleteBriefOrder(order) {
+  if (!order) {
+    return { allowed: false, reason: "Brief not found." };
+  }
+  const normalizedStatus = normalizeOrderStatus(order.status);
+  if (normalizedStatus === "Completed") {
+    return { allowed: true, reason: "completed" };
+  }
+  const normalizedPayment = normalizePaymentStatus(order.paymentStatus);
+  const hasVerifiedTimestamp = typeof order.paymentVerifiedAt === "string" && Boolean(order.paymentVerifiedAt.trim());
+  if (!isPaymentCleared(normalizedPayment) && !hasVerifiedTimestamp) {
+    return { allowed: true, reason: "payment_unverified" };
+  }
+  return {
+    allowed: false,
+    reason: "Only Completed tasks or briefs with unverified payment can be deleted."
+  };
 }
 
 // src/lib/syncMappers.ts
@@ -507,6 +592,375 @@ var supabase = SUPABASE_PROJECT_URL && SUPABASE_ANON_KEY ? createClient(SUPABASE
 var STORAGE_BUCKET_DELIVERABLES = "deliverables";
 var MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 var DEFAULT_LONG_SIGNED_URL_SECONDS = 60 * 60 * 24 * 7;
+
+// src/lib/completedOrderRetention.ts
+var COMPLETED_ORDER_RETENTION_DAYS = 10;
+var COMPLETED_ORDER_RETENTION_MS = COMPLETED_ORDER_RETENTION_DAYS * 24 * 60 * 60 * 1e3;
+var ORDER_STORAGE_BUCKETS = [
+  "deliverables",
+  "brief-references",
+  "payment-proofs",
+  "order-files"
+];
+var BRIEF_DATA_REFERENCE_ARRAY_KEYS = [
+  "referenceFiles",
+  "files",
+  "attachments",
+  "reference_files",
+  "referenceArtwork",
+  "reference_artwork",
+  "artworkFiles",
+  "artwork_files",
+  "uploadedFiles",
+  "uploaded_files"
+];
+var BRIEF_DATA_EMPTY_ARRAY_ON_PURGE_KEYS = [
+  ...BRIEF_DATA_REFERENCE_ARRAY_KEYS,
+  "deliverables",
+  "deliverableSummaries",
+  "finalPrintReadyUrls"
+];
+function readFirstString(record, keys) {
+  for (const key of keys) {
+    const val = record[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return "";
+}
+function collectOrderStorageLocations(params) {
+  const seen = /* @__PURE__ */ new Set();
+  const objects = [];
+  const pushTarget = (bucket, rawPath) => {
+    const cleanBucket = bucket.trim();
+    const cleanPath = rawPath.trim().replace(/^\/+/, "");
+    if (!cleanBucket || !cleanPath) return;
+    if (!isValidReferenceStoragePath(cleanPath, { allowSingleSegment: true })) return;
+    for (const knownBucket of ORDER_STORAGE_BUCKETS) {
+      if (cleanPath.startsWith(`${knownBucket}/`)) {
+        const stripped = cleanPath.slice(knownBucket.length + 1);
+        if (stripped) {
+          const strippedKey = `${knownBucket}::${stripped}`;
+          if (!seen.has(strippedKey)) {
+            seen.add(strippedKey);
+            objects.push({ bucket: knownBucket, storagePath: stripped });
+          }
+        }
+      }
+    }
+    const key = `${cleanBucket}::${cleanPath}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    objects.push({ bucket: cleanBucket, storagePath: cleanPath });
+  };
+  const inspectEntry = (entry, fallbackBuckets) => {
+    if (typeof entry === "string" && entry.trim()) {
+      const raw = entry.trim();
+      const extracted = extractSupabaseStorageLocation(raw);
+      if (extracted) {
+        pushTarget(extracted.bucket, extracted.storagePath);
+        return;
+      }
+      if (isValidReferenceStoragePath(raw, { allowSingleSegment: false })) {
+        for (const bucket of fallbackBuckets) {
+          pushTarget(bucket, raw);
+        }
+      }
+      return;
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return;
+    }
+    const rec = entry;
+    const explicitBucket = readFirstString(rec, [
+      "bucket",
+      "storageBucket",
+      "storage_bucket",
+      "bucketName",
+      "bucket_name",
+      "bucketId",
+      "bucket_id"
+    ]);
+    const rawStoragePath = readFirstString(rec, [
+      "storagePath",
+      "storage_path",
+      "path",
+      "filePath",
+      "file_path",
+      "objectPath",
+      "object_path",
+      "storageKey",
+      "storage_key",
+      "key"
+    ]);
+    const rawUrl = readFirstString(rec, [
+      "url",
+      "downloadUrl",
+      "download_url",
+      "fileUrl",
+      "file_url",
+      "signedUrl",
+      "signed_url",
+      "publicUrl",
+      "public_url"
+    ]);
+    if (rawStoragePath) {
+      const targetBuckets = explicitBucket ? [explicitBucket] : fallbackBuckets;
+      for (const bucket of targetBuckets) {
+        pushTarget(bucket, rawStoragePath);
+      }
+    }
+    if (rawUrl) {
+      const extracted = extractSupabaseStorageLocation(rawUrl);
+      if (extracted) {
+        pushTarget(extracted.bucket, extracted.storagePath);
+      } else if (isValidReferenceStoragePath(rawUrl, { allowSingleSegment: false })) {
+        const targetBuckets = explicitBucket ? [explicitBucket] : fallbackBuckets;
+        for (const bucket of targetBuckets) {
+          pushTarget(bucket, rawUrl);
+        }
+      }
+    }
+  };
+  const briefData = params.briefData && typeof params.briefData === "object" && !Array.isArray(params.briefData) ? params.briefData : {};
+  for (const arrayKey of BRIEF_DATA_REFERENCE_ARRAY_KEYS) {
+    const items = briefData[arrayKey];
+    if (Array.isArray(items)) {
+      for (const item of items) {
+        inspectEntry(item, ["brief-references", "order-files"]);
+      }
+    }
+  }
+  if (Array.isArray(briefData.deliverables)) {
+    for (const deliv of briefData.deliverables) {
+      inspectEntry(deliv, ["deliverables"]);
+    }
+  }
+  if (Array.isArray(briefData.finalPrintReadyUrls)) {
+    for (const url of briefData.finalPrintReadyUrls) {
+      inspectEntry(url, ["deliverables"]);
+    }
+  }
+  const singlePathCandidates = [
+    [readFirstString(briefData, ["watermarkedProofStoragePath", "watermarked_proof_storage_path"]), ["deliverables"]],
+    [readFirstString(briefData, ["watermarkedProofUrl", "watermarked_proof_url"]), ["deliverables"]],
+    [readFirstString(briefData, ["proofUrl", "proof_url"]), ["deliverables"]],
+    [readFirstString(briefData, ["finalFilesUrl", "final_files_url"]), ["deliverables"]]
+  ];
+  for (const [val, buckets] of singlePathCandidates) {
+    if (val) {
+      inspectEntry(val, buckets);
+    }
+  }
+  if (Array.isArray(params.deliverables)) {
+    for (const row of params.deliverables) {
+      inspectEntry(row, ["deliverables"]);
+    }
+  }
+  if (Array.isArray(params.paymentProofs)) {
+    for (const row of params.paymentProofs) {
+      inspectEntry(row, ["payment-proofs"]);
+    }
+  }
+  if (Array.isArray(params.messages)) {
+    for (const msg of params.messages) {
+      if (Array.isArray(msg.attachments)) {
+        for (const att of msg.attachments) {
+          inspectEntry(att, ["brief-references", "order-files", "deliverables"]);
+        }
+      }
+    }
+  }
+  const cleanOrderId = params.orderId.trim();
+  const folderPrefixes = cleanOrderId ? [
+    `briefs/${cleanOrderId}/deliverables`,
+    `briefs/${cleanOrderId}/proofs`,
+    `briefs/${cleanOrderId}/references`,
+    `briefs/${cleanOrderId}/attachments`,
+    `briefs/${cleanOrderId}`,
+    cleanOrderId
+  ] : [];
+  return { objects, folderPrefixes };
+}
+
+// src/lib/briefDeletion.ts
+var MISSING_RELATION_CODES = /* @__PURE__ */ new Set(["42P01", "PGRST205"]);
+var RLS_PERMISSION_CODES = /* @__PURE__ */ new Set(["42501", "PGRST301"]);
+function getErrorCode(err) {
+  if (!err || typeof err !== "object") return "";
+  const code = err.code;
+  return typeof code === "string" ? code.trim() : "";
+}
+function getErrorMessage(err) {
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === "object") {
+    const msg = err.message;
+    if (typeof msg === "string") return msg;
+  }
+  return String(err || "");
+}
+function isMissingRelationError(err) {
+  const code = getErrorCode(err);
+  if (MISSING_RELATION_CODES.has(code)) return true;
+  const msg = getErrorMessage(err).toLowerCase();
+  return msg.includes("does not exist") || msg.includes("could not find the table");
+}
+function isMissingStorageResourceError(err) {
+  const statusCode = String(err?.statusCode ?? err?.status ?? "");
+  const msg = getErrorMessage(err).toLowerCase();
+  return statusCode === "404" || msg.includes("bucket not found") || msg.includes("object not found") || msg.includes("not found");
+}
+function isRlsDeniedError(err) {
+  const code = getErrorCode(err);
+  if (RLS_PERMISSION_CODES.has(code)) return true;
+  const msg = getErrorMessage(err).toLowerCase();
+  return msg.includes("permission denied") || msg.includes("row-level security");
+}
+async function listPathsUnderPrefix(client, bucket, prefix, depth = 0) {
+  if (depth > 3 || !prefix) return [];
+  const { data, error } = await client.storage.from(bucket).list(prefix, {
+    limit: 1e3,
+    sortBy: { column: "name", order: "asc" }
+  });
+  if (error) {
+    if (isMissingStorageResourceError(error) || isRlsDeniedError(error)) {
+      return [];
+    }
+    return [];
+  }
+  const collected = [];
+  for (const item of data || []) {
+    if (!item?.name || item.name === ".emptyFolderPlaceholder") continue;
+    const fullPath = `${prefix}/${item.name}`.replace(/\/+/g, "/");
+    if (item.id === null) {
+      const nested = await listPathsUnderPrefix(client, bucket, fullPath, depth + 1);
+      collected.push(...nested);
+    } else {
+      collected.push(fullPath);
+    }
+  }
+  return collected;
+}
+async function deleteBriefAndStorageCompletely(client, orderId) {
+  const cleanOrderId = orderId.trim();
+  if (!cleanOrderId) {
+    throw Object.assign(new Error("Invalid brief ID."), { status: 400 });
+  }
+  const { data: briefRow, error: briefError } = await client.from("briefs").select("id, status, payment_status, payment_verified_at, brief_data").eq("id", cleanOrderId).maybeSingle();
+  if (briefError) {
+    throw briefError;
+  }
+  if (!briefRow) {
+    throw Object.assign(new Error(`Order ${cleanOrderId} not found.`), {
+      code: "BRIEF_NOT_FOUND",
+      status: 404
+    });
+  }
+  const briefData = briefRow.brief_data && typeof briefRow.brief_data === "object" && !Array.isArray(briefRow.brief_data) ? briefRow.brief_data : {};
+  const eligibility = canDeleteBriefOrder({
+    status: briefRow.status,
+    paymentStatus: typeof briefRow.payment_status === "string" && briefRow.payment_status ? briefRow.payment_status : briefData.paymentStatus,
+    paymentVerifiedAt: briefRow.payment_verified_at ?? (typeof briefData.paymentVerifiedAt === "string" ? briefData.paymentVerifiedAt : null)
+  });
+  if (eligibility.allowed === false) {
+    throw Object.assign(new Error(eligibility.reason), {
+      code: "BRIEF_DELETE_NOT_ELIGIBLE",
+      status: 409
+    });
+  }
+  const [delivRes, proofsRes, msgsRes] = await Promise.all([
+    client.from("deliverables").select("storage_path, name").eq("brief_id", cleanOrderId),
+    client.from("payment_proofs").select("storage_path").eq("brief_id", cleanOrderId),
+    client.from("messages").select("attachments").eq("brief_id", cleanOrderId)
+  ]);
+  if (delivRes.error && !isMissingRelationError(delivRes.error)) {
+    throw delivRes.error;
+  }
+  if (proofsRes.error && !isMissingRelationError(proofsRes.error)) {
+    throw proofsRes.error;
+  }
+  if (msgsRes.error && !isMissingRelationError(msgsRes.error)) {
+    throw msgsRes.error;
+  }
+  const locations = collectOrderStorageLocations({
+    orderId: cleanOrderId,
+    briefData,
+    deliverables: delivRes.data ?? [],
+    paymentProofs: proofsRes.data ?? [],
+    messages: msgsRes.data ?? []
+  });
+  const pathsByBucket = /* @__PURE__ */ new Map();
+  for (const obj of locations.objects) {
+    if (!pathsByBucket.has(obj.bucket)) {
+      pathsByBucket.set(obj.bucket, /* @__PURE__ */ new Set());
+    }
+    pathsByBucket.get(obj.bucket).add(obj.storagePath);
+  }
+  for (const bucket of ORDER_STORAGE_BUCKETS) {
+    for (const prefix of locations.folderPrefixes) {
+      const listed = await listPathsUnderPrefix(client, bucket, prefix);
+      if (listed.length > 0) {
+        if (!pathsByBucket.has(bucket)) {
+          pathsByBucket.set(bucket, /* @__PURE__ */ new Set());
+        }
+        const bucketSet = pathsByBucket.get(bucket);
+        for (const p of listed) {
+          bucketSet.add(p);
+        }
+      }
+    }
+  }
+  let deletedFilesCount = 0;
+  for (const [bucket, pathSet] of pathsByBucket.entries()) {
+    const allPaths = Array.from(pathSet).filter(Boolean);
+    for (let i = 0; i < allPaths.length; i += 100) {
+      const chunk = allPaths.slice(i, i + 100);
+      const { data: removed, error: removeErr } = await client.storage.from(bucket).remove(chunk);
+      if (removeErr) {
+        if (isMissingStorageResourceError(removeErr)) {
+          continue;
+        }
+        throw removeErr;
+      }
+      deletedFilesCount += Array.isArray(removed) ? removed.length : chunk.length;
+    }
+  }
+  const strictChildTables = [
+    "notifications",
+    "messages",
+    "brief_admin_private"
+  ];
+  for (const table of strictChildTables) {
+    const { error } = await client.from(table).delete().eq("brief_id", cleanOrderId);
+    if (error && !isMissingRelationError(error)) {
+      throw error;
+    }
+  }
+  const cascadeChildTables = [
+    "deliverables",
+    "payment_proofs",
+    "order_events"
+  ];
+  for (const table of cascadeChildTables) {
+    const { error } = await client.from(table).delete().eq("brief_id", cleanOrderId);
+    if (error && !isMissingRelationError(error) && !isRlsDeniedError(error)) {
+      throw error;
+    }
+  }
+  const { data: deletedBriefs, error: deleteBriefError } = await client.from("briefs").delete().eq("id", cleanOrderId).select("id");
+  if (deleteBriefError) {
+    throw deleteBriefError;
+  }
+  if (!deletedBriefs || deletedBriefs.length === 0) {
+    throw new Error("Brief could not be deleted from database.");
+  }
+  return {
+    orderId: cleanOrderId,
+    reason: eligibility.reason,
+    deletedFilesCount
+  };
+}
 
 // src/lib/allowedOrigins.ts
 var DEFAULT_PRODUCTION_ORIGINS = [
@@ -817,6 +1271,10 @@ function createDefaultSupabaseDataAdapter(bearerToken) {
         throw error || new Error("Could not mint signed download URL.");
       }
       return data.signedUrl;
+    },
+    async deleteBriefCompletely(orderId) {
+      const result = await deleteBriefAndStorageCompletely(client, orderId);
+      return { deletedFilesCount: result.deletedFilesCount };
     }
   };
 }
@@ -1079,7 +1537,7 @@ function createApiApp(deps = {}) {
       res.setHeader("Access-Control-Allow-Origin", originHeader);
       res.setHeader("Vary", "Origin");
       res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
     }
     if (req.method === "OPTIONS") {
       res.status(204).end();
@@ -1088,7 +1546,7 @@ function createApiApp(deps = {}) {
     const clientIp = String(req.headers["cf-connecting-ip"] || "").trim().slice(0, 64) || String(req.headers["x-forwarded-for"] || "").split(",")[0]?.trim().slice(0, 64) || req.ip || "unknown";
     const bucketKey = `${clientIp}:${req.method}:${req.path.split("/").slice(0, 4).join("/")}`;
     const now = Date.now();
-    const maxRequests = req.method === "POST" ? 60 : 120;
+    const maxRequests = req.method === "POST" || req.method === "DELETE" ? 60 : 120;
     const entry = apiRateBuckets.get(bucketKey);
     if (apiRateBuckets.size > 2e3) {
       for (const [key, val] of apiRateBuckets.entries()) {
@@ -1444,6 +1902,70 @@ function createApiApp(deps = {}) {
       });
     }
   });
+  const handleCompleteBriefDelete = async (req, res) => {
+    const adminCtx = await verifyBearerAdminToken(req, res, deps);
+    if (!adminCtx) return;
+    const { orderId } = req.params;
+    if (!isValidOrderIdParam(orderId)) {
+      res.status(400).json({ success: false, error: "Invalid orderId." });
+      return;
+    }
+    try {
+      const brief = await adminCtx.adapter.getBriefById(orderId);
+      if (!brief) {
+        res.status(404).json({ success: false, error: `Order ${orderId} not found.` });
+        return;
+      }
+      const eligibility = canDeleteBriefOrder({
+        status: brief.status,
+        paymentStatus: brief.paymentStatus,
+        paymentVerifiedAt: brief.paymentVerifiedAt
+      });
+      if (eligibility.allowed === false) {
+        res.status(409).json({ success: false, error: eligibility.reason });
+        return;
+      }
+      if (!adminCtx.adapter.deleteBriefCompletely) {
+        res.status(503).json({
+          success: false,
+          code: "SERVER_IAM_NOT_CONFIGURED",
+          error: "Server runtime lacks Supabase permissions to completely delete briefs."
+        });
+        return;
+      }
+      const result = await adminCtx.adapter.deleteBriefCompletely(orderId);
+      res.status(200).json({
+        success: true,
+        orderId,
+        reason: eligibility.reason,
+        deletedFilesCount: result.deletedFilesCount
+      });
+    } catch (err) {
+      if (isIamOrCredentialsError(err)) {
+        res.status(503).json({
+          success: false,
+          code: "SERVER_IAM_NOT_CONFIGURED",
+          error: "Server runtime lacks Supabase service permissions to delete briefs completely."
+        });
+        return;
+      }
+      const errStatus = err?.status;
+      if (errStatus === 404 || errStatus === 409) {
+        res.status(errStatus).json({
+          success: false,
+          error: err instanceof Error ? err.message : "Cannot delete this brief."
+        });
+        return;
+      }
+      console.error("Brief delete error:", err instanceof Error ? err.message : "unknown");
+      res.status(500).json({
+        success: false,
+        error: "Failed to delete brief and associated backend data."
+      });
+    }
+  };
+  app.delete(["/api/orders/:orderId", "/api/briefs/:orderId"], handleCompleteBriefDelete);
+  app.post(["/api/orders/:orderId/delete", "/api/briefs/:orderId/delete"], handleCompleteBriefDelete);
   app.post(["/api/orders/:orderId/deliver", "/api/briefs/:orderId/deliver"], async (_req, res) => {
     res.status(410).json({
       success: false,
