@@ -346,6 +346,8 @@ export async function fetchAdminAuthChallenge(
   };
   const proxyHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
+    apikey: anonKey,
+    Authorization: `Bearer ${anonKey}`,
   };
 
   const requestChallenge = async (
@@ -374,7 +376,7 @@ export async function fetchAdminAuthChallenge(
       : typeof window !== 'undefined';
 
   if (canFallbackProxy) {
-    const proxy = await requestChallenge('/api/auth/admin-login', proxyHeaders);
+    const proxy = await requestChallenge('/_supabase/functions/v1/admin-login', proxyHeaders);
     if (proxy.kind === 'ok') {
       return proxy.challenge;
     }
@@ -415,6 +417,8 @@ export async function loginAdminWithCredentials(
   };
   const proxyHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
+    apikey: anonKey,
+    Authorization: `Bearer ${anonKey}`,
   };
 
   const executeAttempt = async (
@@ -501,7 +505,7 @@ export async function loginAdminWithCredentials(
   }
 
   if (canFallbackProxy) {
-    const proxyAttempt = await executeAttempt('/api/auth/admin-login', proxyHeaders);
+    const proxyAttempt = await executeAttempt('/_supabase/functions/v1/admin-login', proxyHeaders);
     if (proxyAttempt.kind === 'ok') {
       return proxyAttempt.result;
     }
