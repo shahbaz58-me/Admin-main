@@ -1,8 +1,23 @@
 import { describe, it, expect } from 'vitest';
-import { isClientNotification, filterClientNotifications } from '../notificationFilter';
+import {
+  isClientNotification,
+  filterClientNotifications,
+  normalizeNotificationType,
+} from '../notificationFilter';
 import type { NotificationItem } from '../../types';
 
 describe('Admin Notification Filter (Zero Self-Activity)', () => {
+  it('normalizes Supabase event names into Admin Panel notification types', () => {
+    expect(normalizeNotificationType('brief_submitted')).toBe('new_brief');
+    expect(normalizeNotificationType('message')).toBe('new_message');
+    expect(normalizeNotificationType('revision_request')).toBe('revision_requested');
+    expect(normalizeNotificationType('revision_requested')).toBe('revision_requested');
+    expect(normalizeNotificationType('delivery_accepted')).toBe('order_completed');
+    expect(normalizeNotificationType('payment_made')).toBe('payment_made');
+    expect(normalizeNotificationType('status_changed')).toBe('status_change');
+    expect(normalizeNotificationType('delivery_uploaded')).toBe('status_change');
+  });
+
   it('excludes admin brief reviews', () => {
     expect(
       isClientNotification({
