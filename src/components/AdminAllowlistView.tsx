@@ -77,7 +77,7 @@ export const AdminAllowlistView: React.FC = () => {
         if (!uid) return;
         const linkedProfile = profileById.get(uid);
         const resolvedRole: AdminUser['role'] =
-          row.role === 'superadmin' || row.role === 'designer' ? row.role : 'admin';
+          row.role === 'superadmin' ? 'superadmin' : 'admin';
         const rowEmail = typeof row.email === 'string' && row.email.trim() ? row.email.trim() : '';
         const resolvedEmail = linkedProfile?.email || rowEmail || row.username || uid;
 

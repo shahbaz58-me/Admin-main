@@ -95,22 +95,75 @@ export interface AdminLoginResult {
   admin: {
     id: string;
     username: string;
-    role: 'superadmin' | 'admin' | 'designer';
+    role: 'superadmin' | 'admin';
   };
 }
 
-export function getTurnstileSiteKey(): string {
-  try {
-    return ((import.meta.env.VITE_TURNSTILE_SITE_KEY as string | undefined) || '').trim();
-  } catch {
-    return '';
+export type AdminAuthChallenge =
+  | {
+      mode: 'turnstile';
+      siteKey?: string;
+    }
+  | {
+      mode: 'pow';
+      challenge: PowChallenge;
+    };
+
+export function isExplicitUnauthorizedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as {
+    status?: unknown;
+    code?: unknown;
+    message?: unknown;
+    error?: unknown;
+  };
+  const status = typeof record.status === 'number' ? record.status : undefined;
+  if (status === 401 || status === 403) {
+    return true;
   }
+  if (status !== undefined && status >= 500) {
+    return false;
+  }
+
+  const code = typeof record.code === 'string' ? record.code.trim().toUpperCase() : '';
+  if (
+    code === '42501' ||
+    code === 'PGRST301' ||
+    code === 'PGRST302' ||
+    code === 'PGRST303' ||
+    code === 'SESSION_NOT_FOUND' ||
+    code === 'USER_NOT_FOUND' ||
+    code === 'USER_BANNED' ||
+    code === 'BAD_JWT'
+  ) {
+    return true;
+  }
+
+  const msg =
+    typeof record.message === 'string'
+      ? record.message
+      : typeof record.error === 'string'
+        ? record.error
+        : '';
+  if (!msg) return false;
+
+  if (
+    /failed to fetch|networkerror|network request failed|load failed|timed out|timeout|econnreset|econnrefused|fetcherror/i.test(
+      msg
+    )
+  ) {
+    return false;
+  }
+
+  return /invalid jwt|jwt expired|session from session_id claim in jwt does not exist|session_not_found|permission denied|insufficient_privilege|not authenticated|unauthorized|forbidden|user from sub claim in jwt does not exist|user is banned/i.test(
+    msg
+  );
 }
 
 export function normalizeAdminRole(
   rawRole: unknown
-): 'superadmin' | 'admin' | 'designer' | null {
-  if (rawRole === 'superadmin' || rawRole === 'admin' || rawRole === 'designer') {
+): 'superadmin' | 'admin' | null {
+  if (rawRole === 'superadmin' || rawRole === 'admin') {
     return rawRole;
   }
   return null;
@@ -178,15 +231,18 @@ export function mapAuthHttpError(status: number, bodyError?: unknown): string {
   return GENERIC_SERVICE_ERROR;
 }
 
-export interface LoginAdminOptions {
-  username: string;
-  password: string;
-  captchaToken?: string;
+export interface FetchChallengeOptions {
   supabaseUrl?: string;
   anonKey?: string;
   fetchImpl?: typeof fetch;
   secureTransportOverride?: boolean;
   allowSameOriginProxyFallback?: boolean;
+}
+
+export interface LoginAdminOptions extends FetchChallengeOptions {
+  username: string;
+  password: string;
+  captchaToken?: string;
 }
 
 async function postJsonSafe(
@@ -207,6 +263,124 @@ async function postJsonSafe(
     parsed = {};
   }
   return { ok: res.ok, status: res.status, parsed };
+}
+
+function shouldFallbackToProxy(status: number, parsed: Record<string, unknown>): boolean {
+  const msg = typeof parsed.error === 'string' ? parsed.error.toLowerCase() : '';
+  return (
+    status === 403 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    msg.includes('origin not allowed')
+  );
+}
+
+function parseChallengeResponse(
+  resp: { ok: boolean; status: number; parsed: Record<string, unknown> }
+): { kind: 'ok'; challenge: AdminAuthChallenge } | { kind: 'cors_or_network' } {
+  if (!resp.ok) {
+    if (shouldFallbackToProxy(resp.status, resp.parsed)) {
+      return { kind: 'cors_or_network' };
+    }
+    throw new Error(GENERIC_SERVICE_ERROR);
+  }
+
+  const data = resp.parsed as {
+    mode?: 'turnstile' | 'pow';
+    siteKey?: unknown;
+    challenge?: PowChallenge;
+  };
+
+  if (data.mode === 'turnstile') {
+    const siteKey =
+      typeof data.siteKey === 'string' && data.siteKey.trim()
+        ? data.siteKey.trim()
+        : undefined;
+    return {
+      kind: 'ok',
+      challenge: {
+        mode: 'turnstile',
+        ...(siteKey ? { siteKey } : {}),
+      },
+    };
+  }
+
+  if (data.mode === 'pow' && data.challenge) {
+    return {
+      kind: 'ok',
+      challenge: {
+        mode: 'pow',
+        challenge: data.challenge,
+      },
+    };
+  }
+
+  throw new Error(GENERIC_SERVICE_ERROR);
+}
+
+export async function fetchAdminAuthChallenge(
+  options: FetchChallengeOptions = {}
+): Promise<AdminAuthChallenge> {
+  const secureOk =
+    options.secureTransportOverride !== undefined
+      ? options.secureTransportOverride
+      : isSecureTransport();
+  if (!secureOk) {
+    throw new Error('Secure HTTPS connection is required for administrator login.');
+  }
+
+  const supabaseUrl = (options.supabaseUrl ?? SUPABASE_PROJECT_URL).replace(/\/+$/, '');
+  const anonKey = (options.anonKey ?? SUPABASE_ANON_KEY).trim();
+  const fetchFn = options.fetchImpl ?? fetch;
+
+  if (!supabaseUrl || !anonKey) {
+    throw new Error('Authentication service is not configured.');
+  }
+
+  const directEndpoint = `${supabaseUrl}/functions/v1/admin-login`;
+  const directHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    apikey: anonKey,
+    Authorization: `Bearer ${anonKey}`,
+  };
+  const proxyHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+
+  const requestChallenge = async (
+    targetEndpoint: string,
+    targetHeaders: Record<string, string>
+  ) => {
+    let challengeResp: { ok: boolean; status: number; parsed: Record<string, unknown> };
+    try {
+      challengeResp = await postJsonSafe(fetchFn, targetEndpoint, targetHeaders, {
+        action: 'challenge',
+      });
+    } catch {
+      return { kind: 'cors_or_network' } as const;
+    }
+    return parseChallengeResponse(challengeResp);
+  };
+
+  const direct = await requestChallenge(directEndpoint, directHeaders);
+  if (direct.kind === 'ok') {
+    return direct.challenge;
+  }
+
+  const canFallbackProxy =
+    options.allowSameOriginProxyFallback !== undefined
+      ? options.allowSameOriginProxyFallback
+      : typeof window !== 'undefined';
+
+  if (canFallbackProxy) {
+    const proxy = await requestChallenge('/api/auth/admin-login', proxyHeaders);
+    if (proxy.kind === 'ok') {
+      return proxy.challenge;
+    }
+  }
+
+  throw new Error(GENERIC_SERVICE_ERROR);
 }
 
 export async function loginAdminWithCredentials(
@@ -268,35 +442,17 @@ export async function loginAdminWithCredentials(
         return { kind: 'cors_or_network' };
       }
 
-      if (!challengeResp.ok) {
-        const msg = typeof challengeResp.parsed.error === 'string' ? challengeResp.parsed.error : '';
-        if (
-          challengeResp.status === 403 ||
-          challengeResp.status === 502 ||
-          challengeResp.status === 503 ||
-          challengeResp.status === 504 ||
-          msg.toLowerCase().includes('origin not allowed')
-        ) {
-          return { kind: 'cors_or_network' };
-        }
-        throw new Error(GENERIC_SERVICE_ERROR);
+      const challengeOutcome = parseChallengeResponse(challengeResp);
+      if (challengeOutcome.kind === 'cors_or_network') {
+        return { kind: 'cors_or_network' };
       }
 
-      const challengeData = challengeResp.parsed as {
-        mode?: 'turnstile' | 'pow';
-        challenge?: PowChallenge;
-      };
-
-      if (challengeData.mode === 'turnstile') {
+      if (challengeOutcome.challenge.mode === 'turnstile') {
         throw new Error('Please complete the security verification check before signing in.');
       }
 
-      if (challengeData.mode !== 'pow' || !challengeData.challenge) {
-        throw new Error(GENERIC_SERVICE_ERROR);
-      }
-
-      payload.powChallenge = challengeData.challenge;
-      payload.powNonce = await solvePowChallenge(challengeData.challenge);
+      payload.powChallenge = challengeOutcome.challenge.challenge;
+      payload.powNonce = await solvePowChallenge(challengeOutcome.challenge.challenge);
     }
 
     let loginResp: { ok: boolean; status: number; parsed: Record<string, unknown> };

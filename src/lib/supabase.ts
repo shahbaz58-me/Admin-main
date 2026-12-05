@@ -15,12 +15,12 @@ export function isSecureTransport(): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
 }
 
-const sessionStorageAdapter =
-  typeof window !== 'undefined' && typeof window.sessionStorage !== 'undefined'
+const localStorageAdapter =
+  typeof window !== 'undefined' && typeof window.localStorage !== 'undefined'
     ? {
-        getItem: (key: string) => window.sessionStorage.getItem(key),
-        setItem: (key: string, value: string) => window.sessionStorage.setItem(key, value),
-        removeItem: (key: string) => window.sessionStorage.removeItem(key),
+        getItem: (key: string) => window.localStorage.getItem(key),
+        setItem: (key: string, value: string) => window.localStorage.setItem(key, value),
+        removeItem: (key: string) => window.localStorage.removeItem(key),
       }
     : undefined;
 
@@ -31,7 +31,7 @@ export const supabase =
           autoRefreshToken: true,
           persistSession: true,
           detectSessionInUrl: false,
-          ...(sessionStorageAdapter ? { storage: sessionStorageAdapter } : {}),
+          ...(localStorageAdapter ? { storage: localStorageAdapter } : {}),
         },
       })
     : null;

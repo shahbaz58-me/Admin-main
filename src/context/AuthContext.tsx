@@ -3,7 +3,9 @@ import type { User } from '@supabase/supabase-js';
 import { isSecureTransport, supabase } from '../lib/supabase';
 import {
   GENERIC_LOGIN_ERROR,
+  GENERIC_SERVICE_ERROR,
   UNAUTHORIZED_ACCESS_ERROR,
+  isExplicitUnauthorizedError,
   isVerifiedAdminSessionClaims,
   loginAdminWithCredentials,
   normalizeAdminRole,
@@ -29,7 +31,7 @@ interface AuthContextType {
   user: AuthUserSummary | null;
   loading: boolean;
   isAdmin: boolean;
-  adminRole: 'superadmin' | 'admin' | 'designer' | null;
+  adminRole: 'superadmin' | 'admin' | null;
   adminEmail: string | null;
   adminUsername: string | null;
   authError: string | null;
@@ -44,14 +46,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<AuthUserSummary | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [isAdmin, setIsAdmin] = useState<boolean>(false);
-  const [adminRole, setAdminRole] = useState<'superadmin' | 'admin' | 'designer' | null>(null);
+  const [adminRole, setAdminRole] = useState<'superadmin' | 'admin' | null>(null);
   const [adminUsername, setAdminUsername] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const mountedRef = useRef<boolean>(true);
   const isLoggingInRef = useRef<boolean>(false);
+  const userRef = useRef<AuthUserSummary | null>(null);
 
   const clearAuthState = useCallback((errorMessage: string | null = null) => {
     if (!mountedRef.current) return;
+    userRef.current = null;
     setUser(null);
     setIsAdmin(false);
     setAdminRole(null);
@@ -106,7 +110,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         } | null = Array.isArray(adminProfileRows)
           ? (adminProfileRows[0] ?? null)
           : (adminProfileRows ?? null);
-        let resolvedAdminError = Boolean(adminProfileErr);
+        let resolvedAdminError: unknown = adminProfileErr;
 
         const isMissingProfileRpc =
           adminProfileErr !== null &&
@@ -125,7 +129,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             .eq('user_id', sessionUser.id)
             .maybeSingle();
 
-          resolvedAdminError = Boolean(fallbackAdminErr);
+          resolvedAdminError = fallbackAdminErr;
           resolvedAdminRecord = fallbackAdminRow
             ? {
                 id: fallbackAdminRow.user_id,
@@ -137,34 +141,58 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             : null;
         }
 
+        const queryErrors = [profileErr, isAdminErr, resolvedAdminError].filter(Boolean);
+        if (queryErrors.length > 0) {
+          const hasExplicitUnauthorized = queryErrors.some((err) =>
+            isExplicitUnauthorizedError(err)
+          );
+          if (hasExplicitUnauthorized) {
+            await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+            clearAuthState(UNAUTHORIZED_ACCESS_ERROR);
+            return;
+          }
+
+          // Transient 5xx or network failure: preserve current session without signing out
+          if (options.silentRefresh) {
+            return;
+          }
+
+          if (isLoggingInRef.current) {
+            throw new Error(GENERIC_SERVICE_ERROR);
+          }
+
+          if (mountedRef.current) {
+            setAuthError(
+              'Unable to reach authentication service. Please check your connection and retry.'
+            );
+          }
+          return;
+        }
+
         const userMeta = sessionUser as User & {
           confirmed_at?: string | null;
           banned_until?: string | null;
         };
 
-        const authorized =
-          !profileErr &&
-          !isAdminErr &&
-          !resolvedAdminError &&
-          isVerifiedAdminSessionClaims({
-            uid: sessionUser.id,
-            email: sessionUser.email,
-            emailConfirmedAt: sessionUser.email_confirmed_at,
-            confirmedAt: userMeta.confirmed_at,
-            userRole: sessionUser.role,
-            bannedUntil: userMeta.banned_until,
-            profile,
-            adminRecord: resolvedAdminRecord
-              ? {
-                  id: resolvedAdminRecord.id,
-                  email: resolvedAdminRecord.email,
-                  role: resolvedAdminRecord.role,
-                  username: resolvedAdminRecord.username,
-                  is_active: resolvedAdminRecord.is_active !== false,
-                }
-              : null,
-            isAdminRpcResult: isAdminRpc === true,
-          });
+        const authorized = isVerifiedAdminSessionClaims({
+          uid: sessionUser.id,
+          email: sessionUser.email,
+          emailConfirmedAt: sessionUser.email_confirmed_at,
+          confirmedAt: userMeta.confirmed_at,
+          userRole: sessionUser.role,
+          bannedUntil: userMeta.banned_until,
+          profile,
+          adminRecord: resolvedAdminRecord
+            ? {
+                id: resolvedAdminRecord.id,
+                email: resolvedAdminRecord.email,
+                role: resolvedAdminRecord.role,
+                username: resolvedAdminRecord.username,
+                is_active: resolvedAdminRecord.is_active !== false,
+              }
+            : null,
+          isAdminRpcResult: isAdminRpc === true,
+        });
 
         if (!authorized || !profile || !resolvedAdminRecord) {
           await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
@@ -180,20 +208,39 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           profile.full_name?.trim() || resolvedUsername || sessionUser.email || 'Studio Admin';
         const resolvedRole = normalizeAdminRole(resolvedAdminRecord.role) || 'admin';
 
-        setUser({
+        const verifiedUser: AuthUserSummary = {
           uid: sessionUser.id,
           email: sessionUser.email || null,
           emailVerified: Boolean(sessionUser.email_confirmed_at || userMeta.confirmed_at),
           displayName: resolvedDisplay,
           username: resolvedUsername,
-        });
+        };
+        userRef.current = verifiedUser;
+        setUser(verifiedUser);
         setAdminUsername(resolvedUsername || null);
         setAdminRole(resolvedRole);
         setIsAdmin(true);
         setAuthError(null);
-      } catch {
-        await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
-        clearAuthState(UNAUTHORIZED_ACCESS_ERROR);
+      } catch (err: unknown) {
+        if (isExplicitUnauthorizedError(err)) {
+          await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+          clearAuthState(UNAUTHORIZED_ACCESS_ERROR);
+          return;
+        }
+
+        if (options.silentRefresh) {
+          return;
+        }
+
+        if (isLoggingInRef.current) {
+          throw err instanceof Error ? err : new Error(GENERIC_SERVICE_ERROR);
+        }
+
+        if (mountedRef.current) {
+          setAuthError(
+            'Unable to reach authentication service. Please check your connection and retry.'
+          );
+        }
       } finally {
         if (mountedRef.current) {
           setLoading(false);
@@ -233,8 +280,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (expiresAtMs > 0 && expiresAtMs <= Date.now()) {
           const { data: refreshed, error: refreshError } = await client.auth.refreshSession();
           if (refreshError || !refreshed.session?.user) {
-            await client.auth.signOut({ scope: 'local' }).catch(() => {});
-            clearAuthState('Your session has expired. Please sign in again.');
+            const isExplicitExpired =
+              !refreshError ||
+              isExplicitUnauthorizedError(refreshError) ||
+              /invalid.*grant|refresh_token_not_found|invalid refresh token/i.test(
+                refreshError.message || ''
+              );
+            if (isExplicitExpired) {
+              await client.auth.signOut({ scope: 'local' }).catch(() => {});
+              clearAuthState('Your session has expired. Please sign in again.');
+            } else if (mountedRef.current) {
+              setAuthError(
+                'Unable to reach authentication service. Please check your connection and retry.'
+              );
+              setLoading(false);
+            }
             return;
           }
           await verifyAdminSession(refreshed.session.user);
@@ -243,7 +303,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         await verifyAdminSession(session.user);
       } catch {
-        clearAuthState(null);
+        if (mountedRef.current) {
+          setLoading(false);
+        }
       }
     };
 
@@ -266,8 +328,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (event === 'SIGNED_IN') {
-        setLoading(true);
-        void verifyAdminSession(session.user);
+        if (userRef.current) {
+          void verifyAdminSession(session.user, { silentRefresh: true });
+        } else {
+          setLoading(true);
+          void verifyAdminSession(session.user);
+        }
       }
     });
 
@@ -278,13 +344,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (now - lastRevalidatedAt < 15_000) return;
       lastRevalidatedAt = now;
 
-      const {
-        data: { user: liveUser },
-        error: userErr,
-      } = await client.auth.getUser().catch(() => ({ data: { user: null }, error: new Error('fail') }));
+      let liveUser: User | null = null;
+      let userErr: unknown = null;
+      try {
+        const res = await client.auth.getUser();
+        liveUser = res.data.user;
+        userErr = res.error;
+      } catch (err: unknown) {
+        userErr = err;
+      }
 
       if (!mountedRef.current) return;
-      if (userErr || !liveUser) {
+
+      if (userErr) {
+        if (isExplicitUnauthorizedError(userErr)) {
+          await client.auth.signOut({ scope: 'local' }).catch(() => {});
+          clearAuthState(UNAUTHORIZED_ACCESS_ERROR);
+        }
+        return;
+      }
+
+      if (!liveUser) {
         const {
           data: { session },
         } = await client.auth.getSession().catch(() => ({ data: { session: null } }));

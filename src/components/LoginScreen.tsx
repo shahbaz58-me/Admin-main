@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Shield,
   Lock,
@@ -10,7 +10,7 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { GENERIC_LOGIN_ERROR, getTurnstileSiteKey } from '../lib/adminAuth';
+import { GENERIC_LOGIN_ERROR, fetchAdminAuthChallenge } from '../lib/adminAuth';
 
 declare global {
   interface Window {
@@ -40,13 +40,86 @@ export const LoginScreen: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [captchaToken, setCaptchaToken] = useState<string>('');
+  const [challengeMode, setChallengeMode] = useState<'loading' | 'turnstile' | 'pow' | 'error'>(
+    'loading'
+  );
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState<string>('');
 
-  const turnstileSiteKey = getTurnstileSiteKey();
+  const mountedRef = useRef(true);
   const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
   const turnstileWidgetIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!turnstileSiteKey || !turnstileContainerRef.current) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadChallenge = useCallback(async (): Promise<'turnstile' | 'pow' | 'error'> => {
+    if (mountedRef.current) {
+      setChallengeMode('loading');
+    }
+
+    try {
+      const challenge = await fetchAdminAuthChallenge();
+      if (!mountedRef.current) return 'error';
+
+      if (challenge.mode === 'turnstile') {
+        const resolvedSiteKey =
+          challenge.siteKey ||
+          ((import.meta.env?.VITE_TURNSTILE_SITE_KEY as string | undefined) || '').trim();
+        if (!resolvedSiteKey) {
+          setTurnstileSiteKey('');
+          setCaptchaToken('');
+          setChallengeMode('error');
+          setLocalError(
+            'Security verification is enabled on the server, but the Turnstile site key is not configured.'
+          );
+          return 'error';
+        }
+        setTurnstileSiteKey(resolvedSiteKey);
+        setChallengeMode('turnstile');
+        return 'turnstile';
+      }
+
+      setTurnstileSiteKey('');
+      setCaptchaToken('');
+      setChallengeMode('pow');
+      return 'pow';
+    } catch (err: unknown) {
+      if (!mountedRef.current) return 'error';
+      setTurnstileSiteKey('');
+      setCaptchaToken('');
+      setChallengeMode('error');
+      setLocalError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Unable to initialize security verification. Please try again.'
+      );
+      return 'error';
+    }
+  }, []);
+
+  useEffect(() => {
+    if (user && !isAdmin) return;
+    void loadChallenge();
+  }, [user, isAdmin, loadChallenge]);
+
+  useEffect(() => {
+    if (
+      authError &&
+      /security verification/i.test(authError) &&
+      challengeMode !== 'loading'
+    ) {
+      void loadChallenge();
+    }
+  }, [authError, challengeMode, loadChallenge]);
+
+  useEffect(() => {
+    if (challengeMode !== 'turnstile' || !turnstileSiteKey || !turnstileContainerRef.current) {
+      return;
+    }
 
     let cancelled = false;
     const renderWidget = () => {
@@ -70,10 +143,11 @@ export const LoginScreen: React.FC = () => {
       });
     };
 
+    let existingScript: HTMLScriptElement | null = null;
     if (window.turnstile) {
       renderWidget();
     } else {
-      const existingScript = document.querySelector<HTMLScriptElement>(
+      existingScript = document.querySelector<HTMLScriptElement>(
         'script[data-turnstile-api="true"]'
       );
       if (existingScript) {
@@ -91,16 +165,19 @@ export const LoginScreen: React.FC = () => {
 
     return () => {
       cancelled = true;
+      if (existingScript) {
+        existingScript.removeEventListener('load', renderWidget);
+      }
       if (turnstileWidgetIdRef.current && window.turnstile) {
         window.turnstile.remove(turnstileWidgetIdRef.current);
         turnstileWidgetIdRef.current = null;
       }
     };
-  }, [turnstileSiteKey]);
+  }, [challengeMode, turnstileSiteKey]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting || loading) return;
+    if (submitting || loading || challengeMode === 'loading') return;
 
     setLocalError(null);
     dismissError();
@@ -116,7 +193,15 @@ export const LoginScreen: React.FC = () => {
       return;
     }
 
-    if (turnstileSiteKey && !captchaToken) {
+    let activeChallengeMode = challengeMode;
+    if (activeChallengeMode === 'error') {
+      activeChallengeMode = await loadChallenge();
+      if (activeChallengeMode !== 'pow') {
+        return;
+      }
+    }
+
+    if (activeChallengeMode === 'turnstile' && !captchaToken) {
       setLocalError('Please complete the security verification check.');
       return;
     }
@@ -126,12 +211,16 @@ export const LoginScreen: React.FC = () => {
       await signIn({
         username: trimmedUsername,
         password,
-        ...(captchaToken ? { captchaToken } : {}),
+        ...(activeChallengeMode === 'turnstile' && captchaToken ? { captchaToken } : {}),
       });
       setPassword('');
     } finally {
       setSubmitting(false);
-      if (turnstileWidgetIdRef.current && window.turnstile) {
+      if (
+        activeChallengeMode === 'turnstile' &&
+        turnstileWidgetIdRef.current &&
+        window.turnstile
+      ) {
         window.turnstile.reset(turnstileWidgetIdRef.current);
         setCaptchaToken('');
       }
@@ -282,7 +371,7 @@ export const LoginScreen: React.FC = () => {
               </div>
             </div>
 
-            {turnstileSiteKey && (
+            {challengeMode === 'turnstile' && turnstileSiteKey && (
               <div className="pt-1 flex justify-center">
                 <div ref={turnstileContainerRef} />
               </div>
@@ -290,7 +379,7 @@ export const LoginScreen: React.FC = () => {
 
             <button
               type="submit"
-              disabled={isBusy}
+              disabled={isBusy || challengeMode === 'loading'}
               className="w-full flex items-center justify-center gap-2.5 py-3 px-5 rounded-2xl text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 border border-emerald-700/20 transition-all shadow-sm hover:shadow disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
             >
               {isBusy ? (

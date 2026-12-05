@@ -182,7 +182,7 @@ export function getAdminInviteLookupId(email: string | null | undefined): string
 
 export interface AdminInviteDocInput {
   email: string;
-  role: 'admin' | 'designer';
+  role: 'admin' | 'superadmin';
   primaryAdminEmail?: string;
   addedBy?: string | null;
   now?: string;
@@ -194,7 +194,7 @@ export function validateAdminInviteInput(input: AdminInviteDocInput):
       docId: string;
       record: {
         email: string;
-        role: 'admin' | 'designer';
+        role: 'admin' | 'superadmin';
         addedAt: string;
         addedBy: string;
       };
@@ -207,8 +207,8 @@ export function validateAdminInviteInput(input: AdminInviteDocInput):
   if (input.primaryAdminEmail && normalizedEmail === normalizeEmail(input.primaryAdminEmail)) {
     return { valid: false, error: 'Cannot modify your own active superadmin account from this form.' };
   }
-  if (input.role !== 'admin' && input.role !== 'designer') {
-    return { valid: false, error: 'Invite role must be admin or designer.' };
+  if (input.role !== 'admin' && input.role !== 'superadmin') {
+    return { valid: false, error: 'Invite role must be admin or superadmin.' };
   }
   const cleanAddedBy =
     typeof input.addedBy === 'string' && input.addedBy.trim()
@@ -243,10 +243,10 @@ export function resolveAdminInviteClaim(
   | {
       authorized: true;
       normalizedEmail: string;
-      role: 'admin' | 'designer';
+      role: 'admin' | 'superadmin';
       adminRecord: {
         email: string;
-        role: 'admin' | 'designer';
+        role: 'admin' | 'superadmin';
         addedAt: string;
         addedBy: string;
       };
@@ -265,7 +265,7 @@ export function resolveAdminInviteClaim(
   if (typeof inviteData.email !== 'string' || inviteData.email !== normalizedEmail) {
     return { authorized: false, reason: 'Invitation email field does not match normalized document ID.' };
   }
-  if (inviteData.role !== 'admin' && inviteData.role !== 'designer') {
+  if (inviteData.role !== 'admin' && inviteData.role !== 'superadmin') {
     return { authorized: false, reason: 'Invitation role is invalid.' };
   }
 

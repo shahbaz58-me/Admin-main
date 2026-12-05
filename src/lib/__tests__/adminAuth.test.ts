@@ -6,6 +6,8 @@ import {
   PERMITTED_ADMIN_ROLES,
   REQUIRED_ADMIN_ROLE,
   UNAUTHORIZED_ACCESS_ERROR,
+  fetchAdminAuthChallenge,
+  isExplicitUnauthorizedError,
   isVerifiedAdminSessionClaims,
   loginAdminWithCredentials,
   mapAuthHttpError,
@@ -56,9 +58,29 @@ describe('adminAuth validation and error sanitization', () => {
   it('only accepts valid admin roles', () => {
     expect(normalizeAdminRole('superadmin')).toBe('superadmin');
     expect(normalizeAdminRole('admin')).toBe('admin');
-    expect(normalizeAdminRole('designer')).toBe('designer');
+    expect(normalizeAdminRole('designer')).toBeNull();
     expect(normalizeAdminRole('client')).toBeNull();
     expect(normalizeAdminRole('root')).toBeNull();
+  });
+});
+
+describe('isExplicitUnauthorizedError', () => {
+  it('returns true for explicit 401/403 statuses, auth/RLS error codes, and JWT/permission denial messages', () => {
+    expect(isExplicitUnauthorizedError({ status: 401, message: 'Unauthorized' })).toBe(true);
+    expect(isExplicitUnauthorizedError({ status: 403, message: 'Forbidden' })).toBe(true);
+    expect(isExplicitUnauthorizedError({ code: '42501', message: 'permission denied for table admins' })).toBe(true);
+    expect(isExplicitUnauthorizedError({ code: 'PGRST301', message: 'JWT expired' })).toBe(true);
+    expect(isExplicitUnauthorizedError({ code: 'session_not_found', message: 'Session does not exist' })).toBe(true);
+    expect(isExplicitUnauthorizedError(new Error('Invalid JWT'))).toBe(true);
+  });
+
+  it('returns false for transient 5xx statuses and network errors', () => {
+    expect(isExplicitUnauthorizedError({ status: 500, message: 'Internal Server Error' })).toBe(false);
+    expect(isExplicitUnauthorizedError({ status: 502, message: 'Bad Gateway' })).toBe(false);
+    expect(isExplicitUnauthorizedError({ status: 503, message: 'Service Unavailable' })).toBe(false);
+    expect(isExplicitUnauthorizedError(new TypeError('Failed to fetch'))).toBe(false);
+    expect(isExplicitUnauthorizedError(new Error('NetworkError when attempting to fetch resource.'))).toBe(false);
+    expect(isExplicitUnauthorizedError(new Error('Request timed out'))).toBe(false);
   });
 });
 
@@ -289,6 +311,63 @@ describe('adminAuth challenge & Edge Function login flow', () => {
     expect(mockFetch.mock.calls[2][0]).toBe('/api/auth/admin-login');
     expect(result.session.access_token).toBe('pow-proxy-access');
     expect(GENERIC_LOGIN_ERROR).toBe('Invalid username or password.');
+  });
+
+  it('dynamically discovers pow vs turnstile challenge mode and falls back on 403/CORS', async () => {
+    const mockFetchPow = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          mode: 'pow',
+          challenge: {
+            challengeId: '44444444-4444-4444-8444-444444444444',
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            difficulty: 3,
+            signature: 'sig-pow',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    const powChallenge = await fetchAdminAuthChallenge({
+      supabaseUrl: 'https://gjafmjbsnkkoofxhybky.supabase.co',
+      anonKey: 'anon-test-key',
+      fetchImpl: mockFetchPow as unknown as typeof fetch,
+      secureTransportOverride: true,
+    });
+    expect(powChallenge.mode).toBe('pow');
+
+    const mockFetchTurnstile = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Origin not allowed.' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            mode: 'turnstile',
+            siteKey: '0x4AAAAAAATESTSITEKEY',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+    const turnstileChallenge = await fetchAdminAuthChallenge({
+      supabaseUrl: 'https://gjafmjbsnkkoofxhybky.supabase.co',
+      anonKey: 'anon-test-key',
+      fetchImpl: mockFetchTurnstile as unknown as typeof fetch,
+      secureTransportOverride: true,
+      allowSameOriginProxyFallback: true,
+    });
+    expect(mockFetchTurnstile).toHaveBeenCalledTimes(2);
+    expect(mockFetchTurnstile.mock.calls[1][0]).toBe('/api/auth/admin-login');
+    expect(turnstileChallenge).toEqual({
+      mode: 'turnstile',
+      siteKey: '0x4AAAAAAATESTSITEKEY',
+    });
   });
 });
 

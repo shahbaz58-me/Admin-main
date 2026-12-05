@@ -195,7 +195,7 @@ export interface NotificationItem {
 export interface AdminUser {
   id: string;
   email: string;
-  role: 'superadmin' | 'admin' | 'designer';
+  role: 'superadmin' | 'admin';
   addedAt: string;
   addedBy: string;
 }
