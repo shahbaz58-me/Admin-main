@@ -4,6 +4,7 @@ import { Message } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { requireSupabase, supabase } from '../lib/supabase';
 import { insertMessageWithKindFallback } from '../lib/supabaseWorkflow';
+import { createRealtimeStatusMonitor } from '../lib/realtimeRecovery';
 import {
   extractSupabaseStorageLocation,
   isSafeExternalUrl,
@@ -225,33 +226,63 @@ export function useOrderMessages(
     setLoading(true);
     setError(null);
 
-    const loadInitial = async () => {
-      const { data, error: fetchError } = await client
-        .from('messages')
-        .select('*')
-        .eq('brief_id', briefId)
-        .order('created_at', { ascending: true });
+    let lastLoadError = '';
 
-      if (!active) return;
-      if (fetchError) {
-        setError(formatMessageError(fetchError, 'Failed to load admin messages from Supabase.'));
-        setMessages([]);
+    const loadInitial = async (silentOnError = false): Promise<boolean> => {
+      try {
+        const { data, error: fetchError } = await client
+          .from('messages')
+          .select('*')
+          .eq('brief_id', briefId)
+          .order('created_at', { ascending: true });
+
+        if (!active) return true;
+        if (fetchError) {
+          const msg = formatMessageError(fetchError, 'Failed to load admin messages from Supabase.');
+          lastLoadError = msg;
+          if (!silentOnError) {
+            setError(msg);
+            setMessages([]);
+          }
+          setLoading(false);
+          return false;
+        }
+
+        const rows = data ?? [];
+        observedKindsRef.current = Array.from(
+          new Set(
+            rows
+              .map((row) => (typeof row.kind === 'string' ? row.kind.trim() : ''))
+              .filter(Boolean)
+          )
+        );
+        setError(null);
+        setMessages(rows.map((row) => mapSupabaseMessage(row, briefId)));
         setLoading(false);
-        return;
+        return true;
+      } catch (err) {
+        if (!active) return true;
+        const msg = formatMessageError(err, 'Failed to load admin messages from Supabase.');
+        lastLoadError = msg;
+        if (!silentOnError) {
+          setError(msg);
+        }
+        setLoading(false);
+        return false;
       }
-
-      const rows = data ?? [];
-      observedKindsRef.current = Array.from(
-        new Set(
-          rows
-            .map((row) => (typeof row.kind === 'string' ? row.kind.trim() : ''))
-            .filter(Boolean)
-        )
-      );
-      setError(null);
-      setMessages(rows.map((row) => mapSupabaseMessage(row, briefId)));
-      setLoading(false);
     };
+
+    const monitor = createRealtimeStatusMonitor({
+      refresh: () => loadInitial(true),
+      onRecovered: () => {
+        if (active) setError(null);
+      },
+      onPersistentError: (channelMsg) => {
+        if (active) {
+          setError(lastLoadError || channelMsg);
+        }
+      },
+    });
 
     void loadInitial();
 
@@ -273,18 +304,12 @@ export function useOrderMessages(
       )
       .subscribe((status, subErr) => {
         if (!active) return;
-        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          setError(
-            formatMessageError(
-              subErr,
-              `Chat realtime channel ${status === 'TIMED_OUT' ? 'timed out' : 'disconnected'}.`
-            )
-          );
-        }
+        monitor.handleStatus(status, subErr);
       });
 
     return () => {
       active = false;
+      monitor.dispose();
       void client.removeChannel(channel);
     };
   }, [briefId, isAdmin]);

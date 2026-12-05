@@ -4,6 +4,7 @@ import {
   deleteBriefAndStorageCompletely,
   type CompleteBriefDeleteResult,
 } from './briefDeletion';
+import { createRealtimeStatusMonitor } from './realtimeRecovery';
 
 export type AdminBriefRow = Tables<'briefs'> & {
   private_payment_reference?: string | null;
@@ -284,26 +285,45 @@ export async function adminSubscribeBriefs(
 ) {
   const client = requireSupabase();
   let active = true;
+  let lastRefreshErrorMessage = '';
 
-  const refresh = async () => {
+  const refresh = async (silentOnError = false): Promise<boolean> => {
     try {
       const { data, error } = await client
         .from('briefs')
         .select('*')
         .order('created_at', { ascending: false });
-      if (!active) return;
+      if (!active) return true;
       if (error) {
-        onError?.(formatSupabaseWorkflowError(error, 'Failed to sync briefs from Supabase.'));
-        return;
+        const msg = formatSupabaseWorkflowError(error, 'Failed to sync briefs from Supabase.');
+        lastRefreshErrorMessage = msg;
+        if (!silentOnError) {
+          onError?.(msg);
+        }
+        return false;
       }
       const hydrated = await attachAdminPrivateNotes(data ?? []);
-      if (!active) return;
+      if (!active) return true;
       callback(hydrated);
+      return true;
     } catch (err) {
-      if (!active) return;
-      onError?.(formatSupabaseWorkflowError(err, 'Failed to load private admin notes.'));
+      if (!active) return true;
+      const msg = formatSupabaseWorkflowError(err, 'Failed to load private admin notes.');
+      lastRefreshErrorMessage = msg;
+      if (!silentOnError) {
+        onError?.(msg);
+      }
+      return false;
     }
   };
+
+  const monitor = createRealtimeStatusMonitor({
+    refresh: () => refresh(true),
+    onPersistentError: (channelMsg) => {
+      if (!active) return;
+      onError?.(lastRefreshErrorMessage || channelMsg);
+    },
+  });
 
   void refresh();
   const channel = client
@@ -316,18 +336,12 @@ export async function adminSubscribeBriefs(
     })
     .subscribe((status, err) => {
       if (!active) return;
-      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-        onError?.(
-          formatSupabaseWorkflowError(
-            err,
-            `Realtime subscription ${status === 'TIMED_OUT' ? 'timed out' : 'encountered an error'}.`
-          )
-        );
-      }
+      monitor.handleStatus(status, err);
     });
 
   return () => {
     active = false;
+    monitor.dispose();
     void client.removeChannel(channel);
   };
 }
@@ -339,23 +353,42 @@ export async function adminSubscribeBrief(
 ) {
   const client = requireSupabase();
   let active = true;
+  let lastRefreshErrorMessage = '';
 
-  const refresh = async () => {
+  const refresh = async (silentOnError = false): Promise<boolean> => {
     try {
       const { data, error } = await client.from('briefs').select('*').eq('id', id).maybeSingle();
-      if (!active) return;
+      if (!active) return true;
       if (error) {
-        onError?.(formatSupabaseWorkflowError(error, 'Failed to load brief details.'));
-        return;
+        const msg = formatSupabaseWorkflowError(error, 'Failed to load brief details.');
+        lastRefreshErrorMessage = msg;
+        if (!silentOnError) {
+          onError?.(msg);
+        }
+        return false;
       }
       const hydrated = data ? (await attachAdminPrivateNotes([data]))[0] : null;
-      if (!active) return;
+      if (!active) return true;
       callback(hydrated);
+      return true;
     } catch (err) {
-      if (!active) return;
-      onError?.(formatSupabaseWorkflowError(err, 'Failed to load private brief notes.'));
+      if (!active) return true;
+      const msg = formatSupabaseWorkflowError(err, 'Failed to load private brief notes.');
+      lastRefreshErrorMessage = msg;
+      if (!silentOnError) {
+        onError?.(msg);
+      }
+      return false;
     }
   };
+
+  const monitor = createRealtimeStatusMonitor({
+    refresh: () => refresh(true),
+    onPersistentError: (channelMsg) => {
+      if (!active) return;
+      onError?.(lastRefreshErrorMessage || channelMsg);
+    },
+  });
 
   void refresh();
   const channel = client
@@ -376,18 +409,12 @@ export async function adminSubscribeBrief(
     )
     .subscribe((status, err) => {
       if (!active) return;
-      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-        onError?.(
-          formatSupabaseWorkflowError(
-            err,
-            `Realtime brief subscription ${status === 'TIMED_OUT' ? 'timed out' : 'errored'}.`
-          )
-        );
-      }
+      monitor.handleStatus(status, err);
     });
 
   return () => {
     active = false;
+    monitor.dispose();
     void client.removeChannel(channel);
   };
 }
