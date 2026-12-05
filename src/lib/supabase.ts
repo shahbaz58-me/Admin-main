@@ -30,7 +30,7 @@ export const supabase =
         auth: {
           autoRefreshToken: true,
           persistSession: true,
-          detectSessionInUrl: false,
+          detectSessionInUrl: true,
           ...(localStorageAdapter ? { storage: localStorageAdapter } : {}),
         },
       })
