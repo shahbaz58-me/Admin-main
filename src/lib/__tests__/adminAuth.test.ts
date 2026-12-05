@@ -208,7 +208,7 @@ describe('adminAuth challenge & Edge Function login flow', () => {
     expect(result.admin.username).toBe('PressAdmin');
   });
 
-  it('falls back to /api/auth/admin-login when direct Edge Function returns 403 Origin not allowed', async () => {
+  it('falls back to /_supabase/functions/v1/admin-login when direct Edge Function returns 403 Origin not allowed', async () => {
     const mockFetch = vi
       .fn()
       .mockResolvedValueOnce(
@@ -251,12 +251,12 @@ describe('adminAuth challenge & Edge Function login flow', () => {
     expect(mockFetch.mock.calls[0][0]).toBe(
       'https://gjafmjbsnkkoofxhybky.supabase.co/functions/v1/admin-login'
     );
-    expect(mockFetch.mock.calls[1][0]).toBe('/api/auth/admin-login');
+    expect(mockFetch.mock.calls[1][0]).toBe('/_supabase/functions/v1/admin-login');
     expect(result.session.access_token).toBe('proxy-access-tok');
     expect(result.admin.role).toBe('superadmin');
   });
 
-  it('falls back to /api/auth/admin-login when PoW challenge step hits 403 without body message', async () => {
+  it('falls back to /_supabase/functions/v1/admin-login when PoW challenge step hits 403 without body message', async () => {
     const mockFetch = vi
       .fn()
       .mockResolvedValueOnce(new Response('', { status: 403 }))
@@ -307,8 +307,8 @@ describe('adminAuth challenge & Edge Function login flow', () => {
     expect(mockFetch.mock.calls[0][0]).toBe(
       'https://gjafmjbsnkkoofxhybky.supabase.co/functions/v1/admin-login'
     );
-    expect(mockFetch.mock.calls[1][0]).toBe('/api/auth/admin-login');
-    expect(mockFetch.mock.calls[2][0]).toBe('/api/auth/admin-login');
+    expect(mockFetch.mock.calls[1][0]).toBe('/_supabase/functions/v1/admin-login');
+    expect(mockFetch.mock.calls[2][0]).toBe('/_supabase/functions/v1/admin-login');
     expect(result.session.access_token).toBe('pow-proxy-access');
     expect(GENERIC_LOGIN_ERROR).toBe('Invalid username or password.');
   });
@@ -363,7 +363,7 @@ describe('adminAuth challenge & Edge Function login flow', () => {
       allowSameOriginProxyFallback: true,
     });
     expect(mockFetchTurnstile).toHaveBeenCalledTimes(2);
-    expect(mockFetchTurnstile.mock.calls[1][0]).toBe('/api/auth/admin-login');
+    expect(mockFetchTurnstile.mock.calls[1][0]).toBe('/_supabase/functions/v1/admin-login');
     expect(turnstileChallenge).toEqual({
       mode: 'turnstile',
       siteKey: '0x4AAAAAAATESTSITEKEY',
