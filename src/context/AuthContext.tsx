@@ -36,6 +36,7 @@ interface AuthContextType {
   adminUsername: string | null;
   authError: string | null;
   signIn: (credentials?: SignInCredentials) => Promise<void>;
+  signInWithGoogle: () => Promise<void>;
   signOut: () => Promise<void>;
   dismissError: () => void;
 }
@@ -453,6 +454,47 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const handleSignInWithGoogle = async () => {
+    if (!supabase) {
+      setAuthError('Authentication service is not configured.');
+      return;
+    }
+
+    if (!isSecureTransport()) {
+      setAuthError('Secure HTTPS connection is required for administrator access.');
+      return;
+    }
+
+    if (typeof window === 'undefined') {
+      setAuthError('Google sign-in is only available in a browser.');
+      return;
+    }
+
+    setLoading(true);
+    setAuthError(null);
+
+    try {
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: window.location.origin,
+          queryParams: {
+            prompt: 'select_account',
+          },
+        },
+      });
+
+      if (error) {
+        throw error;
+      }
+    } catch {
+      setLoading(false);
+      setAuthError(
+        'Google sign-in could not start. Confirm that Google is enabled and this site URL is allowed in Supabase Auth redirect settings.'
+      );
+    }
+  };
+
   const handleSignOut = async () => {
     if (!supabase) {
       clearAuthState(null);
@@ -489,6 +531,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         adminUsername,
         authError,
         signIn: handleSignIn,
+        signInWithGoogle: handleSignInWithGoogle,
         signOut: handleSignOut,
         dismissError: () => setAuthError(null),
       }}
