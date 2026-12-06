@@ -183,6 +183,52 @@ export function validateAdminCredentialsInput(
   return { valid: true, username: cleanUsername, password };
 }
 
+export function maskEmailAddress(email: string): string {
+  const trimmed = (email || '').trim().toLowerCase();
+  const parts = trimmed.split('@');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return '*****@*****';
+  }
+  const [local, domain] = parts;
+  const first = local[0] || 'a';
+  return `${first}*****@${domain}`;
+}
+
+export function validateAdminUsernameInput(
+  username: string
+): { valid: true; username: string } | { valid: false; error: string } {
+  const cleanUsername = username.trim();
+  if (!cleanUsername) {
+    return { valid: false, error: 'Please enter your administrator username.' };
+  }
+  if (cleanUsername.includes('@')) {
+    return {
+      valid: false,
+      error: 'Sign in using your assigned administrator username (e.g. PressAdmin), not an email address.',
+    };
+  }
+  if (!ADMIN_USERNAME_REGEX.test(cleanUsername)) {
+    return {
+      valid: false,
+      error: 'Please enter a valid administrator username (letters, numbers, hyphens, periods, and underscores).',
+    };
+  }
+  return { valid: true, username: cleanUsername };
+}
+
+export function validateOtpInput(
+  otp: string
+): { valid: true; otp: string } | { valid: false; error: string } {
+  const cleanOtp = (otp || '').trim().replace(/\s+/g, '');
+  if (!cleanOtp) {
+    return { valid: false, error: 'Please enter the 6-digit verification code.' };
+  }
+  if (!/^\d{6}$/.test(cleanOtp)) {
+    return { valid: false, error: 'Verification code must be exactly 6 digits.' };
+  }
+  return { valid: true, otp: cleanOtp };
+}
+
 async function sha256Hex(input: string): Promise<string> {
   const data = new TextEncoder().encode(input);
   const digest = await crypto.subtle.digest('SHA-256', data);
@@ -213,6 +259,18 @@ export async function solvePowChallenge(
 }
 
 export function mapAuthHttpError(status: number, bodyError?: unknown): string {
+  if (typeof bodyError === 'string' && bodyError.trim()) {
+    const lower = bodyError.toLowerCase();
+    if (lower.includes('verification code') || lower.includes('otp')) {
+      return bodyError;
+    }
+    if (lower.includes('security verification')) {
+      return 'Security verification failed. Please refresh and try again.';
+    }
+    if (lower.includes('too many') || lower.includes('rate limit')) {
+      return GENERIC_RATE_LIMIT_ERROR;
+    }
+  }
   if (status === 429) {
     return GENERIC_RATE_LIMIT_ERROR;
   }
@@ -220,13 +278,7 @@ export function mapAuthHttpError(status: number, bodyError?: unknown): string {
     return GENERIC_LOGIN_ERROR;
   }
   if (status === 400) {
-    if (
-      typeof bodyError === 'string' &&
-      bodyError.toLowerCase().includes('security verification')
-    ) {
-      return 'Security verification failed. Please refresh and try again.';
-    }
-    return GENERIC_LOGIN_ERROR;
+    return typeof bodyError === 'string' && bodyError ? bodyError : GENERIC_LOGIN_ERROR;
   }
   return GENERIC_SERVICE_ERROR;
 }
@@ -506,6 +558,255 @@ export async function loginAdminWithCredentials(
 
   if (canFallbackProxy) {
     const proxyAttempt = await executeAttempt('/_supabase/functions/v1/admin-login', proxyHeaders);
+    if (proxyAttempt.kind === 'ok') {
+      return proxyAttempt.result;
+    }
+  }
+
+  throw new Error(GENERIC_SERVICE_ERROR);
+}
+
+export interface RequestAdminOtpOptions extends FetchChallengeOptions {
+  username: string;
+  captchaToken?: string;
+}
+
+export interface RequestAdminOtpResult {
+  success: boolean;
+  maskedEmail: string;
+  expiresIn: number;
+  resendCooldown: number;
+}
+
+export interface VerifyAdminOtpOptions extends FetchChallengeOptions {
+  username: string;
+  otp: string;
+}
+
+export async function requestAdminOtp(
+  options: RequestAdminOtpOptions
+): Promise<RequestAdminOtpResult> {
+  const secureOk =
+    options.secureTransportOverride !== undefined
+      ? options.secureTransportOverride
+      : isSecureTransport();
+  if (!secureOk) {
+    throw new Error('Secure HTTPS connection is required for administrator login.');
+  }
+
+  const checked = validateAdminUsernameInput(options.username);
+  if (checked.valid === false) {
+    throw new Error(checked.error);
+  }
+
+  const supabaseUrl = (options.supabaseUrl ?? SUPABASE_PROJECT_URL).replace(/\/+$/, '');
+  const anonKey = (options.anonKey ?? SUPABASE_ANON_KEY).trim();
+  const fetchFn = options.fetchImpl ?? fetch;
+
+  if (!supabaseUrl || !anonKey) {
+    throw new Error('Authentication service is not configured.');
+  }
+
+  const directEndpoint = `${supabaseUrl}/functions/v1/admin-login`;
+  const directHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    apikey: anonKey,
+    Authorization: `Bearer ${anonKey}`,
+  };
+  const proxyHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+
+  const executeAttempt = async (
+    targetEndpoint: string,
+    targetHeaders: Record<string, string>
+  ): Promise<
+    | { kind: 'ok'; result: RequestAdminOtpResult }
+    | { kind: 'cors_or_network' }
+  > => {
+    const payload: Record<string, unknown> = {
+      action: 'request_otp',
+      username: checked.username,
+    };
+
+    const cleanCaptchaToken = (options.captchaToken || '').trim();
+    if (cleanCaptchaToken) {
+      payload.captchaToken = cleanCaptchaToken;
+    } else {
+      let challengeResp: { ok: boolean; status: number; parsed: Record<string, unknown> };
+      try {
+        challengeResp = await postJsonSafe(fetchFn, targetEndpoint, targetHeaders, {
+          action: 'challenge',
+        });
+      } catch {
+        return { kind: 'cors_or_network' };
+      }
+
+      const challengeOutcome = parseChallengeResponse(challengeResp);
+      if (challengeOutcome.kind === 'cors_or_network') {
+        return { kind: 'cors_or_network' };
+      }
+
+      if (challengeOutcome.challenge.mode === 'turnstile') {
+        throw new Error('Please complete the security verification check before requesting code.');
+      }
+
+      payload.powChallenge = challengeOutcome.challenge.challenge;
+      payload.powNonce = await solvePowChallenge(challengeOutcome.challenge.challenge);
+    }
+
+    let otpResp: { ok: boolean; status: number; parsed: Record<string, unknown> };
+    try {
+      otpResp = await postJsonSafe(fetchFn, targetEndpoint, targetHeaders, payload);
+    } catch {
+      return { kind: 'cors_or_network' };
+    }
+
+    if (!otpResp.ok) {
+      const msg = typeof otpResp.parsed.error === 'string' ? otpResp.parsed.error : '';
+      if (otpResp.status === 403 && msg.toLowerCase().includes('origin not allowed')) {
+        return { kind: 'cors_or_network' };
+      }
+      throw new Error(mapAuthHttpError(otpResp.status, otpResp.parsed.error));
+    }
+
+    const maskedEmail =
+      typeof otpResp.parsed.maskedEmail === 'string' && otpResp.parsed.maskedEmail.trim()
+        ? otpResp.parsed.maskedEmail.trim()
+        : 'registered administrator email';
+    const expiresIn = Number(otpResp.parsed.expiresIn) || 300;
+    const resendCooldown = Number(otpResp.parsed.resendCooldown) || 60;
+
+    return {
+      kind: 'ok',
+      result: {
+        success: true,
+        maskedEmail,
+        expiresIn,
+        resendCooldown,
+      },
+    };
+  };
+
+  const canFallbackProxy =
+    options.allowSameOriginProxyFallback !== undefined
+      ? options.allowSameOriginProxyFallback
+      : typeof window !== 'undefined';
+
+  const directAttempt = await executeAttempt(directEndpoint, directHeaders);
+  if (directAttempt.kind === 'ok') {
+    return directAttempt.result;
+  }
+
+  if (canFallbackProxy) {
+    const proxyAttempt = await executeAttempt('/api/auth/admin-login', proxyHeaders);
+    if (proxyAttempt.kind === 'ok') {
+      return proxyAttempt.result;
+    }
+  }
+
+  throw new Error(GENERIC_SERVICE_ERROR);
+}
+
+export async function verifyAdminOtp(
+  options: VerifyAdminOtpOptions
+): Promise<AdminLoginResult> {
+  const secureOk =
+    options.secureTransportOverride !== undefined
+      ? options.secureTransportOverride
+      : isSecureTransport();
+  if (!secureOk) {
+    throw new Error('Secure HTTPS connection is required for administrator login.');
+  }
+
+  const checkedUser = validateAdminUsernameInput(options.username);
+  if (checkedUser.valid === false) {
+    throw new Error(checkedUser.error);
+  }
+
+  const checkedOtp = validateOtpInput(options.otp);
+  if (checkedOtp.valid === false) {
+    throw new Error(checkedOtp.error);
+  }
+
+  const supabaseUrl = (options.supabaseUrl ?? SUPABASE_PROJECT_URL).replace(/\/+$/, '');
+  const anonKey = (options.anonKey ?? SUPABASE_ANON_KEY).trim();
+  const fetchFn = options.fetchImpl ?? fetch;
+
+  if (!supabaseUrl || !anonKey) {
+    throw new Error('Authentication service is not configured.');
+  }
+
+  const directEndpoint = `${supabaseUrl}/functions/v1/admin-login`;
+  const directHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    apikey: anonKey,
+    Authorization: `Bearer ${anonKey}`,
+  };
+  const proxyHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+
+  const executeAttempt = async (
+    targetEndpoint: string,
+    targetHeaders: Record<string, string>
+  ): Promise<
+    | { kind: 'ok'; result: AdminLoginResult }
+    | { kind: 'cors_or_network' }
+  > => {
+    const payload: Record<string, unknown> = {
+      action: 'verify_otp',
+      username: checkedUser.username,
+      otp: checkedOtp.otp,
+    };
+
+    let verifyResp: { ok: boolean; status: number; parsed: Record<string, unknown> };
+    try {
+      verifyResp = await postJsonSafe(fetchFn, targetEndpoint, targetHeaders, payload);
+    } catch {
+      return { kind: 'cors_or_network' };
+    }
+
+    if (!verifyResp.ok) {
+      const msg = typeof verifyResp.parsed.error === 'string' ? verifyResp.parsed.error : '';
+      if (verifyResp.status === 403 && msg.toLowerCase().includes('origin not allowed')) {
+        return { kind: 'cors_or_network' };
+      }
+      throw new Error(mapAuthHttpError(verifyResp.status, verifyResp.parsed.error));
+    }
+
+    const session = verifyResp.parsed.session as AdminLoginResult['session'] | undefined;
+    const admin = verifyResp.parsed.admin as AdminLoginResult['admin'] | undefined;
+
+    if (!session?.access_token || !session?.refresh_token || !admin?.id) {
+      throw new Error(GENERIC_SERVICE_ERROR);
+    }
+
+    return {
+      kind: 'ok',
+      result: {
+        session,
+        admin: {
+          id: admin.id,
+          username: admin.username || checkedUser.username,
+          role: normalizeAdminRole(admin.role) || 'admin',
+        },
+      },
+    };
+  };
+
+  const canFallbackProxy =
+    options.allowSameOriginProxyFallback !== undefined
+      ? options.allowSameOriginProxyFallback
+      : typeof window !== 'undefined';
+
+  const directAttempt = await executeAttempt(directEndpoint, directHeaders);
+  if (directAttempt.kind === 'ok') {
+    return directAttempt.result;
+  }
+
+  if (canFallbackProxy) {
+    const proxyAttempt = await executeAttempt('/api/auth/admin-login', proxyHeaders);
     if (proxyAttempt.kind === 'ok') {
       return proxyAttempt.result;
     }

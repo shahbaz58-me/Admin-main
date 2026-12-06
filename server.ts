@@ -857,8 +857,10 @@ export function createApiApp(deps: ServerDependencies = {}) {
       bodyRecord.action === 'challenge'
         ? { action: 'challenge' }
         : {
+            ...(typeof bodyRecord.action === 'string' ? { action: bodyRecord.action } : {}),
             ...(typeof bodyRecord.username === 'string' ? { username: bodyRecord.username } : {}),
             ...(typeof bodyRecord.password === 'string' ? { password: bodyRecord.password } : {}),
+            ...(typeof bodyRecord.otp === 'string' ? { otp: bodyRecord.otp } : {}),
             ...(typeof bodyRecord.captchaToken === 'string' ? { captchaToken: bodyRecord.captchaToken } : {}),
             ...(bodyRecord.powChallenge && typeof bodyRecord.powChallenge === 'object'
               ? { powChallenge: bodyRecord.powChallenge }

@@ -11,9 +11,14 @@ import {
   isVerifiedAdminSessionClaims,
   loginAdminWithCredentials,
   mapAuthHttpError,
+  maskEmailAddress,
   normalizeAdminRole,
+  requestAdminOtp,
   solvePowChallenge,
   validateAdminCredentialsInput,
+  validateAdminUsernameInput,
+  validateOtpInput,
+  verifyAdminOtp,
 } from '../adminAuth';
 
 describe('adminAuth validation and error sanitization', () => {
@@ -490,3 +495,246 @@ describe('Strict Database-Backed Admin Session Verification', () => {
     ).toBe(false);
   });
 });
+
+describe('Admin Username + OTP Authentication and Privacy Invariants', () => {
+  it('masks email destinations without leaking full email or username characters', () => {
+    // Exact prompt example
+    expect(maskEmailAddress('sadmin@gmail.com')).toBe('s*****@gmail.com');
+    expect(maskEmailAddress('txrespect6@gmail.com')).toBe('t*****@gmail.com');
+    expect(maskEmailAddress('studio.ops@pressreadyart.com')).toBe('s*****@pressreadyart.com');
+    expect(maskEmailAddress('PressAdmin@pressreadyart.com')).toBe('p*****@pressreadyart.com');
+    expect(maskEmailAddress('')).toBe('*****@*****');
+    expect(maskEmailAddress('notanemail')).toBe('*****@*****');
+  });
+
+  it('validates administrator username input and rejects emails or invalid formats', () => {
+    expect(validateAdminUsernameInput('  PressAdmin  ')).toEqual({
+      valid: true,
+      username: 'PressAdmin',
+    });
+    expect(validateAdminUsernameInput('admin_01')).toEqual({
+      valid: true,
+      username: 'admin_01',
+    });
+    expect(validateAdminUsernameInput('')).toEqual({
+      valid: false,
+      error: 'Please enter your administrator username.',
+    });
+    expect(validateAdminUsernameInput('admin@pressreadyart.com')).toEqual({
+      valid: false,
+      error: 'Sign in using your assigned administrator username (e.g. PressAdmin), not an email address.',
+    });
+    expect(validateAdminUsernameInput('ab')).toEqual({
+      valid: false,
+      error: 'Please enter a valid administrator username (letters, numbers, hyphens, periods, and underscores).',
+    });
+    expect(validateAdminUsernameInput('admin;drop table')).toEqual({
+      valid: false,
+      error: 'Please enter a valid administrator username (letters, numbers, hyphens, periods, and underscores).',
+    });
+  });
+
+  it('validates 6-digit OTP code and strips whitespace', () => {
+    expect(validateOtpInput(' 123456 ')).toEqual({
+      valid: true,
+      otp: '123456',
+    });
+    expect(validateOtpInput('12 34 56')).toEqual({
+      valid: true,
+      otp: '123456',
+    });
+    expect(validateOtpInput('')).toEqual({
+      valid: false,
+      error: 'Please enter the 6-digit verification code.',
+    });
+    expect(validateOtpInput('12345')).toEqual({
+      valid: false,
+      error: 'Verification code must be exactly 6 digits.',
+    });
+    expect(validateOtpInput('1234567')).toEqual({
+      valid: false,
+      error: 'Verification code must be exactly 6 digits.',
+    });
+    expect(validateOtpInput('12345a')).toEqual({
+      valid: false,
+      error: 'Verification code must be exactly 6 digits.',
+    });
+  });
+
+  it('requests OTP with anti-abuse challenge and returns only masked destination', async () => {
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            mode: 'pow',
+            challenge: {
+              challengeId: '55555555-5555-5555-8555-555555555555',
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+              difficulty: 2,
+              signature: 'sig-pow-otp',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            success: true,
+            maskedEmail: 't*****@gmail.com',
+            expiresIn: 300,
+            resendCooldown: 60,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+    const result = await requestAdminOtp({
+      username: 'PressAdmin',
+      supabaseUrl: 'https://gjafmjbsnkkoofxhybky.supabase.co',
+      anonKey: 'anon-test-key',
+      fetchImpl: mockFetch as unknown as typeof fetch,
+      secureTransportOverride: true,
+    });
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const bodySent = JSON.parse(mockFetch.mock.calls[1][1].body as string);
+    expect(bodySent.action).toBe('request_otp');
+    expect(bodySent.username).toBe('PressAdmin');
+    expect('email' in bodySent).toBe(false); // Client NEVER supplies email
+    expect(bodySent.powChallenge).toBeDefined();
+    expect(bodySent.powNonce).toBeDefined();
+
+    expect(result.success).toBe(true);
+    expect(result.maskedEmail).toBe('t*****@gmail.com');
+    expect(result.expiresIn).toBe(300);
+    expect(result.resendCooldown).toBe(60);
+  });
+
+  it('verifies 6-digit OTP and establishes session without exposing raw email', async () => {
+    const mockFetch = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          session: {
+            access_token: 'otp-access-token',
+            refresh_token: 'otp-refresh-token',
+            expires_in: 3600,
+            token_type: 'bearer',
+          },
+          admin: {
+            id: 'admin-uuid-otp',
+            username: 'PressAdmin',
+            role: 'superadmin',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    const result = await verifyAdminOtp({
+      username: 'PressAdmin',
+      otp: '654321',
+      supabaseUrl: 'https://gjafmjbsnkkoofxhybky.supabase.co',
+      anonKey: 'anon-test-key',
+      fetchImpl: mockFetch as unknown as typeof fetch,
+      secureTransportOverride: true,
+    });
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const bodySent = JSON.parse(mockFetch.mock.calls[0][1].body as string);
+    expect(bodySent.action).toBe('verify_otp');
+    expect(bodySent.username).toBe('PressAdmin');
+    expect(bodySent.otp).toBe('654321');
+    expect('email' in bodySent).toBe(false); // Server resolves target email
+
+    expect(result.session.access_token).toBe('otp-access-token');
+    expect(result.admin.username).toBe('PressAdmin');
+    expect(result.admin.role).toBe('superadmin');
+    expect('email' in result.admin).toBe(false);
+  });
+
+  it('falls back to same-origin proxy on 403 / CORS failure during OTP request and verify', async () => {
+    const mockFetchRequest = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Origin not allowed.' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            success: true,
+            maskedEmail: 's*****@gmail.com',
+            expiresIn: 300,
+            resendCooldown: 60,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+    const otpReq = await requestAdminOtp({
+      username: 'PressAdmin',
+      captchaToken: 'dummy-captcha',
+      supabaseUrl: 'https://gjafmjbsnkkoofxhybky.supabase.co',
+      anonKey: 'anon-test-key',
+      fetchImpl: mockFetchRequest as unknown as typeof fetch,
+      secureTransportOverride: true,
+      allowSameOriginProxyFallback: true,
+    });
+
+    expect(mockFetchRequest).toHaveBeenCalledTimes(2);
+    expect(mockFetchRequest.mock.calls[0][0]).toBe(
+      'https://gjafmjbsnkkoofxhybky.supabase.co/functions/v1/admin-login'
+    );
+    expect(mockFetchRequest.mock.calls[1][0]).toBe('/api/auth/admin-login');
+    expect(otpReq.maskedEmail).toBe('s*****@gmail.com');
+
+    const mockFetchVerify = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Origin not allowed.' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            session: {
+              access_token: 'proxy-otp-token',
+              refresh_token: 'proxy-otp-refresh',
+              expires_in: 3600,
+              token_type: 'bearer',
+            },
+            admin: {
+              id: 'admin-uuid-proxy',
+              username: 'PressAdmin',
+              role: 'admin',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+    const otpVerify = await verifyAdminOtp({
+      username: 'PressAdmin',
+      otp: '987654',
+      supabaseUrl: 'https://gjafmjbsnkkoofxhybky.supabase.co',
+      anonKey: 'anon-test-key',
+      fetchImpl: mockFetchVerify as unknown as typeof fetch,
+      secureTransportOverride: true,
+      allowSameOriginProxyFallback: true,
+    });
+
+    expect(mockFetchVerify).toHaveBeenCalledTimes(2);
+    expect(mockFetchVerify.mock.calls[0][0]).toBe(
+      'https://gjafmjbsnkkoofxhybky.supabase.co/functions/v1/admin-login'
+    );
+    expect(mockFetchVerify.mock.calls[1][0]).toBe('/api/auth/admin-login');
+    expect(otpVerify.session.access_token).toBe('proxy-otp-token');
+  });
+});
+

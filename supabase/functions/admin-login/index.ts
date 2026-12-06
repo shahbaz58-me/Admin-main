@@ -49,6 +49,17 @@ async function hmacSha256Hex(secret: string, payload: string): Promise<string> {
   return toHex(sig);
 }
 
+function maskEmail(email: string): string {
+  const trimmed = (email || '').trim().toLowerCase();
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx <= 0) return '*****@*****';
+  const local = trimmed.slice(0, atIdx);
+  const domain = trimmed.slice(atIdx + 1);
+  if (!domain) return '*****@*****';
+  const first = local[0] || 'a';
+  return `${first}*****@${domain}`;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -357,7 +368,6 @@ Deno.serve(async (req: Request) => {
         challenge: {
           challengeId,
           expiresAt,
-          difficulty,
           signature,
         },
       },
@@ -365,7 +375,395 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  // Action 2: Authenticate with username + password
+  // Action 2: Request 6-digit OTP to registered Admin email
+  if (body.action === 'request_otp' || body.action === 'send_otp') {
+    const rawUsername = typeof body.username === 'string' ? body.username.trim() : '';
+    const captchaToken = typeof body.captchaToken === 'string' ? body.captchaToken.trim() : '';
+
+    if (!rawUsername || !USERNAME_REGEX.test(rawUsername)) {
+      await constantJitterDelay();
+      await writeAuditLog({
+        eventType: 'otp_request_failed',
+        usernameAttempted: rawUsername || null,
+        details: { reason: 'malformed_username' },
+      });
+      return jsonResponse(400, { error: 'Please enter a valid administrator username.' }, corsHeaders);
+    }
+
+    const normalizedLowerUsername = rawUsername.toLowerCase();
+    const ipBucket = `ip:${ipHash}`;
+    const acctBucket = `acct:${await sha256Hex(normalizedLowerUsername)}`;
+    const comboBucket = `combo:${await sha256Hex(`${ipHash}|${normalizedLowerUsername}`)}`;
+    const rateBuckets = [ipBucket, acctBucket, comboBucket];
+
+    // Check rate limit before proceeding
+    const { data: limitRows, error: limitError } = await adminClient.rpc(
+      'admin_check_login_rate_limit',
+      { p_bucket_keys: rateBuckets }
+    );
+
+    if (limitError) {
+      return jsonResponse(503, { error: 'Authentication service temporarily unavailable.' }, corsHeaders);
+    }
+
+    const limitState = Array.isArray(limitRows) ? limitRows[0] : limitRows;
+    if (limitState?.is_locked) {
+      const retryAfter = Math.max(1, Number(limitState.retry_after_seconds) || 60);
+      await writeAuditLog({
+        eventType: 'otp_rate_limited',
+        usernameAttempted: rawUsername,
+        details: { retry_after_seconds: retryAfter },
+      });
+      return jsonResponse(
+        429,
+        { error: GENERIC_RATE_LIMIT_ERROR },
+        corsHeaders,
+        { 'Retry-After': String(retryAfter) }
+      );
+    }
+
+    // Verify CAPTCHA or Proof-of-Work challenge
+    if (turnstileSecret) {
+      const turnstileOk = await verifyTurnstileToken(turnstileSecret, captchaToken, clientIp);
+      if (!turnstileOk) {
+        await adminClient.rpc('admin_record_login_failure', { p_bucket_keys: rateBuckets });
+        await constantJitterDelay();
+        await writeAuditLog({
+          eventType: 'otp_captcha_failed',
+          usernameAttempted: rawUsername,
+          details: { provider: 'turnstile' },
+        });
+        return jsonResponse(400, { error: GENERIC_ABUSE_ERROR }, corsHeaders);
+      }
+    } else {
+      const powChallenge = body.powChallenge as PowChallengePayload | undefined;
+      const powNonce = typeof body.powNonce === 'string' ? body.powNonce.trim() : '';
+
+      if (
+        !powChallenge ||
+        typeof powChallenge.challengeId !== 'string' ||
+        typeof powChallenge.expiresAt !== 'string' ||
+        typeof powChallenge.difficulty !== 'number' ||
+        typeof powChallenge.signature !== 'string' ||
+        !powNonce ||
+        powNonce.length > 64
+      ) {
+        await adminClient.rpc('admin_record_login_failure', { p_bucket_keys: rateBuckets });
+        await constantJitterDelay();
+        await writeAuditLog({
+          eventType: 'otp_captcha_failed',
+          usernameAttempted: rawUsername,
+          details: { provider: 'pow', reason: 'missing_challenge' },
+        });
+        return jsonResponse(400, { error: GENERIC_ABUSE_ERROR }, corsHeaders);
+      }
+
+      const expectedSig = await hmacSha256Hex(
+        challengeSecret,
+        `${powChallenge.challengeId}|${ipHash}|${powChallenge.expiresAt}|${powChallenge.difficulty}`
+      );
+
+      if (
+        powChallenge.difficulty < POW_DIFFICULTY_HEX_ZEROS ||
+        !timingSafeEqualHex(expectedSig, powChallenge.signature)
+      ) {
+        await adminClient.rpc('admin_record_login_failure', { p_bucket_keys: rateBuckets });
+        await constantJitterDelay();
+        await writeAuditLog({
+          eventType: 'otp_captcha_failed',
+          usernameAttempted: rawUsername,
+          details: { provider: 'pow', reason: 'invalid_signature' },
+        });
+        return jsonResponse(400, { error: GENERIC_ABUSE_ERROR }, corsHeaders);
+      }
+
+      const powDigest = await sha256Hex(`${powChallenge.challengeId}:${powNonce}`);
+      const requiredPrefix = '0'.repeat(powChallenge.difficulty);
+      if (!powDigest.startsWith(requiredPrefix)) {
+        await adminClient.rpc('admin_record_login_failure', { p_bucket_keys: rateBuckets });
+        await constantJitterDelay();
+        await writeAuditLog({
+          eventType: 'otp_captcha_failed',
+          usernameAttempted: rawUsername,
+          details: { provider: 'pow', reason: 'invalid_solution' },
+        });
+        return jsonResponse(400, { error: GENERIC_ABUSE_ERROR }, corsHeaders);
+      }
+
+      const { data: consumed, error: consumeError } = await adminClient.rpc(
+        'admin_consume_auth_challenge',
+        {
+          p_challenge_id: powChallenge.challengeId,
+          p_ip_hash: ipHash,
+          p_expires_at: powChallenge.expiresAt,
+        }
+      );
+
+      if (consumeError || consumed !== true) {
+        await adminClient.rpc('admin_record_login_failure', { p_bucket_keys: rateBuckets });
+        await constantJitterDelay();
+        await writeAuditLog({
+          eventType: 'otp_captcha_failed',
+          usernameAttempted: rawUsername,
+          details: { provider: 'pow', reason: 'replayed_or_expired' },
+        });
+        return jsonResponse(400, { error: GENERIC_ABUSE_ERROR }, corsHeaders);
+      }
+    }
+
+    // Server-side parameterized lookup of username -> authorized admin record + email
+    const { data: targetRows, error: resolveError } = await adminClient.rpc(
+      'admin_resolve_login_target',
+      { p_username: rawUsername }
+    );
+
+    if (resolveError) {
+      return jsonResponse(503, { error: 'Authentication service temporarily unavailable.' }, corsHeaders);
+    }
+
+    const target = Array.isArray(targetRows) ? targetRows[0] : targetRows;
+    if (!target || !target.auth_email || !target.admin_user_id) {
+      const { data: failRows } = await adminClient.rpc('admin_record_login_failure', {
+        p_bucket_keys: rateBuckets,
+      });
+      const failState = Array.isArray(failRows) ? failRows[0] : failRows;
+      await constantJitterDelay();
+      await writeAuditLog({
+        eventType: 'otp_request_failed',
+        usernameAttempted: rawUsername,
+        details: { reason: 'unknown_or_inactive_admin' },
+      });
+      if (failState?.is_locked) {
+        return jsonResponse(
+          429,
+          { error: GENERIC_RATE_LIMIT_ERROR },
+          corsHeaders,
+          { 'Retry-After': String(failState.retry_after_seconds || 60) }
+        );
+      }
+      return jsonResponse(401, { error: 'Invalid administrator username or account not eligible for verification.' }, corsHeaders);
+    }
+
+    // Trigger OTP sending exclusively to the server-resolved admin email address
+    const anonAuthClient = createClient(supabaseUrl, supabaseAnonKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+
+    const { error: otpError } = await anonAuthClient.auth.signInWithOtp({
+      email: target.auth_email,
+      options: {
+        shouldCreateUser: false,
+      },
+    });
+
+    if (otpError) {
+      await adminClient.rpc('admin_record_login_failure', { p_bucket_keys: rateBuckets });
+      await writeAuditLog({
+        eventType: 'otp_send_failed',
+        actorUserId: target.admin_user_id,
+        usernameAttempted: target.canonical_username || rawUsername,
+        details: { message: otpError.message },
+      });
+      if (otpError.status === 429 || /rate limit|security purposes/i.test(otpError.message)) {
+        return jsonResponse(429, { error: 'Too many OTP requests. Please wait a minute before requesting another code.' }, corsHeaders);
+      }
+      return jsonResponse(500, { error: 'Unable to deliver verification code right now. Please try again shortly.' }, corsHeaders);
+    }
+
+    await writeAuditLog({
+      eventType: 'otp_requested',
+      actorUserId: target.admin_user_id,
+      usernameAttempted: target.canonical_username || rawUsername,
+      details: { role: target.admin_role || 'admin' },
+    });
+
+    return jsonResponse(
+      200,
+      {
+        success: true,
+        maskedEmail: maskEmail(target.auth_email),
+        expiresIn: 300,
+        resendCooldown: 60,
+      },
+      corsHeaders
+    );
+  }
+
+  // Action 3: Verify 6-digit OTP and establish authorized Admin session
+  if (body.action === 'verify_otp') {
+    const rawUsername = typeof body.username === 'string' ? body.username.trim() : '';
+    const rawOtp = typeof body.otp === 'string' ? body.otp.trim().replace(/\s+/g, '') : '';
+
+    if (!rawUsername || !USERNAME_REGEX.test(rawUsername)) {
+      await constantJitterDelay();
+      return jsonResponse(400, { error: 'Please enter a valid administrator username.' }, corsHeaders);
+    }
+
+    if (!rawOtp || !/^\d{6}$/.test(rawOtp)) {
+      await constantJitterDelay();
+      return jsonResponse(400, { error: 'Please enter a valid 6-digit verification code.' }, corsHeaders);
+    }
+
+    const normalizedLowerUsername = rawUsername.toLowerCase();
+    const ipBucket = `ip:${ipHash}`;
+    const acctBucket = `acct:${await sha256Hex(normalizedLowerUsername)}`;
+    const comboBucket = `combo:${await sha256Hex(`${ipHash}|${normalizedLowerUsername}`)}`;
+    const rateBuckets = [ipBucket, acctBucket, comboBucket];
+
+    // Check rate limit before proceeding
+    const { data: limitRows, error: limitError } = await adminClient.rpc(
+      'admin_check_login_rate_limit',
+      { p_bucket_keys: rateBuckets }
+    );
+
+    if (limitError) {
+      return jsonResponse(503, { error: 'Authentication service temporarily unavailable.' }, corsHeaders);
+    }
+
+    const limitState = Array.isArray(limitRows) ? limitRows[0] : limitRows;
+    if (limitState?.is_locked) {
+      const retryAfter = Math.max(1, Number(limitState.retry_after_seconds) || 60);
+      await writeAuditLog({
+        eventType: 'login_rate_limited',
+        usernameAttempted: rawUsername,
+        details: { retry_after_seconds: retryAfter },
+      });
+      return jsonResponse(
+        429,
+        { error: GENERIC_RATE_LIMIT_ERROR },
+        corsHeaders,
+        { 'Retry-After': String(retryAfter) }
+      );
+    }
+
+    // Server-side lookup of username -> authorized admin record + email
+    const { data: targetRows, error: resolveError } = await adminClient.rpc(
+      'admin_resolve_login_target',
+      { p_username: rawUsername }
+    );
+
+    if (resolveError) {
+      return jsonResponse(503, { error: 'Authentication service temporarily unavailable.' }, corsHeaders);
+    }
+
+    const target = Array.isArray(targetRows) ? targetRows[0] : targetRows;
+    if (!target || !target.auth_email || !target.admin_user_id) {
+      const { data: failRows } = await adminClient.rpc('admin_record_login_failure', {
+        p_bucket_keys: rateBuckets,
+      });
+      const failState = Array.isArray(failRows) ? failRows[0] : failRows;
+      await constantJitterDelay();
+      await writeAuditLog({
+        eventType: 'login_failed',
+        usernameAttempted: rawUsername,
+        details: { reason: 'unknown_or_inactive_admin' },
+      });
+      if (failState?.is_locked) {
+        return jsonResponse(
+          429,
+          { error: GENERIC_RATE_LIMIT_ERROR },
+          corsHeaders,
+          { 'Retry-After': String(failState.retry_after_seconds || 60) }
+        );
+      }
+      return jsonResponse(401, { error: 'Invalid or expired verification code.' }, corsHeaders);
+    }
+
+    // Verify OTP code against Supabase Auth GoTrue
+    const anonAuthClient = createClient(supabaseUrl, supabaseAnonKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+
+    const { data: verifyData, error: verifyError } = await anonAuthClient.auth.verifyOtp({
+      email: target.auth_email,
+      token: rawOtp,
+      type: 'email',
+    });
+
+    if (
+      verifyError ||
+      !verifyData.session ||
+      !verifyData.user ||
+      verifyData.user.id !== target.admin_user_id
+    ) {
+      const { data: failRows } = await adminClient.rpc('admin_record_login_failure', {
+        p_bucket_keys: rateBuckets,
+      });
+      const failState = Array.isArray(failRows) ? failRows[0] : failRows;
+      await constantJitterDelay();
+      await writeAuditLog({
+        eventType: 'login_failed',
+        actorUserId: target.admin_user_id,
+        usernameAttempted: target.canonical_username || rawUsername,
+        details: { reason: 'invalid_or_expired_otp' },
+      });
+      if (failState?.is_locked) {
+        return jsonResponse(
+          429,
+          { error: GENERIC_RATE_LIMIT_ERROR },
+          corsHeaders,
+          { 'Retry-After': String(failState.retry_after_seconds || 60) }
+        );
+      }
+      return jsonResponse(401, { error: 'Invalid or expired verification code.' }, corsHeaders);
+    }
+
+    // Verify database-side is_admin() using the newly minted admin access token
+    const userScopedClient = createClient(supabaseUrl, supabaseAnonKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: {
+        headers: {
+          Authorization: `Bearer ${verifyData.session.access_token}`,
+        },
+      },
+    });
+
+    const { data: isAdminAllowed, error: isAdminErr } = await userScopedClient.rpc('is_admin');
+    if (isAdminErr || isAdminAllowed !== true) {
+      await userScopedClient.auth.signOut().catch(() => {});
+      await adminClient.rpc('admin_record_login_failure', { p_bucket_keys: rateBuckets });
+      await writeAuditLog({
+        eventType: 'login_unauthorized_role',
+        actorUserId: verifyData.user.id,
+        usernameAttempted: target.canonical_username || rawUsername,
+        details: { reason: 'is_admin_check_failed' },
+      });
+      return jsonResponse(403, { error: 'Unauthorized Access. Account lacks administrator privileges.' }, corsHeaders);
+    }
+
+    // Success: reset failure counters and record audit log
+    await adminClient.rpc('admin_reset_login_attempts', {
+      p_bucket_keys: [acctBucket, comboBucket],
+    });
+
+    await writeAuditLog({
+      eventType: 'login_success',
+      actorUserId: verifyData.user.id,
+      usernameAttempted: target.canonical_username || rawUsername,
+      details: { role: target.admin_role || 'admin', method: 'otp' },
+    });
+
+    return jsonResponse(
+      200,
+      {
+        session: {
+          access_token: verifyData.session.access_token,
+          refresh_token: verifyData.session.refresh_token,
+          expires_in: verifyData.session.expires_in,
+          expires_at: verifyData.session.expires_at,
+          token_type: verifyData.session.token_type,
+        },
+        admin: {
+          id: verifyData.user.id,
+          username: target.canonical_username || rawUsername,
+          role: target.admin_role || 'admin',
+        },
+      },
+      corsHeaders
+    );
+  }
+
+  // Action 4: Authenticate with username + password (legacy fallback)
   const rawUsername = typeof body.username === 'string' ? body.username.trim() : '';
   const rawPassword = typeof body.password === 'string' ? body.password : '';
   const captchaToken = typeof body.captchaToken === 'string' ? body.captchaToken.trim() : '';
