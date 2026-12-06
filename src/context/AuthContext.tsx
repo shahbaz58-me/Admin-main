@@ -9,8 +9,6 @@ import {
   isVerifiedAdminSessionClaims,
   loginAdminWithCredentials,
   normalizeAdminRole,
-  requestAdminOtp,
-  verifyAdminOtp,
 } from '../lib/adminAuth';
 
 export interface AuthUserSummary {
@@ -24,9 +22,7 @@ export interface AuthUserSummary {
 
 export interface SignInCredentials {
   username?: string;
-  email?: string;
   password?: string;
-  otp?: string;
   captchaToken?: string;
 }
 
@@ -39,12 +35,6 @@ interface AuthContextType {
   adminUsername: string | null;
   authError: string | null;
   signIn: (credentials?: SignInCredentials) => Promise<void>;
-  requestOtp: (
-    username: string,
-    captchaToken?: string
-  ) => Promise<{ maskedEmail: string; expiresIn: number; resendCooldown: number }>;
-  verifyOtp: (username: string, otp: string) => Promise<void>;
-  signInWithGoogle: () => Promise<void>;
   signOut: () => Promise<void>;
   dismissError: () => void;
 }
@@ -406,114 +396,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [clearAuthState, verifyAdminSession]);
 
-  const handleRequestOtp = async (
-    username: string,
-    captchaToken?: string
-  ): Promise<{ maskedEmail: string; expiresIn: number; resendCooldown: number }> => {
-    if (!supabase) {
-      const err = 'Authentication service is not configured.';
-      setAuthError(err);
-      throw new Error(err);
-    }
-
-    const cleanUsername = username.trim();
-    if (!cleanUsername) {
-      const err = 'Please enter your administrator username.';
-      setAuthError(err);
-      throw new Error(err);
-    }
-
-    setAuthError(null);
-    try {
-      const result = await requestAdminOtp({
-        username: cleanUsername,
-        captchaToken,
-      });
-      return {
-        maskedEmail: result.maskedEmail,
-        expiresIn: result.expiresIn,
-        resendCooldown: result.resendCooldown,
-      };
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error && err.message
-          ? err.message
-          : 'Unable to send verification code. Please try again.';
-      setAuthError(message);
-      throw err;
-    }
-  };
-
-  const handleVerifyOtp = async (username: string, otp: string): Promise<void> => {
-    if (!supabase) {
-      setAuthError('Authentication service is not configured.');
-      return;
-    }
-
-    const cleanUsername = username.trim();
-    const cleanOtp = otp.trim().replace(/\s+/g, '');
-
-    if (!cleanUsername || !cleanOtp) {
-      setAuthError('Please enter both your administrator username and the 6-digit verification code.');
-      return;
-    }
-
-    isLoggingInRef.current = true;
-    setLoading(true);
-    setAuthError(null);
-
-    try {
-      // 1. Authenticate through the protected Supabase Edge Function (OTP verification + server rate limiting)
-      const result = await verifyAdminOtp({
-        username: cleanUsername,
-        otp: cleanOtp,
-      });
-
-      // 2. Establish authenticated session in Supabase client
-      const { data: sessionData, error: setSessionErr } = await supabase.auth.setSession({
-        access_token: result.session.access_token,
-        refresh_token: result.session.refresh_token,
-      });
-
-      if (setSessionErr || !sessionData.session?.user) {
-        await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
-        throw new Error('Failed to establish secure session. Please try again.');
-      }
-
-      // 3. Authoritative database-backed admin check (verified email, active admins row, profiles.role = 'admin', is_admin())
-      await verifyAdminSession(sessionData.session.user, {
-        preferredUsername: result.admin.username,
-      });
-    } catch (err: unknown) {
-      await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
-      const message =
-        err instanceof Error && err.message
-          ? err.message
-          : 'Invalid or expired verification code.';
-      clearAuthState(message);
-      throw err;
-    } finally {
-      isLoggingInRef.current = false;
-      if (mountedRef.current) {
-        setLoading(false);
-      }
-    }
-  };
-
   const handleSignIn = async (credentials?: SignInCredentials) => {
     if (!supabase) {
       setAuthError('Authentication service is not configured.');
       return;
     }
 
-    const rawUsername = (credentials?.username || credentials?.email || '').trim();
-
-    // If OTP is provided, perform OTP verification
-    if (credentials?.otp) {
-      await handleVerifyOtp(rawUsername, credentials.otp);
-      return;
-    }
-
+    const rawUsername = (credentials?.username || '').trim();
     const rawPassword = credentials?.password || '';
 
     if (!rawUsername || !rawPassword) {
@@ -522,7 +411,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     isLoggingInRef.current = true;
-    setLoading(true);
     setAuthError(null);
 
     try {
@@ -563,47 +451,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const handleSignInWithGoogle = async () => {
-    if (!supabase) {
-      setAuthError('Authentication service is not configured.');
-      return;
-    }
-
-    if (!isSecureTransport()) {
-      setAuthError('Secure HTTPS connection is required for administrator access.');
-      return;
-    }
-
-    if (typeof window === 'undefined') {
-      setAuthError('Google sign-in is only available in a browser.');
-      return;
-    }
-
-    setLoading(true);
-    setAuthError(null);
-
-    try {
-      const { error } = await supabase.auth.signInWithOAuth({
-        provider: 'google',
-        options: {
-          redirectTo: window.location.origin,
-          queryParams: {
-            prompt: 'select_account',
-          },
-        },
-      });
-
-      if (error) {
-        throw error;
-      }
-    } catch {
-      setLoading(false);
-      setAuthError(
-        'Google sign-in could not start. Confirm that Google is enabled and this site URL is allowed in Supabase Auth redirect settings.'
-      );
-    }
-  };
-
   const handleSignOut = async () => {
     if (!supabase) {
       clearAuthState(null);
@@ -640,9 +487,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         adminUsername,
         authError,
         signIn: handleSignIn,
-        requestOtp: handleRequestOtp,
-        verifyOtp: handleVerifyOtp,
-        signInWithGoogle: handleSignInWithGoogle,
         signOut: handleSignOut,
         dismissError: () => setAuthError(null),
       }}

@@ -368,6 +368,7 @@ Deno.serve(async (req: Request) => {
         challenge: {
           challengeId,
           expiresAt,
+          difficulty,
           signature,
         },
       },
@@ -423,7 +424,7 @@ Deno.serve(async (req: Request) => {
     }
 
     // Verify CAPTCHA or Proof-of-Work challenge
-    if (turnstileSecret) {
+    if (turnstileEnabled) {
       const turnstileOk = await verifyTurnstileToken(turnstileSecret, captchaToken, clientIp);
       if (!turnstileOk) {
         await adminClient.rpc('admin_record_login_failure', { p_bucket_keys: rateBuckets });

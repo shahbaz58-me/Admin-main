@@ -507,7 +507,7 @@ describe('Admin Username + OTP Authentication and Privacy Invariants', () => {
     expect(maskEmailAddress('notanemail')).toBe('*****@*****');
   });
 
-  it('validates administrator username input and rejects emails or invalid formats', () => {
+  it('validates administrator username input and rejects email addresses and malformed formats', () => {
     expect(validateAdminUsernameInput('  PressAdmin  ')).toEqual({
       valid: true,
       username: 'PressAdmin',
@@ -516,21 +516,31 @@ describe('Admin Username + OTP Authentication and Privacy Invariants', () => {
       valid: true,
       username: 'admin_01',
     });
-    expect(validateAdminUsernameInput('')).toEqual({
+    expect(validateAdminUsernameInput('txrespect6@gmail.com')).toEqual({
       valid: false,
-      error: 'Please enter your administrator username.',
+      error: 'Sign in using your assigned administrator username (e.g., PressAdmin), not an email address.',
     });
     expect(validateAdminUsernameInput('admin@pressreadyart.com')).toEqual({
       valid: false,
-      error: 'Sign in using your assigned administrator username (e.g. PressAdmin), not an email address.',
+      error: 'Sign in using your assigned administrator username (e.g., PressAdmin), not an email address.',
+    });
+    expect(validateAdminUsernameInput('')).toEqual({
+      valid: false,
+      error: 'Sign in using your assigned administrator username (e.g., PressAdmin).',
+    });
+    expect(validateAdminUsernameInput('invalid-email@')).toEqual({
+      valid: false,
+      error: 'Sign in using your assigned administrator username (e.g., PressAdmin), not an email address.',
     });
     expect(validateAdminUsernameInput('ab')).toEqual({
       valid: false,
-      error: 'Please enter a valid administrator username (letters, numbers, hyphens, periods, and underscores).',
+      error:
+        'Sign in using your assigned administrator username (e.g., PressAdmin). Only letters, numbers, hyphens, periods, and underscores are allowed.',
     });
     expect(validateAdminUsernameInput('admin;drop table')).toEqual({
       valid: false,
-      error: 'Please enter a valid administrator username (letters, numbers, hyphens, periods, and underscores).',
+      error:
+        'Sign in using your assigned administrator username (e.g., PressAdmin). Only letters, numbers, hyphens, periods, and underscores are allowed.',
     });
   });
 
@@ -689,7 +699,11 @@ describe('Admin Username + OTP Authentication and Privacy Invariants', () => {
     expect(mockFetchRequest.mock.calls[0][0]).toBe(
       'https://gjafmjbsnkkoofxhybky.supabase.co/functions/v1/admin-login'
     );
-    expect(mockFetchRequest.mock.calls[1][0]).toBe('/api/auth/admin-login');
+    expect(mockFetchRequest.mock.calls[1][0]).toBe('/_supabase/functions/v1/admin-login');
+    expect((mockFetchRequest.mock.calls[1][1] as RequestInit).headers).toMatchObject({
+      apikey: 'anon-test-key',
+      Authorization: 'Bearer anon-test-key',
+    });
     expect(otpReq.maskedEmail).toBe('s*****@gmail.com');
 
     const mockFetchVerify = vi
@@ -733,7 +747,11 @@ describe('Admin Username + OTP Authentication and Privacy Invariants', () => {
     expect(mockFetchVerify.mock.calls[0][0]).toBe(
       'https://gjafmjbsnkkoofxhybky.supabase.co/functions/v1/admin-login'
     );
-    expect(mockFetchVerify.mock.calls[1][0]).toBe('/api/auth/admin-login');
+    expect(mockFetchVerify.mock.calls[1][0]).toBe('/_supabase/functions/v1/admin-login');
+    expect((mockFetchVerify.mock.calls[1][1] as RequestInit).headers).toMatchObject({
+      apikey: 'anon-test-key',
+      Authorization: 'Bearer anon-test-key',
+    });
     expect(otpVerify.session.access_token).toBe('proxy-otp-token');
   });
 });

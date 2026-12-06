@@ -199,18 +199,22 @@ export function validateAdminUsernameInput(
 ): { valid: true; username: string } | { valid: false; error: string } {
   const cleanUsername = username.trim();
   if (!cleanUsername) {
-    return { valid: false, error: 'Please enter your administrator username.' };
+    return {
+      valid: false,
+      error: 'Sign in using your assigned administrator username (e.g., PressAdmin).',
+    };
   }
   if (cleanUsername.includes('@')) {
     return {
       valid: false,
-      error: 'Sign in using your assigned administrator username (e.g. PressAdmin), not an email address.',
+      error: 'Sign in using your assigned administrator username (e.g., PressAdmin), not an email address.',
     };
   }
   if (!ADMIN_USERNAME_REGEX.test(cleanUsername)) {
     return {
       valid: false,
-      error: 'Please enter a valid administrator username (letters, numbers, hyphens, periods, and underscores).',
+      error:
+        'Sign in using your assigned administrator username (e.g., PressAdmin). Only letters, numbers, hyphens, periods, and underscores are allowed.',
     };
   }
   return { valid: true, username: cleanUsername };
@@ -261,7 +265,12 @@ export async function solvePowChallenge(
 export function mapAuthHttpError(status: number, bodyError?: unknown): string {
   if (typeof bodyError === 'string' && bodyError.trim()) {
     const lower = bodyError.toLowerCase();
-    if (lower.includes('verification code') || lower.includes('otp')) {
+    if (
+      lower.includes('verification code') ||
+      lower.includes('otp') ||
+      lower.includes('eligible for verification') ||
+      lower.includes('assigned administrator username')
+    ) {
       return bodyError;
     }
     if (lower.includes('security verification')) {
@@ -519,8 +528,7 @@ export async function loginAdminWithCredentials(
     }
 
     if (!loginResp.ok) {
-      const msg = typeof loginResp.parsed.error === 'string' ? loginResp.parsed.error : '';
-      if (loginResp.status === 403 && msg.toLowerCase().includes('origin not allowed')) {
+      if (shouldFallbackToProxy(loginResp.status, loginResp.parsed)) {
         return { kind: 'cors_or_network' };
       }
       throw new Error(mapAuthHttpError(loginResp.status, loginResp.parsed.error));
@@ -615,6 +623,8 @@ export async function requestAdminOtp(
   };
   const proxyHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
+    apikey: anonKey,
+    Authorization: `Bearer ${anonKey}`,
   };
 
   const executeAttempt = async (
@@ -663,8 +673,7 @@ export async function requestAdminOtp(
     }
 
     if (!otpResp.ok) {
-      const msg = typeof otpResp.parsed.error === 'string' ? otpResp.parsed.error : '';
-      if (otpResp.status === 403 && msg.toLowerCase().includes('origin not allowed')) {
+      if (shouldFallbackToProxy(otpResp.status, otpResp.parsed)) {
         return { kind: 'cors_or_network' };
       }
       throw new Error(mapAuthHttpError(otpResp.status, otpResp.parsed.error));
@@ -699,7 +708,7 @@ export async function requestAdminOtp(
   }
 
   if (canFallbackProxy) {
-    const proxyAttempt = await executeAttempt('/api/auth/admin-login', proxyHeaders);
+    const proxyAttempt = await executeAttempt('/_supabase/functions/v1/admin-login', proxyHeaders);
     if (proxyAttempt.kind === 'ok') {
       return proxyAttempt.result;
     }
@@ -745,6 +754,8 @@ export async function verifyAdminOtp(
   };
   const proxyHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
+    apikey: anonKey,
+    Authorization: `Bearer ${anonKey}`,
   };
 
   const executeAttempt = async (
@@ -768,8 +779,7 @@ export async function verifyAdminOtp(
     }
 
     if (!verifyResp.ok) {
-      const msg = typeof verifyResp.parsed.error === 'string' ? verifyResp.parsed.error : '';
-      if (verifyResp.status === 403 && msg.toLowerCase().includes('origin not allowed')) {
+      if (shouldFallbackToProxy(verifyResp.status, verifyResp.parsed)) {
         return { kind: 'cors_or_network' };
       }
       throw new Error(mapAuthHttpError(verifyResp.status, verifyResp.parsed.error));
@@ -806,7 +816,7 @@ export async function verifyAdminOtp(
   }
 
   if (canFallbackProxy) {
-    const proxyAttempt = await executeAttempt('/api/auth/admin-login', proxyHeaders);
+    const proxyAttempt = await executeAttempt('/_supabase/functions/v1/admin-login', proxyHeaders);
     if (proxyAttempt.kind === 'ok') {
       return proxyAttempt.result;
     }

@@ -836,6 +836,105 @@ export function createApiApp(deps: ServerDependencies = {}) {
     next();
   });
 
+  // Same-origin /_supabase proxy (mirrors functions/_supabase/[[path]].js for Node/Express preview and Cloud Run)
+  app.use('/_supabase', express.raw({ type: '*/*', limit: '50mb' }), async (req, res) => {
+    const upstreamPath = req.url || '/';
+    const isAuthApiRequest = upstreamPath.startsWith('/auth/v1/');
+    const isDatabaseApiRequest = upstreamPath.startsWith('/rest/v1/');
+    const isStorageApiRequest = upstreamPath.startsWith('/storage/v1/');
+    const isAdminLoginFunctionRequest =
+      upstreamPath === '/functions/v1/admin-login' ||
+      upstreamPath.startsWith('/functions/v1/admin-login?');
+
+    if (
+      !isAuthApiRequest &&
+      !isDatabaseApiRequest &&
+      !isStorageApiRequest &&
+      !isAdminLoginFunctionRequest
+    ) {
+      res.status(404).send('Not found');
+      return;
+    }
+
+    const allowedMethods = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+    if (!allowedMethods.has(req.method)) {
+      res.setHeader('Allow', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.status(405).send('Method not allowed');
+      return;
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+
+    const { url } = getSupabaseServerConfig();
+    if (!url) {
+      res.status(503).json({ message: 'Supabase Auth proxy is not configured.' });
+      return;
+    }
+
+    try {
+      const upstreamUrl = new URL(upstreamPath, url).toString();
+      const forwardHeaders = new Headers();
+      for (const [key, value] of Object.entries(req.headers)) {
+        if (!value) continue;
+        const lower = key.toLowerCase();
+        if (
+          lower === 'host' ||
+          lower === 'content-length' ||
+          lower === 'origin' ||
+          lower === 'referer' ||
+          lower === 'connection'
+        ) {
+          continue;
+        }
+        if (Array.isArray(value)) {
+          for (const item of value) {
+            forwardHeaders.append(key, item);
+          }
+        } else {
+          forwardHeaders.set(key, value);
+        }
+      }
+
+      const methodHasBody = !['GET', 'HEAD'].includes(req.method);
+      const rawBody =
+        methodHasBody && Buffer.isBuffer(req.body) && req.body.length > 0
+          ? new Uint8Array(req.body)
+          : undefined;
+
+      const upstreamResp = await fetch(upstreamUrl, {
+        method: req.method,
+        headers: forwardHeaders,
+        body: rawBody,
+        redirect: 'manual',
+      });
+
+      res.status(upstreamResp.status);
+      upstreamResp.headers.forEach((value, key) => {
+        const lower = key.toLowerCase();
+        if (
+          lower === 'transfer-encoding' ||
+          lower === 'content-encoding' ||
+          lower === 'content-length' ||
+          lower === 'connection'
+        ) {
+          return;
+        }
+        res.setHeader(key, value);
+      });
+      res.setHeader('Cache-Control', 'no-store');
+
+      const responseBuffer = Buffer.from(await upstreamResp.arrayBuffer());
+      res.send(responseBuffer);
+    } catch {
+      res.status(502).json({
+        message: 'Supabase Auth proxy could not reach the authentication service.',
+      });
+    }
+  });
+
   app.use(express.json({ limit: '128kb' }));
 
   // Same-origin proxy for admin-login Edge Function (prevents cross-origin failures from preview origins)
