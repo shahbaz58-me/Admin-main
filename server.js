@@ -573,8 +573,39 @@ async function sendEmailViaSendGrid(params) {
 
 // src/lib/supabase.ts
 import { createClient } from "@supabase/supabase-js";
-var SUPABASE_PROJECT_URL = import.meta.env?.VITE_SUPABASE_URL || "https://gjafmjbsnkkoofxhybky.supabase.co";
-var SUPABASE_ANON_KEY = import.meta.env?.VITE_SUPABASE_ANON_KEY || "sb_publishable_a-_vh2tKHtGhP6qY2Wh0BA_R7_KV297";
+var DEFAULT_SUPABASE_URL = "https://gjafmjbsnkkoofxhybky.supabase.co";
+var DEFAULT_SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdqYWZtamJzbmtrb29meGh5Ymt5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxMjczMjgsImV4cCI6MjExMTcwMzMyOH0.PCGIqdRXkyy85nAjLCBy1RKQ371fs2Nap-d24wLQPNg";
+var configuredUrl = import.meta.env?.VITE_SUPABASE_URL?.trim() || "";
+var SUPABASE_PROJECT_URL = configuredUrl || DEFAULT_SUPABASE_URL;
+var configuredAnonKey = import.meta.env?.VITE_SUPABASE_ANON_KEY?.trim() || "";
+var hasUnsupportedBrowserKey = configuredAnonKey.startsWith("sb_publishable_") || configuredAnonKey.startsWith("sb_secret_");
+var SUPABASE_ANON_KEY = configuredAnonKey && !hasUnsupportedBrowserKey ? configuredAnonKey : SUPABASE_PROJECT_URL === DEFAULT_SUPABASE_URL ? DEFAULT_SUPABASE_ANON_KEY : "";
+if (!SUPABASE_ANON_KEY) {
+  throw new Error(
+    `Supabase is not configured. Set VITE_SUPABASE_URL and a legacy anon JWT for that project.`
+  );
+}
+var DEFAULT_SUPABASE_ORIGIN = new URL(DEFAULT_SUPABASE_URL).origin;
+var supabaseBrowserFetch = async (input, init) => {
+  const request = new Request(input, init);
+  if (typeof window === "undefined" || SUPABASE_PROJECT_URL !== DEFAULT_SUPABASE_URL) {
+    return fetch(request);
+  }
+  const requestUrl = new URL(request.url);
+  const isAuthApiRequest = requestUrl.pathname.startsWith("/auth/v1/");
+  const isDatabaseApiRequest = requestUrl.pathname.startsWith("/rest/v1/");
+  const isStorageApiRequest = requestUrl.pathname.startsWith("/storage/v1/");
+  const isAdminLoginFunctionRequest = requestUrl.pathname === "/functions/v1/admin-login";
+  if (requestUrl.origin !== DEFAULT_SUPABASE_ORIGIN || !isAuthApiRequest && !isDatabaseApiRequest && !isStorageApiRequest && !isAdminLoginFunctionRequest) {
+    return fetch(request);
+  }
+  const proxyUrl = new URL(
+    `/_supabase${requestUrl.pathname}${requestUrl.search}`,
+    window.location.origin
+  );
+  const proxyRequest = new Request(proxyUrl, request.clone());
+  return fetch(proxyRequest);
+};
 var localStorageAdapter = typeof window !== "undefined" && typeof window.localStorage !== "undefined" ? {
   getItem: (key) => window.localStorage.getItem(key),
   setItem: (key, value) => window.localStorage.setItem(key, value),
@@ -584,8 +615,12 @@ var supabase = SUPABASE_PROJECT_URL && SUPABASE_ANON_KEY ? createClient(SUPABASE
   auth: {
     autoRefreshToken: true,
     persistSession: true,
-    detectSessionInUrl: false,
+    detectSessionInUrl: true,
+    storageKey: "pra-admin-auth-v1",
     ...localStorageAdapter ? { storage: localStorageAdapter } : {}
+  },
+  global: {
+    fetch: supabaseBrowserFetch
   }
 }) : null;
 
@@ -1080,8 +1115,8 @@ function isAllowedOrigin(originHeader, options = {}) {
 
 // server.ts
 var SUPABASE_PROJECT_ID = "gjafmjbsnkkoofxhybky";
-var DEFAULT_SUPABASE_URL = "https://gjafmjbsnkkoofxhybky.supabase.co";
-var DEFAULT_SUPABASE_ANON_KEY = "sb_publishable_a-_vh2tKHtGhP6qY2Wh0BA_R7_KV297";
+var DEFAULT_SUPABASE_URL2 = "https://gjafmjbsnkkoofxhybky.supabase.co";
+var DEFAULT_SUPABASE_ANON_KEY2 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdqYWZtamJzbmtrb29meGh5Ymt5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxMjczMjgsImV4cCI6MjExMTcwMzMyOH0.PCGIqdRXkyy85nAjLCBy1RKQ371fs2Nap-d24wLQPNg";
 var SENSITIVE_BRIEF_DATA_KEYS = [
   "internalAdminNotes",
   "admin_notes",
@@ -1089,9 +1124,9 @@ var SENSITIVE_BRIEF_DATA_KEYS = [
   "payment_reference"
 ];
 function getSupabaseServerConfig() {
-  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || DEFAULT_SUPABASE_URL).replace(/\/+$/, "");
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || DEFAULT_SUPABASE_URL2).replace(/\/+$/, "");
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
-  const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY).trim();
+  const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY2).trim();
   return { url, serviceRoleKey, anonKey };
 }
 function createServerSupabaseClient(bearerToken) {
@@ -1569,6 +1604,73 @@ function createApiApp(deps = {}) {
     }
     next();
   });
+  app.use("/_supabase", express.raw({ type: "*/*", limit: "50mb" }), async (req, res) => {
+    const upstreamPath = req.url || "/";
+    const isAuthApiRequest = upstreamPath.startsWith("/auth/v1/");
+    const isDatabaseApiRequest = upstreamPath.startsWith("/rest/v1/");
+    const isStorageApiRequest = upstreamPath.startsWith("/storage/v1/");
+    const isAdminLoginFunctionRequest = upstreamPath === "/functions/v1/admin-login" || upstreamPath.startsWith("/functions/v1/admin-login?");
+    if (!isAuthApiRequest && !isDatabaseApiRequest && !isStorageApiRequest && !isAdminLoginFunctionRequest) {
+      res.status(404).send("Not found");
+      return;
+    }
+    const allowedMethods = /* @__PURE__ */ new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+    if (!allowedMethods.has(req.method)) {
+      res.setHeader("Allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+      res.status(405).send("Method not allowed");
+      return;
+    }
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+    const { url } = getSupabaseServerConfig();
+    if (!url) {
+      res.status(503).json({ message: "Supabase Auth proxy is not configured." });
+      return;
+    }
+    try {
+      const upstreamUrl = new URL(upstreamPath, url).toString();
+      const forwardHeaders = new Headers();
+      for (const [key, value] of Object.entries(req.headers)) {
+        if (!value) continue;
+        const lower = key.toLowerCase();
+        if (lower === "host" || lower === "content-length" || lower === "origin" || lower === "referer" || lower === "connection") {
+          continue;
+        }
+        if (Array.isArray(value)) {
+          for (const item of value) {
+            forwardHeaders.append(key, item);
+          }
+        } else {
+          forwardHeaders.set(key, value);
+        }
+      }
+      const methodHasBody = !["GET", "HEAD"].includes(req.method);
+      const rawBody = methodHasBody && Buffer.isBuffer(req.body) && req.body.length > 0 ? new Uint8Array(req.body) : void 0;
+      const upstreamResp = await fetch(upstreamUrl, {
+        method: req.method,
+        headers: forwardHeaders,
+        body: rawBody,
+        redirect: "manual"
+      });
+      res.status(upstreamResp.status);
+      upstreamResp.headers.forEach((value, key) => {
+        const lower = key.toLowerCase();
+        if (lower === "transfer-encoding" || lower === "content-encoding" || lower === "content-length" || lower === "connection") {
+          return;
+        }
+        res.setHeader(key, value);
+      });
+      res.setHeader("Cache-Control", "no-store");
+      const responseBuffer = Buffer.from(await upstreamResp.arrayBuffer());
+      res.send(responseBuffer);
+    } catch {
+      res.status(502).json({
+        message: "Supabase Auth proxy could not reach the authentication service."
+      });
+    }
+  });
   app.use(express.json({ limit: "128kb" }));
   app.post("/api/auth/admin-login", async (req, res) => {
     const raw = req.body;
@@ -1583,8 +1685,10 @@ function createApiApp(deps = {}) {
     }
     const bodyRecord = raw;
     const forwardBody = bodyRecord.action === "challenge" ? { action: "challenge" } : {
+      ...typeof bodyRecord.action === "string" ? { action: bodyRecord.action } : {},
       ...typeof bodyRecord.username === "string" ? { username: bodyRecord.username } : {},
       ...typeof bodyRecord.password === "string" ? { password: bodyRecord.password } : {},
+      ...typeof bodyRecord.otp === "string" ? { otp: bodyRecord.otp } : {},
       ...typeof bodyRecord.captchaToken === "string" ? { captchaToken: bodyRecord.captchaToken } : {},
       ...bodyRecord.powChallenge && typeof bodyRecord.powChallenge === "object" ? { powChallenge: bodyRecord.powChallenge } : {},
       ...typeof bodyRecord.powNonce === "string" ? { powNonce: bodyRecord.powNonce } : {}
@@ -2208,8 +2312,8 @@ if (isEntrypoint && process.env.VITEST !== "true") {
   startServer();
 }
 export {
-  DEFAULT_SUPABASE_ANON_KEY,
-  DEFAULT_SUPABASE_URL,
+  DEFAULT_SUPABASE_ANON_KEY2 as DEFAULT_SUPABASE_ANON_KEY,
+  DEFAULT_SUPABASE_URL2 as DEFAULT_SUPABASE_URL,
   SUPABASE_PROJECT_ID,
   createApiApp,
   isAllowedApiOrigin,

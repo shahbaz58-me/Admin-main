@@ -1,72 +1,215 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, BookOpen, CheckCircle2, Edit3, FileText,
-  ImagePlus, Loader2, Plus, Search, Send, Trash2, X,
+  ArrowLeft,
+  BookOpen,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Code2,
+  Columns,
+  Edit3,
+  Eye,
+  FileText,
+  Globe,
+  Heading2,
+  Heading3,
+  Image as ImageIcon,
+  ImagePlus,
+  Link2,
+  List,
+  ListOrdered,
+  Loader2,
+  Plus,
+  Quote,
+  RefreshCw,
+  Search,
+  Send,
+  Sparkles,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { requireSupabase } from '../lib/supabase';
-import type { Tables } from '../lib/supabase.types';
+import {
+  BLOG_CATEGORIES,
+  BLOG_MEDIA_BUCKET,
+  BlogPost,
+  BlogPostFormInput,
+  BlogStatusFilter,
+  canPublishExistingPost,
+  computeCanonicalBlogUrl,
+  estimateReadingTimeMinutes,
+  isSafeBlogLinkUrl,
+  mapBlogSaveError,
+  parseBlogTags,
+  slugifyBlogTitle,
+  validateBlogImageFile,
+  validateBlogPostForm,
+} from '../lib/blogCms';
+import { SafeMarkdownPreview } from './SafeMarkdownPreview';
+import { ConfirmDialog } from './ConfirmDialog';
 
-type BlogPost = Tables<'blog_posts'>;
-type PostStatus = 'all' | 'draft' | 'published';
+type EditorTabMode = 'write' | 'preview' | 'split';
 
-const slugify = (value: string) =>
-  value.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 180);
+const PAGE_SIZE = 10;
 
-const dateLabel = (value: string) =>
-  new Intl.DateTimeFormat('en', { dateStyle: 'medium' }).format(new Date(value));
+const EMPTY_FORM: BlogPostFormInput = {
+  title: '',
+  slug: '',
+  excerpt: '',
+  content_markdown: '',
+  category: 'Prepress',
+  tags: '',
+  featured_image_url: '',
+  seo_title: '',
+  seo_description: '',
+};
 
-const inputClass = 'w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-emerald-500 focus:ring-3 focus:ring-emerald-500/10';
-const labelClass = 'mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-500';
+const dateLabel = (value: string | null | undefined) => {
+  if (!value) return '—';
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return '—';
+  return new Intl.DateTimeFormat('en', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(parsed);
+};
+
+const inputClass =
+  'w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder-slate-400 outline-none transition focus:border-emerald-600 focus:ring-3 focus:ring-emerald-600/10';
+const labelClass = 'mb-1.5 block text-xs font-semibold text-slate-700';
 
 export const AdminBlogView: React.FC = () => {
   const [posts, setPosts] = useState<BlogPost[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  // Upload state with progress
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [uploadFileName, setUploadFileName] = useState<string>('');
+  const [imagePreviewError, setImagePreviewError] = useState(false);
+
+  // Dashboard filtering & pagination
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<PostStatus>('all');
+  const [statusFilter, setStatusFilter] = useState<BlogStatusFilter>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [currentPage, setCurrentPage] = useState(1);
+
+  // Editor state
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [slugTouched, setSlugTouched] = useState(false);
+  const [seoTitleTouched, setSeoTitleTouched] = useState(false);
+  const [editorMode, setEditorMode] = useState<EditorTabMode>('write');
+  const [form, setForm] = useState<BlogPostFormInput>(EMPTY_FORM);
+
+  // Inline link helper popover (avoids window.prompt inside iframe)
+  const [linkPopoverOpen, setLinkPopoverOpen] = useState(false);
+  const [linkLabel, setLinkLabel] = useState('');
+  const [linkUrl, setLinkUrl] = useState('https://');
+  const [linkError, setLinkError] = useState<string | null>(null);
+
+  // Preview & Delete confirmation modals
+  const [previewPost, setPreviewPost] = useState<BlogPost | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<BlogPost | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [statusBusyId, setStatusBusyId] = useState<string | null>(null);
+
+  // Feedback banner
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const [form, setForm] = useState({
-    title: '', slug: '', excerpt: '', content_markdown: '', category: 'Prepress',
-    tags: '', featured_image_url: '', seo_title: '', seo_description: '',
-  });
+
   const contentRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadPosts = useCallback(async () => {
     setLoading(true);
-    setNotice(null);
     try {
       const client = requireSupabase();
-      const { data, error } = await client.from('blog_posts').select('*').order('updated_at', { ascending: false });
+      const { data, error } = await client
+        .from('blog_posts')
+        .select('*')
+        .order('updated_at', { ascending: false });
       if (error) throw error;
       setPosts(data ?? []);
     } catch (error) {
-      setNotice({ type: 'error', text: error instanceof Error ? error.message : 'Could not load blog posts.' });
+      setNotice({
+        type: 'error',
+        text: mapBlogSaveError(error),
+      });
     } finally {
       setLoading(false);
     }
   }, []);
 
-  useEffect(() => { void loadPosts(); }, [loadPosts]);
+  useEffect(() => {
+    void loadPosts();
+  }, [loadPosts]);
 
-  const filteredPosts = useMemo(() => posts.filter((post) => {
-    const matchesStatus = statusFilter === 'all' || post.status === statusFilter;
+  // Reset pagination when filters or search change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [search, statusFilter, categoryFilter]);
+
+  const availableCategories = useMemo(() => {
+    const set = new Set<string>(BLOG_CATEGORIES);
+    for (const post of posts) {
+      if (post.category?.trim()) {
+        set.add(post.category.trim());
+      }
+    }
+    return Array.from(set);
+  }, [posts]);
+
+  const counts = useMemo(() => {
+    const published = posts.filter((p) => p.status === 'published').length;
+    const draft = posts.filter((p) => p.status === 'draft').length;
+    const featured = posts.filter((p) => Boolean(p.featured_image_url?.trim())).length;
+    return {
+      total: posts.length,
+      published,
+      draft,
+      featured,
+    };
+  }, [posts]);
+
+  const filteredPosts = useMemo(() => {
     const query = search.trim().toLowerCase();
-    const matchesSearch = !query || [post.title, post.slug, post.category, post.excerpt].some((value) => value.toLowerCase().includes(query));
-    return matchesStatus && matchesSearch;
-  }), [posts, search, statusFilter]);
+    return posts.filter((post) => {
+      const matchesStatus =
+        statusFilter === 'all'
+          ? true
+          : statusFilter === 'featured'
+          ? Boolean(post.featured_image_url?.trim())
+          : post.status === statusFilter;
 
-  const counts = useMemo(() => ({
-    all: posts.length,
-    draft: posts.filter((post) => post.status === 'draft').length,
-    published: posts.filter((post) => post.status === 'published').length,
-  }), [posts]);
+      const matchesCategory =
+        categoryFilter === 'all' ||
+        post.category.toLowerCase() === categoryFilter.toLowerCase();
 
-  const updateForm = (key: keyof typeof form, value: string) =>
+      const matchesSearch =
+        !query ||
+        [post.title, post.slug, post.category, post.excerpt, post.tags.join(' ')].some((value) =>
+          value.toLowerCase().includes(query)
+        );
+
+      return matchesStatus && matchesCategory && matchesSearch;
+    });
+  }, [posts, search, statusFilter, categoryFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredPosts.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedPosts = useMemo(() => {
+    const start = (safePage - 1) * PAGE_SIZE;
+    return filteredPosts.slice(start, start + PAGE_SIZE);
+  }, [filteredPosts, safePage]);
+
+  const updateForm = (key: keyof BlogPostFormInput, value: string) => {
+    if (key === 'featured_image_url') {
+      setImagePreviewError(false);
+    }
     setForm((current) => ({ ...current, [key]: value }));
+  };
 
   const insertMarkdown = (prefix: string, suffix = '', placeholder = 'text') => {
     const textarea = contentRef.current;
@@ -74,44 +217,110 @@ export const AdminBlogView: React.FC = () => {
     const end = textarea?.selectionEnd ?? start;
     const selected = form.content_markdown.slice(start, end);
     const inserted = prefix + (selected || placeholder) + suffix;
-    const next = form.content_markdown.slice(0, start) + inserted + form.content_markdown.slice(end);
+    const next =
+      form.content_markdown.slice(0, start) + inserted + form.content_markdown.slice(end);
     updateForm('content_markdown', next);
     requestAnimationFrame(() => {
       textarea?.focus();
-      const cursor = start + inserted.length;
+      const selStart = start + prefix.length;
+      const selEnd = selStart + (selected || placeholder).length;
+      textarea?.setSelectionRange(selStart, selEnd);
+    });
+  };
+
+  const prefixMarkdownLines = (mode: 'bullet' | 'numbered' | 'quote' | 'h2' | 'h3') => {
+    const textarea = contentRef.current;
+    const start = textarea?.selectionStart ?? form.content_markdown.length;
+    const end = textarea?.selectionEnd ?? start;
+    const fallback =
+      mode === 'h2'
+        ? 'Section heading'
+        : mode === 'h3'
+        ? 'Subsection heading'
+        : mode === 'quote'
+        ? 'Quoted note'
+        : 'List item';
+    const selected = form.content_markdown.slice(start, end) || fallback;
+    const lines = selected.split('\n');
+    const inserted = lines
+      .map((line, index) => {
+        if (mode === 'numbered') return `${index + 1}. ${line}`;
+        if (mode === 'bullet') return `- ${line}`;
+        if (mode === 'quote') return `> ${line}`;
+        if (mode === 'h2') return `## ${line}`;
+        return `### ${line}`;
+      })
+      .join('\n');
+
+    const needsLeadingNewline =
+      start > 0 && form.content_markdown[start - 1] !== '\n' ? '\n' : '';
+    const finalInsert = needsLeadingNewline + inserted;
+    const next =
+      form.content_markdown.slice(0, start) + finalInsert + form.content_markdown.slice(end);
+    updateForm('content_markdown', next);
+    requestAnimationFrame(() => {
+      textarea?.focus();
+      const cursor = start + finalInsert.length;
       textarea?.setSelectionRange(cursor, cursor);
     });
   };
 
-  const prefixMarkdownLines = (prefix: string) => {
+  const openLinkPopover = () => {
     const textarea = contentRef.current;
-    const start = textarea?.selectionStart ?? form.content_markdown.length;
-    const end = textarea?.selectionEnd ?? start;
-    const selected = form.content_markdown.slice(start, end) || 'List item';
-    const inserted = selected.split('\n').map((line) => prefix + line).join('\n');
-    const next = form.content_markdown.slice(0, start) + inserted + form.content_markdown.slice(end);
-    updateForm('content_markdown', next);
-    requestAnimationFrame(() => {
-      textarea?.focus();
-      const cursor = start + inserted.length;
-      textarea?.setSelectionRange(cursor, cursor);
-    });
+    const start = textarea?.selectionStart ?? 0;
+    const end = textarea?.selectionEnd ?? 0;
+    const selected = form.content_markdown.slice(start, end).trim();
+    setLinkLabel(selected || '');
+    setLinkUrl('https://');
+    setLinkError(null);
+    setLinkPopoverOpen((prev) => !prev);
+  };
+
+  const handleInsertLinkConfirm = () => {
+    const cleanLabel = linkLabel.trim() || 'link text';
+    const cleanUrl = linkUrl.trim();
+    if (!isSafeBlogLinkUrl(cleanUrl)) {
+      setLinkError('Enter a valid HTTP, HTTPS, or site-relative (/...) URL.');
+      return;
+    }
+    insertMarkdown(`[${cleanLabel}](`, ')', cleanUrl);
+    setLinkPopoverOpen(false);
+    setLinkError(null);
   };
 
   const openNewPost = () => {
     setEditingId(null);
-    setForm({ title: '', slug: '', excerpt: '', content_markdown: '', category: 'Prepress', tags: '', featured_image_url: '', seo_title: '', seo_description: '' });
+    setSlugTouched(false);
+    setSeoTitleTouched(false);
+    setEditorMode('write');
+    setLinkPopoverOpen(false);
+    setImagePreviewError(false);
+    setUploadProgress(0);
+    setUploadFileName('');
+    setForm(EMPTY_FORM);
     setNotice(null);
     setEditorOpen(true);
   };
 
   const openEditPost = (post: BlogPost) => {
     setEditingId(post.id);
+    setSlugTouched(true);
+    setSeoTitleTouched(Boolean(post.seo_title?.trim()));
+    setEditorMode('write');
+    setLinkPopoverOpen(false);
+    setImagePreviewError(false);
+    setUploadProgress(0);
+    setUploadFileName('');
     setForm({
-      title: post.title, slug: post.slug, excerpt: post.excerpt,
-      content_markdown: post.content_markdown, category: post.category,
-      tags: post.tags.join(', '), featured_image_url: post.featured_image_url ?? '',
-      seo_title: post.seo_title, seo_description: post.seo_description,
+      title: post.title,
+      slug: post.slug,
+      excerpt: post.excerpt,
+      content_markdown: post.content_markdown,
+      category: post.category,
+      tags: post.tags.join(', '),
+      featured_image_url: post.featured_image_url ?? '',
+      seo_title: post.seo_title,
+      seo_description: post.seo_description,
     });
     setNotice(null);
     setEditorOpen(true);
@@ -119,155 +328,826 @@ export const AdminBlogView: React.FC = () => {
 
   const uploadFeaturedImage = async (file?: File) => {
     if (!file) return;
-    if (!['image/jpeg', 'image/png', 'image/webp', 'image/avif'].includes(file.type)) {
-      setNotice({ type: 'error', text: 'Use a JPG, PNG, WebP or AVIF image.' });
+
+    const validation = validateBlogImageFile({
+      type: file.type,
+      size: file.size,
+      name: file.name,
+    });
+
+    if (!validation.valid) {
+      setNotice({ type: 'error', text: validation.error });
+      if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
-    if (file.size > 10 * 1024 * 1024) {
-      setNotice({ type: 'error', text: 'Image must be 10 MB or smaller.' });
-      return;
-    }
+
     setUploading(true);
+    setUploadProgress(15);
+    setUploadFileName(file.name);
     setNotice(null);
+
+    const progressTimer = window.setInterval(() => {
+      setUploadProgress((prev) => (prev < 85 ? prev + 12 : prev));
+    }, 180);
+
     try {
       const client = requireSupabase();
-      const extension = file.name.split('.').pop()?.toLowerCase() || 'jpg';
-      const path = `featured/${crypto.randomUUID()}.${extension}`;
-      const { error } = await client.storage.from('blog-media').upload(path, file, { contentType: file.type, cacheControl: '31536000', upsert: false });
+      const rawExt = file.name.split('.').pop()?.toLowerCase() || '';
+      const extension = ['jpg', 'jpeg', 'png', 'webp', 'avif'].includes(rawExt)
+        ? rawExt
+        : file.type === 'image/png'
+        ? 'png'
+        : file.type === 'image/webp'
+        ? 'webp'
+        : file.type === 'image/avif'
+        ? 'avif'
+        : 'jpg';
+      const storagePath = `featured/${crypto.randomUUID()}.${extension}`;
+
+      const { error } = await client.storage
+        .from(BLOG_MEDIA_BUCKET)
+        .upload(storagePath, file, {
+          contentType: file.type,
+          cacheControl: '31536000',
+          upsert: false,
+        });
+
       if (error) throw error;
-      const { data } = client.storage.from('blog-media').getPublicUrl(path);
+
+      setUploadProgress(95);
+      const { data } = client.storage.from(BLOG_MEDIA_BUCKET).getPublicUrl(storagePath);
+      setImagePreviewError(false);
       updateForm('featured_image_url', data.publicUrl);
-      setNotice({ type: 'success', text: 'Featured image uploaded.' });
+      setUploadProgress(100);
+      setNotice({ type: 'success', text: `Featured image "${file.name}" uploaded to blog-media.` });
     } catch (error) {
-      setNotice({ type: 'error', text: error instanceof Error ? error.message : 'Image upload failed.' });
+      setUploadProgress(0);
+      setNotice({
+        type: 'error',
+        text: mapBlogSaveError(error),
+      });
     } finally {
+      window.clearInterval(progressTimer);
       setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
   const savePost = async (publish: boolean) => {
-    if (form.title.trim().length < 3 || !form.slug.trim()) {
-      setNotice({ type: 'error', text: 'Add a title (at least 3 characters) and a valid URL slug.' });
+    const validation = validateBlogPostForm(form, {
+      publish,
+      existingPosts: posts,
+      editingId,
+    });
+
+    if (!validation.valid) {
+      setNotice({ type: 'error', text: validation.error });
       return;
     }
-    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(form.slug)) {
-      setNotice({ type: 'error', text: 'Slug must use lowercase letters, numbers and hyphens only.' });
-      return;
-    }
+
     setSaving(true);
     setNotice(null);
     try {
       const client = requireSupabase();
-      const { data: { user } } = await client.auth.getUser();
+      const {
+        data: { user },
+      } = await client.auth.getUser();
       const existing = posts.find((post) => post.id === editingId);
+      const cleanTags = parseBlogTags(form.tags);
+      const nowIso = new Date().toISOString();
+
       const payload = {
         title: form.title.trim(),
         slug: form.slug.trim(),
         excerpt: form.excerpt.trim(),
         content_markdown: form.content_markdown,
         category: form.category.trim() || 'Prepress',
-        tags: form.tags.split(',').map((tag) => tag.trim()).filter(Boolean).slice(0, 12),
+        tags: cleanTags,
         featured_image_url: form.featured_image_url.trim() || null,
-        seo_title: form.seo_title.trim(),
+        seo_title: (form.seo_title.trim() || form.title.trim()).slice(0, 70),
         seo_description: form.seo_description.trim(),
         status: publish ? 'published' : 'draft',
-        published_at: publish ? (existing?.published_at || new Date().toISOString()) : null,
+        published_at: publish ? existing?.published_at || nowIso : null,
         author_id: existing?.author_id || user?.id || null,
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
       };
+
       const result = editingId
         ? await client.from('blog_posts').update(payload).eq('id', editingId)
         : await client.from('blog_posts').insert(payload);
+
       if (result.error) throw result.error;
+
       setEditorOpen(false);
       await loadPosts();
-      setNotice({ type: 'success', text: publish ? 'Post published successfully.' : 'Draft saved successfully.' });
+      setNotice({
+        type: 'success',
+        text: publish
+          ? `Article "/blog/${payload.slug}" published successfully.`
+          : 'Draft saved successfully.',
+      });
     } catch (error) {
-      setNotice({ type: 'error', text: error instanceof Error ? error.message : 'Could not save this post.' });
+      setNotice({
+        type: 'error',
+        text: mapBlogSaveError(error),
+      });
     } finally {
       setSaving(false);
     }
   };
 
-  const deletePost = async (post: BlogPost) => {
-    if (!window.confirm(`Delete “${post.title}”? This cannot be undone.`)) return;
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    setNotice(null);
     try {
-      const { error } = await requireSupabase().from('blog_posts').delete().eq('id', post.id);
+      const { error } = await requireSupabase()
+        .from('blog_posts')
+        .delete()
+        .eq('id', deleteTarget.id);
       if (error) throw error;
-      setPosts((current) => current.filter((item) => item.id !== post.id));
-      setNotice({ type: 'success', text: 'Post deleted.' });
+
+      setPosts((current) => current.filter((item) => item.id !== deleteTarget.id));
+      if (previewPost?.id === deleteTarget.id) {
+        setPreviewPost(null);
+      }
+      setNotice({
+        type: 'success',
+        text: `Article "${deleteTarget.title}" deleted.`,
+      });
+      setDeleteTarget(null);
     } catch (error) {
-      setNotice({ type: 'error', text: error instanceof Error ? error.message : 'Could not delete this post.' });
+      setNotice({
+        type: 'error',
+        text: mapBlogSaveError(error),
+      });
+    } finally {
+      setDeleting(false);
     }
   };
 
-  const setStatus = async (post: BlogPost, publish: boolean) => {
+  const handleTogglePublishStatus = async (post: BlogPost, publish: boolean) => {
+    if (publish) {
+      const check = canPublishExistingPost(post, posts);
+      if (!check.valid) {
+        setNotice({
+          type: 'error',
+          text: `Cannot publish "${post.title}": ${check.error}`,
+        });
+        return;
+      }
+    }
+
+    setStatusBusyId(post.id);
+    setNotice(null);
     try {
-      const { error } = await requireSupabase().from('blog_posts').update({
-        status: publish ? 'published' : 'draft',
-        published_at: publish ? (post.published_at || new Date().toISOString()) : null,
-        updated_at: new Date().toISOString(),
-      }).eq('id', post.id);
+      const nowIso = new Date().toISOString();
+      const { error } = await requireSupabase()
+        .from('blog_posts')
+        .update({
+          status: publish ? 'published' : 'draft',
+          published_at: publish ? post.published_at || nowIso : null,
+          updated_at: nowIso,
+        })
+        .eq('id', post.id);
+
       if (error) throw error;
       await loadPosts();
-      setNotice({ type: 'success', text: publish ? 'Post published.' : 'Post moved to drafts.' });
+      setNotice({
+        type: 'success',
+        text: publish
+          ? `"${post.title}" is now published.`
+          : `"${post.title}" moved back to drafts.`,
+      });
     } catch (error) {
-      setNotice({ type: 'error', text: error instanceof Error ? error.message : 'Status update failed.' });
+      setNotice({
+        type: 'error',
+        text: mapBlogSaveError(error),
+      });
+    } finally {
+      setStatusBusyId(null);
     }
   };
 
+  const editingPost = useMemo(
+    () => (editingId ? posts.find((p) => p.id === editingId) ?? null : null),
+    [editingId, posts]
+  );
+
+  const parsedFormTags = useMemo(() => parseBlogTags(form.tags), [form.tags]);
+  const computedCanonicalUrl = useMemo(() => computeCanonicalBlogUrl(form.slug), [form.slug]);
+  const readingMinutes = useMemo(
+    () => estimateReadingTimeMinutes(form.content_markdown),
+    [form.content_markdown]
+  );
+
+  // ============================================================================
+  // EDITOR VIEW
+  // ============================================================================
   if (editorOpen) {
+    const serpTitle = (form.seo_title.trim() || form.title.trim() || 'Article SEO Title').slice(
+      0,
+      70
+    );
+    const serpDesc = (
+      form.seo_description.trim() ||
+      form.excerpt.trim() ||
+      'Add a meta description to control how this article appears in Google search results.'
+    ).slice(0, 170);
+
     return (
       <div className="space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <button onClick={() => setEditorOpen(false)} className="rounded-xl border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-50"><ArrowLeft className="h-4 w-4" /></button>
-            <div><p className="text-xs font-semibold uppercase tracking-widest text-emerald-700">Blog Management</p><h2 className="text-xl font-bold text-slate-900">{editingId ? 'Edit article' : 'Create article'}</h2></div>
+        {/* Top Action Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-black/[0.06] rounded-2xl p-4 shadow-[0_2px_8px_rgba(0,0,0,0.02)]">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setEditorOpen(false)}
+              disabled={saving}
+              className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 transition cursor-pointer"
+              aria-label="Back to articles"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </button>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-xs text-slate-500">
+                <span className="font-semibold text-emerald-700">Blog Management</span>
+                <span aria-hidden="true">/</span>
+                <span className="capitalize">
+                  {editingPost ? editingPost.status : 'New draft'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums">{readingMinutes} min read</span>
+              </div>
+              <h2 className="text-lg font-bold text-slate-900 truncate">
+                {editingId ? form.title.trim() || 'Edit Article' : 'Create New Article'}
+              </h2>
+            </div>
           </div>
-          <div className="flex gap-2">
-            <button disabled={saving || uploading} onClick={() => void savePost(false)} className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Save Draft</button>
-            <button disabled={saving || uploading} onClick={() => void savePost(true)} className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50">{saving && <Loader2 className="h-4 w-4 animate-spin" />} Publish</button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={saving || uploading}
+              onClick={() => void savePost(false)}
+              className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            >
+              {editingPost?.status === 'published' ? 'Unpublish & Save Draft' : 'Save as Draft'}
+            </button>
+            <button
+              type="button"
+              disabled={saving || uploading}
+              onClick={() => void savePost(true)}
+              className="min-h-[40px] inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-emerald-700 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            >
+              {saving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              <span>{editingPost?.status === 'published' ? 'Update Published' : 'Publish Article'}</span>
+            </button>
           </div>
         </div>
 
-        {notice && <div className={`rounded-xl border px-4 py-3 text-sm ${notice.type === 'error' ? 'border-rose-200 bg-rose-50 text-rose-800' : 'border-emerald-200 bg-emerald-50 text-emerald-800'}`}>{notice.text}</div>}
+        {notice && (
+          <div
+            role={notice.type === 'error' ? 'alert' : 'status'}
+            className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-medium ${
+              notice.type === 'error'
+                ? 'border-rose-200 bg-rose-50 text-rose-800'
+                : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+            }`}
+          >
+            <span>{notice.text}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="p-1 rounded-lg hover:bg-black/5 cursor-pointer"
+              aria-label="Dismiss message"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
 
-        <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_320px]">
-          <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div><label className={labelClass}>Article title</label><input className={inputClass} value={form.title} maxLength={180} onChange={(e) => { const title = e.target.value; setForm((v) => ({ ...v, title, slug: editingId ? v.slug : slugify(title), seo_title: v.seo_title || title })); }} placeholder="e.g. How to Prepare Artwork for Flexographic Printing" /></div>
-            <div><label className={labelClass}>URL slug</label><input className={inputClass} value={form.slug} onChange={(e) => updateForm('slug', slugify(e.target.value))} placeholder="article-url-slug" /><p className="mt-1 text-xs text-slate-400">/blog/{form.slug || 'your-article-slug'}</p></div>
-            <div><label className={labelClass}>Short excerpt</label><textarea className={inputClass} rows={2} maxLength={320} value={form.excerpt} onChange={(e) => updateForm('excerpt', e.target.value)} placeholder="A concise summary for blog cards and search previews." /><p className="mt-1 text-right text-xs text-slate-400">{form.excerpt.length}/320</p></div>
-            <div>
-              <label className={labelClass}>Article content</label>
-              <div className="mb-2 flex flex-wrap gap-1.5" role="toolbar" aria-label="Article formatting">
-                <button type="button" onClick={() => insertMarkdown('**', '**', 'bold text')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50" title="Bold">B</button>
-                <button type="button" onClick={() => insertMarkdown('*', '*', 'italic text')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs italic text-slate-700 hover:bg-slate-50" title="Italic">I</button>
-                <button type="button" onClick={() => insertMarkdown('## ', '', 'Section heading')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" title="Heading">H2</button>
-                <button type="button" onClick={() => insertMarkdown('[', '](https://)', 'link text')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" title="Link">Link</button>
-                <button type="button" onClick={() => prefixMarkdownLines('- ')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" title="Bulleted list">• List</button>
-                <button type="button" onClick={() => prefixMarkdownLines('1. ')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" title="Numbered list">1. List</button>
-                <button type="button" onClick={() => prefixMarkdownLines('> ')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" title="Quote">Quote</button>
-                <button type="button" onClick={() => insertMarkdown('`', '`', 'code')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" title="Inline code">`code`</button>
+        <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
+          {/* Primary Content Column */}
+          <div className="space-y-5">
+            <div className="space-y-4 rounded-2xl border border-black/[0.06] bg-white p-5 shadow-[0_2px_8px_rgba(0,0,0,0.02)]">
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div className="md:col-span-2">
+                  <label htmlFor="blog-title" className={labelClass}>
+                    Article Title <span className="text-rose-600">*</span>
+                  </label>
+                  <input
+                    id="blog-title"
+                    className={inputClass}
+                    value={form.title}
+                    maxLength={180}
+                    onChange={(e) => {
+                      const title = e.target.value;
+                      setForm((prev) => ({
+                        ...prev,
+                        title,
+                        slug: !editingId && !slugTouched ? slugifyBlogTitle(title) : prev.slug,
+                        seo_title: !seoTitleTouched ? title.slice(0, 70) : prev.seo_title,
+                      }));
+                    }}
+                    placeholder="e.g. How to Prepare Artwork for Flexographic Printing"
+                  />
+                </div>
+
+                <div className="md:col-span-2">
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label htmlFor="blog-slug" className="text-xs font-semibold text-slate-700">
+                      URL Slug <span className="text-rose-600">*</span>
+                    </label>
+                    {form.title.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSlugTouched(false);
+                          updateForm('slug', slugifyBlogTitle(form.title));
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Regenerate from title</span>
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="blog-slug"
+                    className={`${inputClass} font-mono text-xs`}
+                    value={form.slug}
+                    maxLength={180}
+                    onChange={(e) => {
+                      setSlugTouched(true);
+                      updateForm('slug', slugifyBlogTitle(e.target.value));
+                    }}
+                    placeholder="how-to-prepare-artwork-for-flexographic-printing"
+                  />
+                  <p className="mt-1 text-xs text-slate-500 font-mono truncate">
+                    Public URL: {computedCanonicalUrl}
+                  </p>
+                </div>
+
+                <div className="md:col-span-2">
+                  <label htmlFor="blog-excerpt" className={labelClass}>
+                    Short Excerpt <span className="text-slate-400 font-normal">(required to publish)</span>
+                  </label>
+                  <textarea
+                    id="blog-excerpt"
+                    className={inputClass}
+                    rows={2}
+                    maxLength={320}
+                    value={form.excerpt}
+                    onChange={(e) => updateForm('excerpt', e.target.value)}
+                    placeholder="A concise summary shown on blog cards and article headers."
+                  />
+                  <p className="mt-1 text-right text-xs text-slate-400 tabular-nums">
+                    {form.excerpt.length}/320
+                  </p>
+                </div>
               </div>
-              <textarea ref={contentRef} className={inputClass + ' min-h-[420px] font-mono text-[13px] leading-6'} value={form.content_markdown} onChange={(e) => updateForm('content_markdown', e.target.value)} placeholder={'# Main heading\\n\\nWrite your article here. Use the toolbar for headings, lists, links and emphasis.'} />
-              <p className="mt-1 text-xs text-slate-400">Content is stored as Markdown and safely rendered on published article pages. Raw HTML is not supported.</p>
+            </div>
+
+            {/* Markdown Content Editor + Safe Live Preview */}
+            <div className="rounded-2xl border border-black/[0.06] bg-white p-5 shadow-[0_2px_8px_rgba(0,0,0,0.02)] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                <div>
+                  <label htmlFor="blog-content" className="text-xs font-semibold text-slate-800 block">
+                    Article Content (Markdown) <span className="text-slate-400 font-normal">(required to publish)</span>
+                  </label>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Safe Markdown formatting only. Raw HTML and scripts are automatically escaped.
+                  </p>
+                </div>
+
+                <div
+                  className="inline-flex items-center gap-1 rounded-xl bg-slate-100 p-1"
+                  role="tablist"
+                  aria-label="Editor view mode"
+                >
+                  {(
+                    [
+                      { id: 'write', label: 'Write', icon: Edit3 },
+                      { id: 'split', label: 'Split', icon: Columns },
+                      { id: 'preview', label: 'Preview', icon: Eye },
+                    ] as const
+                  ).map((mode) => {
+                    const Icon = mode.icon;
+                    const active = editorMode === mode.id;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setEditorMode(mode.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                          active
+                            ? 'bg-white text-slate-900 shadow-2xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        <span>{mode.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Formatting Toolbar */}
+              {editorMode !== 'preview' && (
+                <div className="space-y-2">
+                  <div
+                    className="flex flex-wrap items-center gap-1.5"
+                    role="toolbar"
+                    aria-label="Markdown formatting"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => insertMarkdown('**', '**', 'bold text')}
+                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Bold"
+                    >
+                      B
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => insertMarkdown('*', '*', 'italic text')}
+                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs italic font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Italic"
+                    >
+                      I
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => prefixMarkdownLines('h2')}
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Heading 2"
+                    >
+                      <Heading2 className="w-3.5 h-3.5" />
+                      <span>H2</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => prefixMarkdownLines('h3')}
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Heading 3"
+                    >
+                      <Heading3 className="w-3.5 h-3.5" />
+                      <span>H3</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openLinkPopover}
+                      className={`min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
+                        linkPopoverOpen
+                          ? 'border-emerald-500 bg-emerald-50 text-emerald-800'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                      title="Insert link"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Link</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => prefixMarkdownLines('bullet')}
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Bulleted list"
+                    >
+                      <List className="w-3.5 h-3.5" />
+                      <span>Bullets</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => prefixMarkdownLines('numbered')}
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Numbered list"
+                    >
+                      <ListOrdered className="w-3.5 h-3.5" />
+                      <span>Numbered</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => prefixMarkdownLines('quote')}
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Blockquote"
+                    >
+                      <Quote className="w-3.5 h-3.5" />
+                      <span>Quote</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => insertMarkdown('`', '`', 'code')}
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Inline code"
+                    >
+                      <Code2 className="w-3.5 h-3.5" />
+                      <span>Code</span>
+                    </button>
+                  </div>
+
+                  {linkPopoverOpen && (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <input
+                          type="text"
+                          value={linkLabel}
+                          onChange={(e) => setLinkLabel(e.target.value)}
+                          placeholder="Link text (e.g. Read our prepress guide)"
+                          className={inputClass}
+                        />
+                        <input
+                          type="url"
+                          value={linkUrl}
+                          onChange={(e) => {
+                            setLinkUrl(e.target.value);
+                            if (linkError) setLinkError(null);
+                          }}
+                          placeholder="https://pressreadyart.com/..."
+                          className={inputClass}
+                        />
+                      </div>
+                      {linkError && <p className="text-xs text-rose-700 font-medium">{linkError}</p>}
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setLinkPopoverOpen(false)}
+                          className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-200/60 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleInsertLinkConfirm}
+                          className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 cursor-pointer"
+                        >
+                          Insert Link
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Editor + Preview Panes */}
+              <div
+                className={
+                  editorMode === 'split'
+                    ? 'grid grid-cols-1 gap-4 lg:grid-cols-2'
+                    : 'block'
+                }
+              >
+                {editorMode !== 'preview' && (
+                  <textarea
+                    id="blog-content"
+                    ref={contentRef}
+                    className={`${inputClass} min-h-[440px] font-mono text-[13px] leading-6 resize-y`}
+                    value={form.content_markdown}
+                    onChange={(e) => updateForm('content_markdown', e.target.value)}
+                    placeholder={`## Introduction\n\nWrite your article using Markdown. Use the toolbar above for headings, lists, links, blockquotes, and inline code.`}
+                  />
+                )}
+
+                {editorMode !== 'write' && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-5 min-h-[440px] max-h-[600px] overflow-y-auto">
+                    {form.title.trim() && (
+                      <div className="mb-5 pb-4 border-b border-slate-200/80 space-y-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                          <span className="font-semibold text-emerald-700">{form.category}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tabular-nums">{readingMinutes} min read</span>
+                        </div>
+                        <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+                          {form.title}
+                        </h1>
+                        {form.excerpt.trim() && (
+                          <p className="text-sm text-slate-600 leading-relaxed">{form.excerpt}</p>
+                        )}
+                        {form.featured_image_url && !imagePreviewError && (
+                          <img
+                            src={form.featured_image_url}
+                            alt={form.title}
+                            referrerPolicy="no-referrer"
+                            className="mt-3 aspect-video w-full rounded-xl border border-slate-200 object-cover"
+                          />
+                        )}
+                      </div>
+                    )}
+                    <SafeMarkdownPreview markdown={form.content_markdown} />
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
-          <aside className="space-y-4">
-            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-              <h3 className="mb-3 text-sm font-bold text-slate-900">Publishing details</h3>
-              <div className="space-y-3">
-                <div><label className={labelClass}>Category</label><select className={inputClass} value={form.category} onChange={(e) => updateForm('category', e.target.value)}>{['Prepress','Packaging','Vector Art','Color Separation','Screen Printing','DTF Printing','Print Production'].map((v) => <option key={v}>{v}</option>)}</select></div>
-                <div><label className={labelClass}>Tags</label><input className={inputClass} value={form.tags} onChange={(e) => updateForm('tags', e.target.value)} placeholder="dieline, prepress, packaging" /><p className="mt-1 text-xs text-slate-400">Comma-separated, up to 12 tags.</p></div>
-                <div><label className={labelClass}>Featured image</label><label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-3 py-4 text-sm font-medium text-slate-600 hover:border-emerald-400 hover:bg-emerald-50">{uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ImagePlus className="h-4 w-4" />}{uploading ? 'Uploading…' : 'Upload image'}<input type="file" accept="image/jpeg,image/png,image/webp,image/avif" className="hidden" disabled={uploading} onChange={(e) => void uploadFeaturedImage(e.target.files?.[0])} /></label>{form.featured_image_url && <div className="mt-3"><img src={form.featured_image_url} alt="Featured article" className="aspect-video w-full rounded-lg border border-slate-200 object-cover" /><button onClick={() => updateForm('featured_image_url', '')} className="mt-2 text-xs font-semibold text-rose-600">Remove image</button></div>}</div>
+          {/* Sidebar Controls Column */}
+          <aside className="space-y-5">
+            {/* Category & Tags */}
+            <div className="rounded-2xl border border-black/[0.06] bg-white p-5 shadow-[0_2px_8px_rgba(0,0,0,0.02)] space-y-4">
+              <h3 className="text-sm font-bold text-slate-900">Category &amp; Tags</h3>
+
+              <div>
+                <label htmlFor="blog-category" className={labelClass}>
+                  Category
+                </label>
+                <select
+                  id="blog-category"
+                  className={inputClass}
+                  value={form.category}
+                  onChange={(e) => updateForm('category', e.target.value)}
+                >
+                  {availableCategories.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="blog-tags" className={labelClass}>
+                  Tags
+                </label>
+                <input
+                  id="blog-tags"
+                  className={inputClass}
+                  value={form.tags}
+                  onChange={(e) => updateForm('tags', e.target.value)}
+                  placeholder="dieline, prepress, packaging"
+                />
+                <p className="mt-1 text-xs text-slate-400">
+                  Comma-separated, up to 12 tags.
+                </p>
+                {parsedFormTags.length > 0 && (
+                  <p className="mt-1.5 text-xs text-slate-600">
+                    Parsed ({parsedFormTags.length}/12): {parsedFormTags.join(' · ')}
+                  </p>
+                )}
               </div>
             </div>
-            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-              <h3 className="mb-3 text-sm font-bold text-slate-900">Search appearance</h3>
-              <div className="space-y-3">
-                <div><label className={labelClass}>SEO title</label><input className={inputClass} maxLength={70} value={form.seo_title} onChange={(e) => updateForm('seo_title', e.target.value)} placeholder="SEO title (up to 70 characters)" /><p className="mt-1 text-right text-xs text-slate-400">{form.seo_title.length}/70</p></div>
-                <div><label className={labelClass}>Meta description</label><textarea className={inputClass} rows={3} maxLength={170} value={form.seo_description} onChange={(e) => updateForm('seo_description', e.target.value)} placeholder="Describe the article clearly for searchers." /><p className="mt-1 text-right text-xs text-slate-400">{form.seo_description.length}/170</p></div>
+
+            {/* Featured Image */}
+            <div className="rounded-2xl border border-black/[0.06] bg-white p-5 shadow-[0_2px_8px_rgba(0,0,0,0.02)] space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-slate-900">Featured Image</h3>
+                <span className="text-[11px] font-medium text-slate-400">Max 10 MB</span>
+              </div>
+
+              <label
+                className={`flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-5 text-center transition ${
+                  uploading
+                    ? 'border-emerald-300 bg-emerald-50/60 cursor-wait'
+                    : 'border-slate-300 bg-slate-50/70 hover:border-emerald-500 hover:bg-emerald-50/40 cursor-pointer'
+                }`}
+              >
+                {uploading ? (
+                  <Loader2 className="h-5 w-5 animate-spin text-emerald-600" />
+                ) : (
+                  <ImagePlus className="h-5 w-5 text-slate-500" />
+                )}
+                <span className="text-xs font-semibold text-slate-700">
+                  {uploading
+                    ? `Uploading ${uploadFileName}…`
+                    : form.featured_image_url
+                    ? 'Replace featured image'
+                    : 'Upload featured image'}
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  JPG, PNG, WebP or AVIF · bucket: blog-media
+                </span>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/avif"
+                  className="hidden"
+                  disabled={uploading}
+                  onChange={(e) => void uploadFeaturedImage(e.target.files?.[0])}
+                />
+              </label>
+
+              {uploading && (
+                <div className="space-y-1">
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                    <div
+                      className="h-full bg-emerald-600 transition-all duration-200"
+                      style={{ width: `${uploadProgress}%` }}
+                    />
+                  </div>
+                  <p className="text-right text-[11px] font-mono tabular-nums text-slate-500">
+                    {uploadProgress}%
+                  </p>
+                </div>
+              )}
+
+              {form.featured_image_url && (
+                <div className="space-y-2 pt-1">
+                  {imagePreviewError ? (
+                    <div className="aspect-video w-full rounded-xl border border-slate-200 bg-slate-50 flex flex-col items-center justify-center gap-1.5 text-slate-400 text-xs p-3 text-center">
+                      <ImageIcon className="w-6 h-6" />
+                      <span>Preview could not load from image URL.</span>
+                    </div>
+                  ) : (
+                    <img
+                      src={form.featured_image_url}
+                      alt={form.title || 'Featured article preview'}
+                      referrerPolicy="no-referrer"
+                      onError={() => setImagePreviewError(true)}
+                      className="aspect-video w-full rounded-xl border border-slate-200 object-cover"
+                    />
+                  )}
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={uploading}
+                      className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer disabled:opacity-50"
+                    >
+                      Replace image
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateForm('featured_image_url', '');
+                        setUploadProgress(0);
+                      }}
+                      disabled={uploading}
+                      className="text-xs font-semibold text-rose-600 hover:underline cursor-pointer disabled:opacity-50"
+                    >
+                      Remove image
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* SEO Settings + Search Engine Preview */}
+            <div className="rounded-2xl border border-black/[0.06] bg-white p-5 shadow-[0_2px_8px_rgba(0,0,0,0.02)] space-y-4">
+              <div className="flex items-center gap-2">
+                <Globe className="w-4 h-4 text-emerald-600" />
+                <h3 className="text-sm font-bold text-slate-900">SEO Settings</h3>
+              </div>
+
+              <div>
+                <label htmlFor="blog-seo-title" className={labelClass}>
+                  SEO Title
+                </label>
+                <input
+                  id="blog-seo-title"
+                  className={inputClass}
+                  maxLength={70}
+                  value={form.seo_title}
+                  onChange={(e) => {
+                    setSeoTitleTouched(true);
+                    updateForm('seo_title', e.target.value);
+                  }}
+                  placeholder="SEO title (up to 70 characters)"
+                />
+                <p className="mt-1 text-right text-xs text-slate-400 tabular-nums">
+                  {form.seo_title.length}/70
+                </p>
+              </div>
+
+              <div>
+                <label htmlFor="blog-seo-description" className={labelClass}>
+                  Meta Description
+                </label>
+                <textarea
+                  id="blog-seo-description"
+                  className={inputClass}
+                  rows={3}
+                  maxLength={170}
+                  value={form.seo_description}
+                  onChange={(e) => updateForm('seo_description', e.target.value)}
+                  placeholder="Summarize the article clearly for search engines."
+                />
+                <p className="mt-1 text-right text-xs text-slate-400 tabular-nums">
+                  {form.seo_description.length}/170
+                </p>
+              </div>
+
+              <div className="border-t border-slate-100 pt-3 space-y-2">
+                <p className="text-xs font-semibold text-slate-700">Search Engine Preview</p>
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
+                  <p className="text-[11px] text-emerald-700 truncate font-mono">
+                    {computedCanonicalUrl}
+                  </p>
+                  <p className="text-sm font-semibold text-blue-700 leading-snug line-clamp-2">
+                    {serpTitle}
+                  </p>
+                  <p className="text-xs text-slate-600 leading-relaxed line-clamp-3">
+                    {serpDesc}
+                  </p>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Canonical URL is derived automatically from the article URL slug.
+                </p>
               </div>
             </div>
           </aside>
@@ -276,28 +1156,490 @@ export const AdminBlogView: React.FC = () => {
     );
   }
 
+  // ============================================================================
+  // DASHBOARD & ARTICLE TABLE VIEW
+  // ============================================================================
   return (
     <div className="space-y-6">
+      {/* Page Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div><p className="text-xs font-semibold uppercase tracking-widest text-emerald-700">Content workspace</p><h2 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">Blog Management</h2><p className="mt-1 text-sm text-slate-500">Create, edit and publish technical articles for PressReadyArt.</p></div>
-        <button onClick={openNewPost} className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700"><Plus className="h-4 w-4" /> New Article</button>
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-widest text-emerald-700">
+            Content workspace
+          </p>
+          <h2 className="mt-0.5 text-2xl font-bold tracking-tight text-slate-900">
+            Blog Management
+          </h2>
+          <p className="mt-1 text-sm text-slate-500">
+            Create, preview, and publish pre-press articles for PressReadyArt.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={openNewPost}
+          className="min-h-[42px] inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs hover:bg-emerald-700 transition cursor-pointer whitespace-nowrap"
+        >
+          <Plus className="h-4 w-4" />
+          <span>New Article</span>
+        </button>
       </div>
 
-      {notice && <div className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${notice.type === 'error' ? 'border-rose-200 bg-rose-50 text-rose-800' : 'border-emerald-200 bg-emerald-50 text-emerald-800'}`}><span>{notice.text}</span><button onClick={() => setNotice(null)} aria-label="Dismiss"><X className="h-4 w-4" /></button></div>}
+      {notice && (
+        <div
+          role={notice.type === 'error' ? 'alert' : 'status'}
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-medium ${
+            notice.type === 'error'
+              ? 'border-rose-200 bg-rose-50 text-rose-800'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          }`}
+        >
+          <span>{notice.text}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="p-1 rounded-lg hover:bg-black/5 cursor-pointer"
+            aria-label="Dismiss"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        {[{key:'all',label:'All articles',value:counts.all,icon:BookOpen},{key:'published',label:'Published',value:counts.published,icon:CheckCircle2},{key:'draft',label:'Drafts',value:counts.draft,icon:FileText}].map((item) => { const Icon = item.icon; return <div key={item.key} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"><div className="flex items-center justify-between"><span className="text-xs font-semibold text-slate-500">{item.label}</span><Icon className="h-4 w-4 text-emerald-600" /></div><p className="mt-2 text-2xl font-bold text-slate-900">{item.value}</p></div>; })}
+      {/* 4 Overview Cards */}
+      <section aria-label="Blog summary dashboard" className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {[
+          {
+            key: 'all' as BlogStatusFilter,
+            label: 'Total Articles',
+            value: counts.total,
+            subtext: 'All blog entries',
+            icon: BookOpen,
+            accent: 'text-slate-500',
+          },
+          {
+            key: 'published' as BlogStatusFilter,
+            label: 'Published Articles',
+            value: counts.published,
+            subtext: 'Live on public blog',
+            icon: CheckCircle2,
+            accent: 'text-emerald-600',
+          },
+          {
+            key: 'draft' as BlogStatusFilter,
+            label: 'Draft Articles',
+            value: counts.draft,
+            subtext: 'Private to admins',
+            icon: FileText,
+            accent: 'text-amber-600',
+          },
+          {
+            key: 'featured' as BlogStatusFilter,
+            label: 'Featured Articles',
+            value: counts.featured,
+            subtext: 'With featured image',
+            icon: Sparkles,
+            accent: 'text-emerald-600',
+          },
+        ].map((card) => {
+          const Icon = card.icon;
+          const active = statusFilter === card.key;
+          return (
+            <button
+              key={card.key}
+              type="button"
+              onClick={() =>
+                setStatusFilter(active && card.key !== 'all' ? 'all' : card.key)
+              }
+              className={`text-left p-5 bg-white border rounded-2xl transition-all cursor-pointer ${
+                active
+                  ? 'border-slate-900 ring-2 ring-slate-900/10 shadow-sm'
+                  : 'border-black/[0.06] hover:border-black/[0.14] shadow-[0_2px_8px_rgba(0,0,0,0.02)]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                  {card.label}
+                </span>
+                <Icon className={`w-4 h-4 shrink-0 ${card.accent}`} />
+              </div>
+              <div className="mt-2 text-3xl font-bold tracking-tight text-slate-900 tabular-nums">
+                {card.value}
+              </div>
+              <div className="mt-1 text-xs text-slate-500">{card.subtext}</div>
+            </button>
+          );
+        })}
+      </section>
+
+      {/* Search, Status Filter & Category Filter Bar */}
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-1 flex-col gap-3 sm:flex-row sm:items-center">
+          <div className="relative w-full sm:max-w-xs">
+            <Search className="absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 pointer-events-none" />
+            <input
+              type="text"
+              className={`${inputClass} pl-10`}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search title, slug, tags…"
+            />
+          </div>
+
+          <select
+            aria-label="Filter by category"
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value)}
+            className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-700 outline-none focus:border-emerald-600 focus:ring-3 focus:ring-emerald-600/10 sm:w-52"
+          >
+            <option value="all">All Categories</option>
+            {availableCategories.map((category) => (
+              <option key={category} value={category}>
+                {category}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="flex items-center gap-1 rounded-xl bg-slate-200/60 p-1 self-start lg:self-auto">
+          {(
+            [
+              { id: 'all', label: 'All' },
+              { id: 'published', label: 'Published' },
+              { id: 'draft', label: 'Drafts' },
+              { id: 'featured', label: 'Featured' },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setStatusFilter(item.id)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                statusFilter === item.id
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
       </div>
 
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="relative w-full sm:max-w-sm"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" /><input className={inputClass + ' pl-9'} value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search articles…" /></div>
-        <div className="flex gap-1 rounded-xl bg-slate-100 p-1">{(['all','published','draft'] as PostStatus[]).map((status) => <button key={status} onClick={() => setStatusFilter(status)} className={`rounded-lg px-3 py-2 text-xs font-semibold capitalize transition ${statusFilter === status ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}>{status}</button>)}</div>
+      {/* Articles Table */}
+      <div className="overflow-hidden rounded-2xl border border-black/[0.06] bg-white shadow-[0_2px_8px_rgba(0,0,0,0.02)]">
+        {loading ? (
+          <div className="flex items-center justify-center gap-2 p-14 text-sm text-slate-500">
+            <Loader2 className="h-4 w-4 animate-spin text-emerald-600" />
+            <span>Loading articles…</span>
+          </div>
+        ) : filteredPosts.length === 0 ? (
+          <div className="flex flex-col items-center px-6 py-14 text-center">
+            <div className="mb-3 rounded-2xl bg-emerald-50 p-3 text-emerald-700">
+              <BookOpen className="h-6 w-6" />
+            </div>
+            <h3 className="font-semibold text-slate-900">
+              {search || statusFilter !== 'all' || categoryFilter !== 'all'
+                ? 'No matching articles'
+                : 'No articles yet'}
+            </h3>
+            <p className="mt-1 max-w-sm text-sm text-slate-500">
+              {search || statusFilter !== 'all' || categoryFilter !== 'all'
+                ? 'Try clearing your search or adjusting the active filters.'
+                : 'Create your first article to publish pre-press guides for PressReadyArt.'}
+            </p>
+            <div className="mt-4 flex items-center gap-2">
+              {(search || statusFilter !== 'all' || categoryFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch('');
+                    setStatusFilter('all');
+                    setCategoryFilter('all');
+                  }}
+                  className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Clear filters
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={openNewPost}
+                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer"
+              >
+                <Plus className="h-4 w-4" />
+                <span>New Article</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-100 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <th className="py-3 pl-5 pr-3">Article</th>
+                    <th className="py-3 px-3">URL Slug</th>
+                    <th className="py-3 px-3">Category</th>
+                    <th className="py-3 px-3">Status</th>
+                    <th className="py-3 px-3">Last Updated</th>
+                    <th className="py-3 pl-3 pr-5 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm">
+                  {paginatedPosts.map((post) => {
+                    const isPublished = post.status === 'published';
+                    const isBusy = statusBusyId === post.id;
+                    return (
+                      <tr key={post.id} className="hover:bg-slate-50/60 transition-colors">
+                        <td className="py-3.5 pl-5 pr-3">
+                          <div className="flex items-center gap-3 min-w-[240px] max-w-md">
+                            <div className="h-11 w-16 shrink-0 overflow-hidden rounded-lg border border-slate-200/80 bg-slate-100">
+                              {post.featured_image_url ? (
+                                <img
+                                  src={post.featured_image_url}
+                                  alt={post.title}
+                                  referrerPolicy="no-referrer"
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                <div className="flex h-full w-full items-center justify-center text-slate-300">
+                                  <FileText className="h-4 w-4" />
+                                </div>
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => openEditPost(post)}
+                                className="font-semibold text-slate-900 hover:text-emerald-700 text-left truncate block max-w-[280px] cursor-pointer"
+                              >
+                                {post.title}
+                              </button>
+                              <p className="text-xs text-slate-500 truncate max-w-[280px]">
+                                {post.excerpt || 'No excerpt yet'}
+                              </p>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-3 font-mono text-xs text-slate-600 whitespace-nowrap max-w-[200px] truncate">
+                          /blog/{post.slug}
+                        </td>
+                        <td className="py-3.5 px-3 text-xs font-medium text-slate-700 whitespace-nowrap">
+                          {post.category}
+                        </td>
+                        <td className="py-3.5 px-3 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                            {isPublished ? (
+                              <>
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                <span className="text-emerald-700">Published</span>
+                              </>
+                            ) : (
+                              <>
+                                <FileText className="w-3.5 h-3.5 text-amber-600" />
+                                <span className="text-amber-700">Draft</span>
+                              </>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-3 text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                          {dateLabel(post.updated_at)}
+                        </td>
+                        <td className="py-3.5 pl-3 pr-5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setPreviewPost(post)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                              title="Preview article"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              <span className="hidden sm:inline">Preview</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditPost(post)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                              title="Edit article"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                              <span>Edit</span>
+                            </button>
+                            {isPublished ? (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleTogglePublishStatus(post, false)}
+                                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+                              >
+                                {isBusy ? 'Updating…' : 'Unpublish'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleTogglePublishStatus(post, true)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer disabled:opacity-50"
+                              >
+                                <Send className="h-3 w-3" />
+                                <span>{isBusy ? 'Publishing…' : 'Publish'}</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(post)}
+                              aria-label={`Delete ${post.title}`}
+                              className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                              title="Delete article"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Pagination Footer */}
+            {filteredPosts.length > PAGE_SIZE && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-5 py-3 text-xs text-slate-500">
+                <span className="tabular-nums">
+                  Showing {(safePage - 1) * PAGE_SIZE + 1}–
+                  {Math.min(safePage * PAGE_SIZE, filteredPosts.length)} of {filteredPosts.length}{' '}
+                  articles
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safePage <= 1}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    <span>Prev</span>
+                  </button>
+                  <span className="px-2 font-semibold text-slate-700 tabular-nums">
+                    Page {safePage} of {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <span>Next</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
       </div>
 
-      <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-        {loading ? <div className="flex items-center justify-center gap-2 p-12 text-sm text-slate-500"><Loader2 className="h-4 w-4 animate-spin" /> Loading articles…</div> : filteredPosts.length === 0 ? <div className="flex flex-col items-center px-6 py-14 text-center"><div className="mb-3 rounded-2xl bg-emerald-50 p-3 text-emerald-700"><BookOpen className="h-6 w-6" /></div><h3 className="font-semibold text-slate-900">{search || statusFilter !== 'all' ? 'No matching articles' : 'No articles yet'}</h3><p className="mt-1 max-w-sm text-sm text-slate-500">Create your first technical article to start building the PressReadyArt resource library.</p><button onClick={openNewPost} className="mt-4 inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700"><Plus className="h-4 w-4" /> Create first article</button></div> : <div className="divide-y divide-slate-100">{filteredPosts.map((post) => <article key={post.id} className="flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:p-5"><div className="h-20 w-full shrink-0 overflow-hidden rounded-xl bg-slate-100 sm:w-32">{post.featured_image_url ? <img src={post.featured_image_url} alt="" className="h-full w-full object-cover" /> : <div className="flex h-full items-center justify-center text-slate-300"><FileText className="h-7 w-7" /></div>}</div><div className="min-w-0 flex-1"><div className="mb-1 flex flex-wrap items-center gap-2"><span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold capitalize ${post.status === 'published' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>{post.status}</span><span className="text-xs text-slate-400">{post.category}</span><span className="text-xs text-slate-400">Updated {dateLabel(post.updated_at)}</span></div><h3 className="truncate text-sm font-bold text-slate-900">{post.title}</h3><p className="mt-1 truncate text-xs text-slate-500">/blog/{post.slug}</p></div><div className="flex shrink-0 items-center gap-2"><button onClick={() => openEditPost(post)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"><Edit3 className="h-3.5 w-3.5" /> Edit</button>{post.status === 'draft' ? <button onClick={() => void setStatus(post, true)} className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700"><Send className="h-3.5 w-3.5" /> Publish</button> : <button onClick={() => void setStatus(post, false)} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50">Unpublish</button>}<button onClick={() => void deletePost(post)} aria-label={`Delete ${post.title}`} className="rounded-lg p-2 text-slate-400 hover:bg-rose-50 hover:text-rose-600"><Trash2 className="h-4 w-4" /></button></div></article>)}</div>}
-      </div>
-      <p className="text-xs text-slate-400">Drafts are private to verified admins. Only published articles are readable publicly through the blog API.</p>
+      <p className="text-xs text-slate-400">
+        Drafts are visible only to verified administrators. Only published articles are publicly readable under Supabase RLS.
+      </p>
+
+      {/* Safe Article Preview Modal */}
+      {previewPost && (
+        <div
+          className="fixed inset-0 z-[65] flex items-center justify-center p-4 bg-black/35 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Article preview"
+        >
+          <div className="w-full max-w-3xl max-h-[88vh] bg-white border border-black/[0.08] rounded-2xl shadow-xl flex flex-col overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 text-xs text-slate-500">
+                  <span className="font-semibold text-emerald-700">{previewPost.category}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="capitalize">{previewPost.status}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">
+                    {estimateReadingTimeMinutes(previewPost.content_markdown)} min read
+                  </span>
+                </div>
+                <p className="text-xs font-mono text-slate-400 truncate mt-0.5">
+                  {computeCanonicalBlogUrl(previewPost.slug)}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = previewPost;
+                    setPreviewPost(null);
+                    openEditPost(target);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  <span>Edit</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewPost(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  aria-label="Close preview"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-y-auto p-6 space-y-5">
+              <div className="space-y-2">
+                <h2 className="text-2xl font-bold tracking-tight text-slate-900">
+                  {previewPost.title}
+                </h2>
+                {previewPost.excerpt && (
+                  <p className="text-sm text-slate-600 leading-relaxed">{previewPost.excerpt}</p>
+                )}
+                {previewPost.tags.length > 0 && (
+                  <p className="text-xs text-slate-500">
+                    Tags: {previewPost.tags.join(' · ')}
+                  </p>
+                )}
+              </div>
+
+              {previewPost.featured_image_url && (
+                <img
+                  src={previewPost.featured_image_url}
+                  alt={previewPost.title}
+                  referrerPolicy="no-referrer"
+                  className="aspect-video w-full rounded-xl border border-slate-200 object-cover"
+                />
+              )}
+
+              <SafeMarkdownPreview markdown={previewPost.content_markdown} />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Dialog */}
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="Delete blog article?"
+        description={
+          deleteTarget
+            ? `Permanently delete "${deleteTarget.title}" (/blog/${deleteTarget.slug})? This action cannot be undone.`
+            : ''
+        }
+        confirmLabel="Delete Article"
+        variant="danger"
+        busy={deleting}
+        onCancel={() => {
+          if (!deleting) setDeleteTarget(null);
+        }}
+        onConfirm={() => void handleConfirmDelete()}
+      />
     </div>
   );
 };

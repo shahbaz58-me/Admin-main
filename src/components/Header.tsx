@@ -52,6 +52,8 @@ export const Header: React.FC<HeaderProps> = ({
         return 'System & Order Notifications';
       case 'team':
         return 'Admin Access & Allowlist';
+      case 'blog':
+        return 'Blog Management';
       case 'hosting':
         return 'Free Deployment & Hosting Guide';
       default:
