@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  ArrowLeft, BookOpen, CheckCircle2, Clock3, Edit3, Eye, FileText,
-  ImagePlus, Loader2, Plus, Search, Send, Trash2, UploadCloud, X,
+  ArrowLeft, BookOpen, CheckCircle2, Edit3, FileText,
+  ImagePlus, Loader2, Plus, Search, Send, Trash2, X,
 } from 'lucide-react';
 import { requireSupabase } from '../lib/supabase';
 import type { Tables } from '../lib/supabase.types';
@@ -148,9 +148,9 @@ export const AdminBlogView: React.FC = () => {
         ? await client.from('blog_posts').update(payload).eq('id', editingId)
         : await client.from('blog_posts').insert(payload);
       if (result.error) throw result.error;
-      setNotice({ type: 'success', text: publish ? 'Post published successfully.' : 'Draft saved successfully.' });
       setEditorOpen(false);
       await loadPosts();
+      setNotice({ type: 'success', text: publish ? 'Post published successfully.' : 'Draft saved successfully.' });
     } catch (error) {
       setNotice({ type: 'error', text: error instanceof Error ? error.message : 'Could not save this post.' });
     } finally {
