@@ -181,6 +181,9 @@ describe('blogCms safe Markdown parser and URL sanitization', () => {
   it('allows only safe HTTP/HTTPS and site-relative URLs', () => {
     expect(isSafeBlogLinkUrl('https://pressreadyart.com/services')).toBe(true);
     expect(isSafeBlogLinkUrl('/blog/prepress')).toBe(true);
+    expect(isSafeBlogLinkUrl('/#services')).toBe(true);
+    expect(isSafeBlogLinkUrl('/\\\\evil.example.com')).toBe(false);
+    expect(isSafeBlogLinkUrl('/%5cevil.example.com')).toBe(false);
     expect(isSafeBlogLinkUrl('javascript:alert(1)')).toBe(false);
     expect(isSafeBlogLinkUrl('data:text/html,<script>alert(1)</script>')).toBe(false);
     expect(isSafeBlogLinkUrl('//evil.example.com')).toBe(false);

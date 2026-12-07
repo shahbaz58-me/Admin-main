@@ -280,6 +280,17 @@ export const AdminBlogView: React.FC = () => {
     );
   }, []);
 
+  // Read directly from the live contentEditable DOM before any save/navigation action.
+  // This closes the small state-update timing gap between the last keystroke and button click.
+  const getCurrentFormSnapshot = (): BlogPostFormInput => {
+    const editor = editorRef.current;
+    if (!editor) return form;
+    const contentMarkdown = serializeEditorHtmlToMarkdown(editor.innerHTML);
+    return contentMarkdown === form.content_markdown
+      ? form
+      : { ...form, content_markdown: contentMarkdown };
+  };
+
   const findAncestorElement = <T extends HTMLElement>(
     node: Node | null,
     tagNames: string[]
@@ -844,7 +855,10 @@ export const AdminBlogView: React.FC = () => {
   };
 
   const savePost = async (publish: boolean) => {
-    const validation = validateBlogPostForm(form, {
+    const formSnapshot = getCurrentFormSnapshot();
+    if (formSnapshot !== form) setForm(formSnapshot);
+
+    const validation = validateBlogPostForm(formSnapshot, {
       publish,
       existingPosts: posts,
       editingId,
@@ -856,7 +870,7 @@ export const AdminBlogView: React.FC = () => {
     }
 
     await persistPostPayload(
-      form,
+      formSnapshot,
       publish,
       publish
         ? 'Article "/blog/{slug}" published successfully.'
@@ -867,23 +881,32 @@ export const AdminBlogView: React.FC = () => {
   const handleBackFromEditor = async () => {
     if (saving || uploading) return;
 
-    const currentExisting = editingId ? posts.find((p) => p.id === editingId) ?? null : null;
-    const isDirty = hasUnsavedBlogFormChanges(form, initialFormRef.current);
-    const hasContent = hasBlogDraftContent(form);
+    const formSnapshot = getCurrentFormSnapshot();
+    if (formSnapshot !== form) setForm(formSnapshot);
 
-    // If creating a brand-new article or editing an existing draft with unsaved changes,
-    // automatically persist the article into Drafts before returning to the articles table.
+    const currentExisting = editingId ? posts.find((p) => p.id === editingId) ?? null : null;
+    const isDirty = hasUnsavedBlogFormChanges(formSnapshot, initialFormRef.current);
+    const hasContent = hasBlogDraftContent(formSnapshot);
+
+    // Do not silently discard edits to a live published article or unpublish it without consent.
+    if (currentExisting?.status === 'published' && isDirty) {
+      setNotice({
+        type: 'error',
+        text: 'This article is already published. Your unsaved edits are still in the editor. Use “Unpublish & Save Draft” to save them as a draft, or publish the updates.',
+      });
+      return;
+    }
+
+    // New articles and existing drafts are automatically saved as drafts before returning.
     const shouldAutoSaveDraft =
-      isDirty &&
-      hasContent &&
-      (!currentExisting || currentExisting.status !== 'published');
+      isDirty && hasContent && (!currentExisting || currentExisting.status !== 'published');
 
     if (!shouldAutoSaveDraft) {
       setEditorOpen(false);
       return;
     }
 
-    const draftForm = prepareAutoDraftFormInput(form, posts, editingId);
+    const draftForm = prepareAutoDraftFormInput(formSnapshot, posts, editingId);
     await persistPostPayload(
       draftForm,
       false,

@@ -83,7 +83,19 @@ export function isSafeBlogLinkUrl(rawUrl: string): boolean {
   if (/[\u0000-\u001F\u007F]/.test(trimmed)) return false;
 
   if (trimmed.startsWith('/')) {
-    return !trimmed.startsWith('//');
+    // Backslashes are treated as path separators by URL parsers in some browsers.
+    // Reject literal and percent-encoded backslashes to prevent a root-relative
+    // link from being interpreted as a protocol-relative external URL.
+    if (trimmed.startsWith('//') || trimmed.includes('\\') || /%5c/i.test(trimmed)) {
+      return false;
+    }
+
+    try {
+      const siteOrigin = new URL(PUBLIC_BLOG_BASE_URL).origin;
+      return new URL(trimmed, siteOrigin).origin === siteOrigin;
+    } catch {
+      return false;
+    }
   }
 
   const lower = trimmed.toLowerCase();
