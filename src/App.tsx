@@ -21,6 +21,7 @@ import { NotificationToastStack } from './components/NotificationToastStack';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Order } from './types';
 import { Menu } from 'lucide-react';
+import { AdminBlogView } from './components/AdminBlogView';
 
 function AdminAppContent() {
   const { user, isAdmin, loading } = useAuth();
@@ -118,6 +119,8 @@ function AdminAppContent() {
           {currentTab === 'team' && <AdminAllowlistView />}
 
           {currentTab === 'hosting' && <HostingGuideModal />}
+
+          {currentTab === 'blog' && <AdminBlogView />}
         </main>
       </div>
 
