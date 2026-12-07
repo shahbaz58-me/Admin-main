@@ -4,12 +4,15 @@ import {
   canPublishExistingPost,
   computeCanonicalBlogUrl,
   estimateReadingTimeMinutes,
+  hasBlogDraftContent,
+  hasUnsavedBlogFormChanges,
   isSafeBlogLinkUrl,
   isValidBlogSlug,
   mapBlogSaveError,
   parseBlogTags,
   parseInlineMarkdown,
   parseSafeMarkdownBlocks,
+  prepareAutoDraftFormInput,
   slugifyBlogTitle,
   validateBlogImageFile,
   validateBlogPostForm,
@@ -221,5 +224,111 @@ describe('blogCms safe Markdown parser and URL sanitization', () => {
       type: 'paragraph',
       tokens: [{ type: 'text', text: '<script>alert("xss")</script>' }],
     });
+  });
+
+  it('supports mailto/tel links, H5-H6, strikethrough, underline, nested lists, and GFM tables', () => {
+    expect(isSafeBlogLinkUrl('mailto:team@pressreadyart.com')).toBe(true);
+    expect(isSafeBlogLinkUrl('tel:+1-800-555-0199')).toBe(true);
+    expect(isSafeBlogLinkUrl('vbscript:msgbox(1)')).toBe(false);
+
+    const inline = parseInlineMarkdown(
+      'Read [Wiki](https://en.wikipedia.org/wiki/Prepress_(printing)), <u>spot</u>, ~~old~~, and ***note***.'
+    );
+    expect(inline).toContainEqual({
+      type: 'link',
+      label: 'Wiki',
+      url: 'https://en.wikipedia.org/wiki/Prepress_(printing)',
+    });
+    expect(inline).toContainEqual({ type: 'underline', text: 'spot' });
+    expect(inline).toContainEqual({ type: 'strikethrough', text: 'old' });
+    expect(inline).toContainEqual({ type: 'bold_italic', text: 'note' });
+
+    const md = [
+      '##### H5 Label',
+      '###### H6 Label',
+      '- Top bullet',
+      '  1. Nested numbered',
+      '  2. Second nested',
+      '| Service | Link |',
+      '| :--- | ---: |',
+      '| Vector | [Order](https://pressreadyart.com/order) |',
+    ].join('\n');
+
+    const blocks = parseSafeMarkdownBlocks(md);
+    expect(blocks.map((b) => b.type)).toEqual(['heading', 'heading', 'unordered_list', 'table']);
+    expect(blocks[0]).toMatchObject({ type: 'heading', level: 5 });
+    expect(blocks[1]).toMatchObject({ type: 'heading', level: 6 });
+    if (blocks[2].type === 'unordered_list') {
+      expect(blocks[2].items[0].children[0].type).toBe('ordered_list');
+      expect(blocks[2].items[0].children[0].items).toHaveLength(2);
+    }
+    if (blocks[3].type === 'table') {
+      expect(blocks[3].alignments).toEqual(['left', 'right']);
+      expect(blocks[3].rows).toHaveLength(1);
+      expect(blocks[3].rows[0][1]).toContainEqual({
+        type: 'link',
+        label: 'Order',
+        url: 'https://pressreadyart.com/order',
+      });
+    }
+  });
+});
+
+describe('blogCms auto-draft on Back helpers', () => {
+  const empty = {
+    title: '',
+    slug: '',
+    excerpt: '',
+    content_markdown: '',
+    category: 'Prepress',
+    tags: '',
+    featured_image_url: '',
+    seo_title: '',
+    seo_description: '',
+  };
+
+  it('detects empty vs modified blog forms accurately', () => {
+    expect(hasBlogDraftContent(empty)).toBe(false);
+    expect(hasUnsavedBlogFormChanges(empty, { ...empty })).toBe(false);
+
+    const withContent = { ...empty, content_markdown: '## Bleed Setup\n\nAlways add 3mm bleed.' };
+    expect(hasBlogDraftContent(withContent)).toBe(true);
+    expect(hasUnsavedBlogFormChanges(withContent, empty)).toBe(true);
+  });
+
+  it('derives valid draft title and unique slug even when only body content was written before clicking Back', () => {
+    const existingPosts = [
+      { id: 'post-1', slug: 'bleed-setup-guide' },
+      { id: 'post-2', slug: 'untitled-draft' },
+    ];
+
+    const fromBodyOnly = prepareAutoDraftFormInput(
+      {
+        ...empty,
+        content_markdown: '## Bleed Setup Guide\n\nUse [Vector Services](https://pressreadyart.com).',
+      },
+      existingPosts,
+      null
+    );
+
+    expect(fromBodyOnly.title).toBe('Bleed Setup Guide');
+    expect(fromBodyOnly.slug).toBe('bleed-setup-guide-2');
+    expect(
+      validateBlogPostForm(fromBodyOnly, { publish: false, existingPosts, editingId: null })
+    ).toEqual({ valid: true });
+
+    const fromExcerptOnly = prepareAutoDraftFormInput(
+      {
+        ...empty,
+        tags: 'dieline',
+      },
+      existingPosts,
+      null
+    );
+    expect(fromExcerptOnly.title).toBe('Untitled Draft');
+    expect(fromExcerptOnly.slug).toBe('untitled-draft-2');
+    expect(
+      validateBlogPostForm(fromExcerptOnly, { publish: false, existingPosts, editingId: null })
+    ).toEqual({ valid: true });
   });
 });

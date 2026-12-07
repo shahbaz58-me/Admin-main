@@ -1,6 +1,8 @@
 import React from 'react';
 import {
   InlineMarkdownToken,
+  MarkdownListItem,
+  parseInlineMarkdown,
   parseSafeMarkdownBlocks,
 } from '../lib/blogCms';
 
@@ -9,21 +11,63 @@ interface SafeMarkdownPreviewProps {
   emptyMessage?: string;
 }
 
-const renderInlineTokens = (tokens: InlineMarkdownToken[], keyPrefix: string) =>
+const hasNestedFormattingSyntax = (text: string) =>
+  /(\*\*|\*|~~|`|<br\s*\/?>|<u>|\[[^\]]+\]\([^)]+\))/i.test(text);
+
+const renderNestedInline = (
+  text: string,
+  keyPrefix: string,
+  depth: number,
+  allowLinks: boolean
+): React.ReactNode => {
+  if (depth >= 3 || !hasNestedFormattingSyntax(text)) {
+    return text;
+  }
+  const innerTokens = parseInlineMarkdown(text, { allowLinks });
+  if (innerTokens.length === 1 && innerTokens[0].type === 'text') {
+    return innerTokens[0].text;
+  }
+  return renderInlineTokens(innerTokens, keyPrefix, depth + 1, allowLinks);
+};
+
+const renderInlineTokens = (
+  tokens: InlineMarkdownToken[],
+  keyPrefix: string,
+  depth = 0,
+  allowLinks = true
+): React.ReactNode =>
   tokens.map((token, idx) => {
     const key = `${keyPrefix}-${idx}`;
     switch (token.type) {
+      case 'bold_italic':
+        return (
+          <strong key={key} className="font-semibold italic text-slate-900">
+            {renderNestedInline(token.text, key, depth, allowLinks)}
+          </strong>
+        );
       case 'bold':
         return (
           <strong key={key} className="font-semibold text-slate-900">
-            {token.text}
+            {renderNestedInline(token.text, key, depth, allowLinks)}
           </strong>
         );
       case 'italic':
         return (
           <em key={key} className="italic text-slate-800">
-            {token.text}
+            {renderNestedInline(token.text, key, depth, allowLinks)}
           </em>
+        );
+      case 'underline':
+        return (
+          <u key={key} className="underline decoration-slate-400 underline-offset-2">
+            {renderNestedInline(token.text, key, depth, allowLinks)}
+          </u>
+        );
+      case 'strikethrough':
+        return (
+          <s key={key} className="line-through text-slate-500">
+            {renderNestedInline(token.text, key, depth, allowLinks)}
+          </s>
         );
       case 'code':
         return (
@@ -34,22 +78,62 @@ const renderInlineTokens = (tokens: InlineMarkdownToken[], keyPrefix: string) =>
             {token.text}
           </code>
         );
-      case 'link':
+      case 'link': {
+        const isExternal = /^https?:\/\//i.test(token.url);
         return (
           <a
             key={key}
             href={token.url}
-            target="_blank"
-            rel="noopener noreferrer nofollow"
+            target={isExternal ? '_blank' : undefined}
+            rel={isExternal ? 'noopener noreferrer nofollow' : undefined}
             className="font-medium text-emerald-700 underline decoration-emerald-600/40 underline-offset-2 hover:text-emerald-800"
           >
-            {token.label}
+            {renderNestedInline(token.label, key, depth, false)}
           </a>
         );
+      }
+      case 'br':
+        return <br key={key} />;
       default:
         return <React.Fragment key={key}>{token.text}</React.Fragment>;
     }
   });
+
+const renderList = (
+  type: 'unordered_list' | 'ordered_list',
+  items: MarkdownListItem[],
+  keyPrefix: string,
+  depth = 0
+): React.ReactNode => {
+  const Tag = type === 'unordered_list' ? 'ul' : 'ol';
+  const listStyleClass =
+    type === 'unordered_list'
+      ? depth === 0
+        ? 'list-disc'
+        : depth === 1
+        ? 'list-[circle]'
+        : 'list-[square]'
+      : 'list-decimal';
+
+  return (
+    <Tag
+      key={keyPrefix}
+      className={`${listStyleClass} pl-6 space-y-1.5 text-slate-700 ${depth > 0 ? 'mt-1.5' : ''}`}
+    >
+      {items.map((item, itemIdx) => {
+        const itemKey = `${keyPrefix}-li-${itemIdx}`;
+        return (
+          <li key={itemKey} className="leading-6">
+            <span>{renderInlineTokens(item.tokens, itemKey)}</span>
+            {item.children.map((child, childIdx) =>
+              renderList(child.type, child.items, `${itemKey}-sub-${childIdx}`, depth + 1)
+            )}
+          </li>
+        );
+      })}
+    </Tag>
+  );
+};
 
 export const SafeMarkdownPreview: React.FC<SafeMarkdownPreviewProps> = ({
   markdown,
@@ -98,10 +182,24 @@ export const SafeMarkdownPreview: React.FC<SafeMarkdownPreviewProps> = ({
                 </h3>
               );
             }
+            if (block.level === 4) {
+              return (
+                <h4 key={key} className="text-base font-semibold text-slate-900 pt-1">
+                  {renderInlineTokens(block.tokens, key)}
+                </h4>
+              );
+            }
+            if (block.level === 5) {
+              return (
+                <h5 key={key} className="text-sm font-semibold uppercase tracking-wide text-slate-800 pt-1">
+                  {renderInlineTokens(block.tokens, key)}
+                </h5>
+              );
+            }
             return (
-              <h4 key={key} className="text-base font-semibold text-slate-900 pt-1">
+              <h6 key={key} className="text-xs font-semibold uppercase tracking-wider text-slate-600 pt-1">
                 {renderInlineTokens(block.tokens, key)}
-              </h4>
+              </h6>
             );
           }
           case 'paragraph':
@@ -111,24 +209,58 @@ export const SafeMarkdownPreview: React.FC<SafeMarkdownPreviewProps> = ({
               </p>
             );
           case 'unordered_list':
-            return (
-              <ul key={key} className="list-disc pl-6 space-y-1.5 text-slate-700">
-                {block.items.map((item, itemIdx) => (
-                  <li key={`${key}-li-${itemIdx}`} className="leading-6">
-                    {renderInlineTokens(item, `${key}-li-${itemIdx}`)}
-                  </li>
-                ))}
-              </ul>
-            );
           case 'ordered_list':
+            return renderList(block.type, block.items, key);
+          case 'table':
             return (
-              <ol key={key} className="list-decimal pl-6 space-y-1.5 text-slate-700">
-                {block.items.map((item, itemIdx) => (
-                  <li key={`${key}-ol-${itemIdx}`} className="leading-6">
-                    {renderInlineTokens(item, `${key}-ol-${itemIdx}`)}
-                  </li>
-                ))}
-              </ol>
+              <div key={key} className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+                <table className="w-full border-collapse text-left text-xs sm:text-sm">
+                  <thead className="bg-slate-50 border-b border-slate-200">
+                    <tr>
+                      {block.headers.map((headerTokens, colIdx) => {
+                        const align = block.alignments[colIdx];
+                        const alignClass =
+                          align === 'center'
+                            ? 'text-center'
+                            : align === 'right'
+                            ? 'text-right'
+                            : 'text-left';
+                        return (
+                          <th
+                            key={`${key}-th-${colIdx}`}
+                            className={`px-3.5 py-2.5 font-semibold text-slate-900 ${alignClass}`}
+                          >
+                            {renderInlineTokens(headerTokens, `${key}-th-${colIdx}`)}
+                          </th>
+                        );
+                      })}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {block.rows.map((rowCells, rowIdx) => (
+                      <tr key={`${key}-tr-${rowIdx}`} className="hover:bg-slate-50/50">
+                        {rowCells.map((cellTokens, colIdx) => {
+                          const align = block.alignments[colIdx];
+                          const alignClass =
+                            align === 'center'
+                              ? 'text-center'
+                              : align === 'right'
+                              ? 'text-right'
+                              : 'text-left';
+                          return (
+                            <td
+                              key={`${key}-td-${rowIdx}-${colIdx}`}
+                              className={`px-3.5 py-2.5 text-slate-700 align-top ${alignClass}`}
+                            >
+                              {renderInlineTokens(cellTokens, `${key}-td-${rowIdx}-${colIdx}`)}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             );
           case 'blockquote':
             return (

@@ -38,19 +38,24 @@ import {
   canPublishExistingPost,
   computeCanonicalBlogUrl,
   estimateReadingTimeMinutes,
+  hasBlogDraftContent,
+  hasUnsavedBlogFormChanges,
   isSafeBlogLinkUrl,
   mapBlogSaveError,
   parseBlogTags,
+  prepareAutoDraftFormInput,
   slugifyBlogTitle,
   validateBlogImageFile,
   validateBlogPostForm,
 } from '../lib/blogCms';
+import { insertConvertedPasteAtSelection } from '../lib/wordToMarkdown';
 import { SafeMarkdownPreview } from './SafeMarkdownPreview';
 import { ConfirmDialog } from './ConfirmDialog';
 
 type EditorTabMode = 'write' | 'preview' | 'split';
 
 const PAGE_SIZE = 10;
+const WORD_PASTE_PREF_KEY = 'pra_blog_preserve_word_paste';
 
 const EMPTY_FORM: BlogPostFormInput = {
   title: '',
@@ -110,6 +115,18 @@ export const AdminBlogView: React.FC = () => {
   const [linkUrl, setLinkUrl] = useState('https://');
   const [linkError, setLinkError] = useState<string | null>(null);
 
+  // Microsoft Word formatting preservation toggle (default ON)
+  const [preserveWordFormatting, setPreserveWordFormatting] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(WORD_PASTE_PREF_KEY);
+      if (saved === 'false') return false;
+    } catch {
+      // Ignore storage access restrictions
+    }
+    return true;
+  });
+  const [pasteNotice, setPasteNotice] = useState<string | null>(null);
+
   // Preview & Delete confirmation modals
   const [previewPost, setPreviewPost] = useState<BlogPost | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<BlogPost | null>(null);
@@ -121,6 +138,8 @@ export const AdminBlogView: React.FC = () => {
 
   const contentRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pasteNoticeTimerRef = useRef<number | null>(null);
+  const initialFormRef = useRef<BlogPostFormInput>(EMPTY_FORM);
 
   const loadPosts = useCallback(async () => {
     setLoading(true);
@@ -280,12 +299,101 @@ export const AdminBlogView: React.FC = () => {
     const cleanLabel = linkLabel.trim() || 'link text';
     const cleanUrl = linkUrl.trim();
     if (!isSafeBlogLinkUrl(cleanUrl)) {
-      setLinkError('Enter a valid HTTP, HTTPS, or site-relative (/...) URL.');
+      setLinkError('Enter a valid HTTP, HTTPS, mailto:, tel:, or site-relative (/...) URL.');
       return;
     }
     insertMarkdown(`[${cleanLabel}](`, ')', cleanUrl);
     setLinkPopoverOpen(false);
     setLinkError(null);
+  };
+
+  const togglePreserveWordFormatting = () => {
+    setPreserveWordFormatting((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(WORD_PASTE_PREF_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    return () => {
+      if (pasteNoticeTimerRef.current !== null) {
+        window.clearTimeout(pasteNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleContentPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!preserveWordFormatting) return;
+    const clipboardData = e.clipboardData;
+    if (!clipboardData) return;
+
+    const htmlClipboard = clipboardData.getData('text/html') || '';
+    if (!htmlClipboard.trim()) return;
+
+    const plainClipboard = clipboardData.getData('text/plain') || '';
+    const textarea = e.currentTarget;
+    const selectionStart = textarea.selectionStart ?? form.content_markdown.length;
+    const selectionEnd = textarea.selectionEnd ?? selectionStart;
+
+    const result = insertConvertedPasteAtSelection({
+      currentValue: form.content_markdown,
+      selectionStart,
+      selectionEnd,
+      htmlClipboard,
+      plainClipboard,
+      preserveWordFormatting,
+    });
+
+    if (!result.intercepted) return;
+
+    e.preventDefault();
+
+    // Try native execCommand('insertText') first so browser Undo/Redo works smoothly
+    let appliedNatively = false;
+    try {
+      textarea.focus();
+      textarea.setSelectionRange(selectionStart, selectionEnd);
+      if (typeof document.execCommand === 'function') {
+        appliedNatively = document.execCommand('insertText', false, result.insertedText);
+      }
+    } catch {
+      appliedNatively = false;
+    }
+
+    if (appliedNatively && textarea.value === result.nextValue) {
+      updateForm('content_markdown', textarea.value);
+    } else {
+      updateForm('content_markdown', result.nextValue);
+    }
+
+    requestAnimationFrame(() => {
+      textarea.focus();
+      textarea.setSelectionRange(result.nextCaretPos, result.nextCaretPos);
+    });
+
+    const summaryParts: string[] = [];
+    if (result.stats.headings > 0) summaryParts.push(`${result.stats.headings} heading${result.stats.headings > 1 ? 's' : ''}`);
+    if (result.stats.links > 0) summaryParts.push(`${result.stats.links} link${result.stats.links > 1 ? 's' : ''}`);
+    if (result.stats.listItems > 0) summaryParts.push(`${result.stats.listItems} list item${result.stats.listItems > 1 ? 's' : ''}`);
+    if (result.stats.tables > 0) summaryParts.push(`${result.stats.tables} table${result.stats.tables > 1 ? 's' : ''}`);
+
+    const sourceLabel = result.isWordHtml ? 'Microsoft Word formatting' : 'Rich formatting';
+    const message =
+      summaryParts.length > 0
+        ? `${sourceLabel} preserved (${summaryParts.join(', ')}).`
+        : `${sourceLabel} preserved on paste.`;
+    setPasteNotice(message);
+    if (pasteNoticeTimerRef.current !== null) {
+      window.clearTimeout(pasteNoticeTimerRef.current);
+    }
+    pasteNoticeTimerRef.current = window.setTimeout(() => {
+      setPasteNotice(null);
+    }, 4500);
   };
 
   const openNewPost = () => {
@@ -297,21 +405,14 @@ export const AdminBlogView: React.FC = () => {
     setImagePreviewError(false);
     setUploadProgress(0);
     setUploadFileName('');
+    initialFormRef.current = { ...EMPTY_FORM };
     setForm(EMPTY_FORM);
     setNotice(null);
     setEditorOpen(true);
   };
 
   const openEditPost = (post: BlogPost) => {
-    setEditingId(post.id);
-    setSlugTouched(true);
-    setSeoTitleTouched(Boolean(post.seo_title?.trim()));
-    setEditorMode('write');
-    setLinkPopoverOpen(false);
-    setImagePreviewError(false);
-    setUploadProgress(0);
-    setUploadFileName('');
-    setForm({
+    const initialForm: BlogPostFormInput = {
       title: post.title,
       slug: post.slug,
       excerpt: post.excerpt,
@@ -321,7 +422,17 @@ export const AdminBlogView: React.FC = () => {
       featured_image_url: post.featured_image_url ?? '',
       seo_title: post.seo_title,
       seo_description: post.seo_description,
-    });
+    };
+    setEditingId(post.id);
+    setSlugTouched(true);
+    setSeoTitleTouched(Boolean(post.seo_title?.trim()));
+    setEditorMode('write');
+    setLinkPopoverOpen(false);
+    setImagePreviewError(false);
+    setUploadProgress(0);
+    setUploadFileName('');
+    initialFormRef.current = initialForm;
+    setForm(initialForm);
     setNotice(null);
     setEditorOpen(true);
   };
@@ -393,18 +504,11 @@ export const AdminBlogView: React.FC = () => {
     }
   };
 
-  const savePost = async (publish: boolean) => {
-    const validation = validateBlogPostForm(form, {
-      publish,
-      existingPosts: posts,
-      editingId,
-    });
-
-    if (!validation.valid) {
-      setNotice({ type: 'error', text: validation.error });
-      return;
-    }
-
+  const persistPostPayload = async (
+    targetForm: BlogPostFormInput,
+    publish: boolean,
+    successText: string
+  ) => {
     setSaving(true);
     setNotice(null);
     try {
@@ -413,19 +517,19 @@ export const AdminBlogView: React.FC = () => {
         data: { user },
       } = await client.auth.getUser();
       const existing = posts.find((post) => post.id === editingId);
-      const cleanTags = parseBlogTags(form.tags);
+      const cleanTags = parseBlogTags(targetForm.tags);
       const nowIso = new Date().toISOString();
 
       const payload = {
-        title: form.title.trim(),
-        slug: form.slug.trim(),
-        excerpt: form.excerpt.trim(),
-        content_markdown: form.content_markdown,
-        category: form.category.trim() || 'Prepress',
+        title: targetForm.title.trim(),
+        slug: targetForm.slug.trim(),
+        excerpt: targetForm.excerpt.trim(),
+        content_markdown: targetForm.content_markdown,
+        category: targetForm.category.trim() || 'Prepress',
         tags: cleanTags,
-        featured_image_url: form.featured_image_url.trim() || null,
-        seo_title: (form.seo_title.trim() || form.title.trim()).slice(0, 70),
-        seo_description: form.seo_description.trim(),
+        featured_image_url: targetForm.featured_image_url.trim() || null,
+        seo_title: (targetForm.seo_title.trim() || targetForm.title.trim()).slice(0, 70),
+        seo_description: targetForm.seo_description.trim(),
         status: publish ? 'published' : 'draft',
         published_at: publish ? existing?.published_at || nowIso : null,
         author_id: existing?.author_id || user?.id || null,
@@ -442,9 +546,7 @@ export const AdminBlogView: React.FC = () => {
       await loadPosts();
       setNotice({
         type: 'success',
-        text: publish
-          ? `Article "/blog/${payload.slug}" published successfully.`
-          : 'Draft saved successfully.',
+        text: successText.replace('{slug}', payload.slug),
       });
     } catch (error) {
       setNotice({
@@ -454,6 +556,54 @@ export const AdminBlogView: React.FC = () => {
     } finally {
       setSaving(false);
     }
+  };
+
+  const savePost = async (publish: boolean) => {
+    const validation = validateBlogPostForm(form, {
+      publish,
+      existingPosts: posts,
+      editingId,
+    });
+
+    if (!validation.valid) {
+      setNotice({ type: 'error', text: validation.error });
+      return;
+    }
+
+    await persistPostPayload(
+      form,
+      publish,
+      publish
+        ? 'Article "/blog/{slug}" published successfully.'
+        : 'Draft saved successfully.'
+    );
+  };
+
+  const handleBackFromEditor = async () => {
+    if (saving || uploading) return;
+
+    const currentExisting = editingId ? posts.find((p) => p.id === editingId) ?? null : null;
+    const isDirty = hasUnsavedBlogFormChanges(form, initialFormRef.current);
+    const hasContent = hasBlogDraftContent(form);
+
+    // If creating a brand-new article or editing an existing draft with unsaved changes,
+    // automatically persist the article into Drafts before returning to the articles table.
+    const shouldAutoSaveDraft =
+      isDirty &&
+      hasContent &&
+      (!currentExisting || currentExisting.status !== 'published');
+
+    if (!shouldAutoSaveDraft) {
+      setEditorOpen(false);
+      return;
+    }
+
+    const draftForm = prepareAutoDraftFormInput(form, posts, editingId);
+    await persistPostPayload(
+      draftForm,
+      false,
+      'Unfinished article saved to drafts automatically.'
+    );
   };
 
   const handleConfirmDelete = async () => {
@@ -562,12 +712,17 @@ export const AdminBlogView: React.FC = () => {
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setEditorOpen(false)}
-              disabled={saving}
-              className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 transition cursor-pointer"
+              onClick={() => void handleBackFromEditor()}
+              disabled={saving || uploading}
+              className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 transition cursor-pointer disabled:opacity-50"
               aria-label="Back to articles"
+              title="Back to articles (saves unfinished article to Drafts)"
             >
-              <ArrowLeft className="h-4 w-4" />
+              {saving ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <ArrowLeft className="h-4 w-4" />
+              )}
             </button>
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-xs text-slate-500">
@@ -763,95 +918,127 @@ export const AdminBlogView: React.FC = () => {
               {/* Formatting Toolbar */}
               {editorMode !== 'preview' && (
                 <div className="space-y-2">
-                  <div
-                    className="flex flex-wrap items-center gap-1.5"
-                    role="toolbar"
-                    aria-label="Markdown formatting"
-                  >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      className="flex flex-wrap items-center gap-1.5"
+                      role="toolbar"
+                      aria-label="Markdown formatting"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => insertMarkdown('**', '**', 'bold text')}
+                        className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        title="Bold"
+                      >
+                        B
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => insertMarkdown('*', '*', 'italic text')}
+                        className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs italic font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        title="Italic"
+                      >
+                        I
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => prefixMarkdownLines('h2')}
+                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        title="Heading 2"
+                      >
+                        <Heading2 className="w-3.5 h-3.5" />
+                        <span>H2</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => prefixMarkdownLines('h3')}
+                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        title="Heading 3"
+                      >
+                        <Heading3 className="w-3.5 h-3.5" />
+                        <span>H3</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={openLinkPopover}
+                        className={`min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
+                          linkPopoverOpen
+                            ? 'border-emerald-500 bg-emerald-50 text-emerald-800'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                        title="Insert link"
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        <span>Link</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => prefixMarkdownLines('bullet')}
+                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        title="Bulleted list"
+                      >
+                        <List className="w-3.5 h-3.5" />
+                        <span>Bullets</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => prefixMarkdownLines('numbered')}
+                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        title="Numbered list"
+                      >
+                        <ListOrdered className="w-3.5 h-3.5" />
+                        <span>Numbered</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => prefixMarkdownLines('quote')}
+                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        title="Blockquote"
+                      >
+                        <Quote className="w-3.5 h-3.5" />
+                        <span>Quote</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => insertMarkdown('`', '`', 'code')}
+                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        title="Inline code"
+                      >
+                        <Code2 className="w-3.5 h-3.5" />
+                        <span>Code</span>
+                      </button>
+                    </div>
+
                     <button
                       type="button"
-                      onClick={() => insertMarkdown('**', '**', 'bold text')}
-                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                      title="Bold"
+                      role="switch"
+                      aria-checked={preserveWordFormatting}
+                      onClick={togglePreserveWordFormatting}
+                      className="min-h-[34px] inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition cursor-pointer whitespace-nowrap"
+                      title="Automatically convert Microsoft Word headings, formatting, lists, tables, and hyperlinks when pasting into the editor."
                     >
-                      B
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => insertMarkdown('*', '*', 'italic text')}
-                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs italic font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                      title="Italic"
-                    >
-                      I
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => prefixMarkdownLines('h2')}
-                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                      title="Heading 2"
-                    >
-                      <Heading2 className="w-3.5 h-3.5" />
-                      <span>H2</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => prefixMarkdownLines('h3')}
-                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                      title="Heading 3"
-                    >
-                      <Heading3 className="w-3.5 h-3.5" />
-                      <span>H3</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={openLinkPopover}
-                      className={`min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
-                        linkPopoverOpen
-                          ? 'border-emerald-500 bg-emerald-50 text-emerald-800'
-                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                      }`}
-                      title="Insert link"
-                    >
-                      <Link2 className="w-3.5 h-3.5" />
-                      <span>Link</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => prefixMarkdownLines('bullet')}
-                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                      title="Bulleted list"
-                    >
-                      <List className="w-3.5 h-3.5" />
-                      <span>Bullets</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => prefixMarkdownLines('numbered')}
-                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                      title="Numbered list"
-                    >
-                      <ListOrdered className="w-3.5 h-3.5" />
-                      <span>Numbered</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => prefixMarkdownLines('quote')}
-                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                      title="Blockquote"
-                    >
-                      <Quote className="w-3.5 h-3.5" />
-                      <span>Quote</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => insertMarkdown('`', '`', 'code')}
-                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                      title="Inline code"
-                    >
-                      <Code2 className="w-3.5 h-3.5" />
-                      <span>Code</span>
+                      <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      <span>Preserve Word Formatting on Paste</span>
+                      <span
+                        className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                          preserveWordFormatting
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-slate-200 text-slate-600'
+                        }`}
+                      >
+                        {preserveWordFormatting ? 'ON' : 'OFF'}
+                      </span>
                     </button>
                   </div>
+
+                  {pasteNotice && (
+                    <p
+                      role="status"
+                      className="text-[11px] font-medium text-emerald-700 bg-emerald-50/80 border border-emerald-200/80 rounded-lg px-3 py-1.5"
+                    >
+                      {pasteNotice}
+                    </p>
+                  )}
 
                   {linkPopoverOpen && (
                     <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
@@ -911,7 +1098,8 @@ export const AdminBlogView: React.FC = () => {
                     className={`${inputClass} min-h-[440px] font-mono text-[13px] leading-6 resize-y`}
                     value={form.content_markdown}
                     onChange={(e) => updateForm('content_markdown', e.target.value)}
-                    placeholder={`## Introduction\n\nWrite your article using Markdown. Use the toolbar above for headings, lists, links, blockquotes, and inline code.`}
+                    onPaste={handleContentPaste}
+                    placeholder={`## Introduction\n\nWrite your article using Markdown or paste directly from Microsoft Word. Use the toolbar above for headings, lists, links, blockquotes, and inline code.`}
                   />
                 )}
 
