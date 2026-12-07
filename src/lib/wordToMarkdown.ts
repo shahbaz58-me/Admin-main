@@ -1,4 +1,10 @@
-import { isSafeBlogLinkUrl } from './blogCms';
+import {
+  InlineMarkdownToken,
+  MarkdownListItem,
+  isSafeBlogLinkUrl,
+  parseInlineMarkdown,
+  parseSafeMarkdownBlocks,
+} from './blogCms';
 
 export interface WordPasteConversionStats {
   headings: number;
@@ -151,7 +157,7 @@ export function isMicrosoftWordHtml(html: string): boolean {
       html
     ) ||
     /mso-(?:list|style-name|outline-level|bidi-font|ascii-font|fareast-font)/i.test(html) ||
-    /<!--\[if\s+!supportLists\]-->/i.test(html)
+    /<!(?:--)?\[if\s+!supportLists\](?:--)?>/i.test(html)
   );
 }
 
@@ -159,9 +165,12 @@ export function hasStructuredRichHtml(html: string): boolean {
   if (!html) return false;
   if (isMicrosoftWordHtml(html)) return true;
   return (
-    /<(?:h[1-6]|ul|ol|li|table|blockquote|pre|strong|b|em|i|u|s|del|strike|code|a\s+[^>]*href)\b/i.test(
+    /<(?:h[1-6]|ul|ol|li|table|blockquote|pre|strong|b|em|i|u|s|del|strike|mark|code|a\s+[^>]*href)\b/i.test(
       html
-    ) || /style\s*=\s*['"][^'"]*(?:font-weight|font-style|text-decoration)/i.test(html)
+    ) ||
+    /style\s*=\s*['"][^'"]*(?:font-weight|font-style|text-decoration|background(?:-color)?|mso-highlight)/i.test(
+      html
+    )
   );
 }
 
@@ -241,7 +250,7 @@ function parseHtmlToAst(fragment: string): HtmlNode[] {
       if (text) stack[stack.length - 1].children.push({ type: 'text', text });
     }
 
-    // Handle comments & Word conditional comments
+    // Handle comments & Word conditional comments (<!--[if ...]--> and <![if ...]>)
     if (fragment.startsWith('<!--', lt)) {
       const supportListsMarker = '<!--[if !supportlists]-->';
       if (fragment.slice(lt, lt + supportListsMarker.length).toLowerCase() === supportListsMarker) {
@@ -269,6 +278,26 @@ function parseHtmlToAst(fragment: string): HtmlNode[] {
       const endComment = fragment.indexOf('-->', lt + 4);
       cursor = endComment === -1 ? len : endComment + 3;
       continue;
+    }
+
+    // Handle desktop Word non-comment conditional tags (<![if !supportLists]>...<![endif]>)
+    if (fragment.slice(lt, lt + 21).toLowerCase() === '<![if !supportlists]>') {
+      const endIfIdx = fragment.toLowerCase().indexOf('<![endif]>', lt + 21);
+      if (endIfIdx !== -1) {
+        const innerMarkerHtml = fragment.slice(lt + 21, endIfIdx);
+        const markerText = decodeHtmlEntities(innerMarkerHtml.replace(/<[^>]*>/g, '')).trim();
+        stack[stack.length - 1].children.push({ type: 'marker', text: markerText });
+        cursor = endIfIdx + '<![endif]>'.length;
+        continue;
+      }
+    }
+
+    if (/^<!\[if\b/i.test(fragment.slice(lt, lt + 10))) {
+      const endIfIdx = fragment.toLowerCase().indexOf('<![endif]>', lt + 5);
+      if (endIfIdx !== -1) {
+        cursor = endIfIdx + '<![endif]>'.length;
+        continue;
+      }
     }
 
     // Handle XML declaration / DOCTYPE
@@ -352,8 +381,10 @@ function parseHtmlToAst(fragment: string): HtmlNode[] {
 
     const attrs = parseAttributes(rawAttrs);
 
-    // Implicitly close unclosed sibling block tags like <li>...<li> or <p>...<p>
-    if (IMPLICIT_CLOSE_SAME_TAG.has(tagName) && stack[stack.length - 1].tag === tagName) {
+    // In HTML, any opening block element implicitly closes an open <p> on the stack
+    if (stack[stack.length - 1].tag === 'p' && isBlockElementTag(tagName)) {
+      stack.pop();
+    } else if (IMPLICIT_CLOSE_SAME_TAG.has(tagName) && stack[stack.length - 1].tag === tagName) {
       stack.pop();
     }
 
@@ -393,6 +424,7 @@ interface InlineFormatting {
   italic: boolean;
   underline: boolean;
   strike: boolean;
+  highlight: boolean;
   code: boolean;
   insideLink: boolean;
 }
@@ -402,9 +434,30 @@ const DEFAULT_INLINE_FMT: InlineFormatting = {
   italic: false,
   underline: false,
   strike: false,
+  highlight: false,
   code: false,
   insideLink: false,
 };
+
+function isMeaningfulHighlightColor(value: string | undefined): boolean {
+  if (!value) return false;
+  const clean = value.trim().toLowerCase();
+  if (!clean) return false;
+  return (
+    clean !== 'none' &&
+    clean !== 'transparent' &&
+    clean !== 'inherit' &&
+    clean !== 'initial' &&
+    clean !== 'unset' &&
+    clean !== 'white' &&
+    clean !== '#fff' &&
+    clean !== '#ffffff' &&
+    clean !== 'rgb(255, 255, 255)' &&
+    clean !== 'rgb(255,255,255)' &&
+    clean !== 'window' &&
+    clean !== 'windowtext'
+  );
+}
 
 function mergeInlineFormatting(
   el: HtmlNode & { type: 'element' },
@@ -418,6 +471,7 @@ function mergeInlineFormatting(
   if (tag === 'em' || tag === 'i') next.italic = true;
   if (tag === 'u') next.underline = true;
   if (tag === 's' || tag === 'del' || tag === 'strike') next.strike = true;
+  if (tag === 'mark') next.highlight = true;
   if (tag === 'code' || tag === 'kbd' || tag === 'samp' || tag === 'tt') next.code = true;
 
   const fw = styles['font-weight']?.toLowerCase();
@@ -444,6 +498,11 @@ function mergeInlineFormatting(
       next.underline = false;
       next.strike = false;
     }
+  }
+
+  const hl = styles['mso-highlight'] || styles['background-color'] || styles['background'];
+  if (isMeaningfulHighlightColor(hl) && tag !== 'p' && tag !== 'div' && tag !== 'td' && tag !== 'th' && tag !== 'table' && tag !== 'blockquote' && tag !== 'pre') {
+    next.highlight = true;
   }
 
   if (next.insideLink && tag === 'u') {
@@ -581,6 +640,18 @@ function isBlockElementTag(tag: string): boolean {
   );
 }
 
+function hasBlockDescendant(node: HtmlNode): boolean {
+  if (node.type !== 'element') return false;
+  for (const child of node.children) {
+    if (child.type === 'element') {
+      if (isBlockElementTag(child.tag) || hasBlockDescendant(child)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversionResult {
   const isWordHtml = isMicrosoftWordHtml(html);
   const stats: WordPasteConversionStats = {
@@ -603,7 +674,12 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
   const fragment = extractHtmlFragment(html);
   const ast = parseHtmlToAst(fragment);
 
-  const renderInline = (nodes: HtmlNode[], fmt: InlineFormatting, inTableCell = false): string => {
+  const renderInline = (
+    nodes: HtmlNode[],
+    fmt: InlineFormatting,
+    opts: { escapePipes?: boolean; useHtmlBr?: boolean } = {}
+  ): string => {
+    const { escapePipes = false, useHtmlBr = false } = opts;
     let out = '';
 
     for (const node of nodes) {
@@ -615,7 +691,7 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
         let text = normalizeInlineWhitespace(node.text);
         if (!text) continue;
 
-        if (inTableCell) {
+        if (escapePipes) {
           text = text.replace(/\|/g, '\\|');
         }
 
@@ -626,6 +702,7 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
         }
 
         let formatted = text;
+        if (fmt.highlight) formatted = wrapWithWhitespaceHoist(formatted, '==', '==');
         if (fmt.strike) formatted = wrapWithWhitespaceHoist(formatted, '~~', '~~');
         if (fmt.underline) formatted = wrapWithWhitespaceHoist(formatted, '<u>', '</u>');
         if (fmt.italic && fmt.bold) {
@@ -642,12 +719,26 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
       const tag = node.tag;
 
       if (tag === 'br') {
-        out += inTableCell ? '<br>' : '  \n';
+        out += useHtmlBr ? '<br>' : '  \n';
         continue;
       }
 
       if (tag === 'img') {
-        // Skip spacer/data-uri tracking pixels; if alt exists with safe src we could mention alt cleanly
+        continue;
+      }
+
+      // Safety guard: never concatenate nested block elements without paragraph/line separation
+      if (isBlockElementTag(tag)) {
+        const inner = renderInline(node.children, mergeInlineFormatting(node, fmt), opts);
+        if (inner.trim()) {
+          if (out && !out.endsWith('\n') && !out.endsWith('<br>')) {
+            out += useHtmlBr ? '<br>' : '\n\n';
+          }
+          out += inner.trim();
+          if (!useHtmlBr) {
+            out += '\n\n';
+          }
+        }
         continue;
       }
 
@@ -658,7 +749,7 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
           ...mergeInlineFormatting(node, fmt),
           insideLink: Boolean(safeHref),
         };
-        const rawInner = renderInline(node.children, linkFmt, inTableCell);
+        const rawInner = renderInline(node.children, linkFmt, opts);
         if (!rawInner.trim()) continue;
 
         if (safeHref) {
@@ -669,31 +760,41 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
           const safeLabel = escapeMarkdownLinkLabel(core);
           out += `${leading}[${safeLabel}](${safeHref})${trailing}`;
         } else {
-          // Strip dangerous href (javascript:, data:, etc.) or bookmark anchor (<a name="_Toc">) keeping text
           out += rawInner;
         }
         continue;
       }
 
-      // Skip Office empty <o:p>&nbsp;</o:p> when it's just whitespace
       if (tag === 'o:p') {
-        const inner = renderInline(node.children, fmt, inTableCell);
+        const inner = renderInline(node.children, fmt, opts);
         if (inner.trim()) out += inner;
         continue;
       }
 
       const childFmt = mergeInlineFormatting(node, fmt);
-      out += renderInline(node.children, childFmt, inTableCell);
+      out += renderInline(node.children, childFmt, opts);
     }
 
     return out;
   };
 
-  const renderInlineClean = (nodes: HtmlNode[], inTableCell = false): string => {
-    const raw = renderInline(nodes, DEFAULT_INLINE_FMT, inTableCell);
+  const renderInlineClean = (
+    nodes: HtmlNode[],
+    opts: { escapePipes?: boolean; useHtmlBr?: boolean } = {}
+  ): string => {
+    const raw = renderInline(nodes, DEFAULT_INLINE_FMT, opts);
+    if (opts.useHtmlBr) {
+      return raw
+        .replace(/(?:<br>\s*)+$/i, '')
+        .replace(/^(?:<br>\s*)+/i, '')
+        .replace(/^ +/, '');
+    }
     return raw
-      .replace(/[ \t]{2,}\n/g, '  \n')
-      .replace(/[ \t]+(\n|$)/g, '$1')
+      // Double <br><br> inside a paragraph becomes a real paragraph separator
+      .replace(/(?: {2}\n){2,}/g, '\n\n')
+      // Preserve intentional single soft breaks (exactly 2 spaces before \n), drop stray single-space trailing noise
+      .replace(/ {3,}\n/g, '  \n')
+      .replace(/(?: {2}\n)+$/g, '')
       .replace(/^ +/, '');
   };
 
@@ -742,7 +843,7 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
         }
       }
 
-      const text = renderInlineClean(inlineChildren).trim();
+      const text = renderInlineClean(inlineChildren, { useHtmlBr: true }).trim();
       const indent = '  '.repeat(depth);
       const prefix = isOrdered ? `${counter}. ` : '- ';
 
@@ -788,7 +889,10 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
         let inlineBuf: HtmlNode[] = [];
         const flushInline = () => {
           if (inlineBuf.length > 0) {
-            const rendered = renderInlineClean(inlineBuf, true).trim();
+            const rendered = renderInlineClean(inlineBuf, {
+              escapePipes: true,
+              useHtmlBr: true,
+            }).trim();
             if (rendered) cellParts.push(rendered);
             inlineBuf = [];
           }
@@ -796,7 +900,10 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
         for (const cNode of cell.children) {
           if (cNode.type === 'element' && (cNode.tag === 'p' || cNode.tag === 'div')) {
             flushInline();
-            const pText = renderInlineClean(cNode.children, true).trim();
+            const pText = renderInlineClean(cNode.children, {
+              escapePipes: true,
+              useHtmlBr: true,
+            }).trim();
             if (pText) cellParts.push(pText);
           } else {
             inlineBuf.push(cNode);
@@ -851,6 +958,12 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
     const blocks: string[] = [];
     let i = 0;
 
+    const isInlineRunNode = (candidate: HtmlNode): boolean =>
+      candidate.type === 'text' ||
+      (candidate.type === 'element' &&
+        !isBlockElementTag(candidate.tag) &&
+        !hasBlockDescendant(candidate));
+
     while (i < nodes.length) {
       const node = nodes[i];
 
@@ -860,12 +973,9 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
       }
 
       if (node.type === 'text') {
-        // Collect run of inline nodes between block elements
+        // Collect run of pure inline nodes between block elements
         const inlineRun: HtmlNode[] = [];
-        while (
-          i < nodes.length &&
-          (nodes[i].type !== 'element' || !isBlockElementTag((nodes[i] as HtmlNode & { type: 'element' }).tag))
-        ) {
+        while (i < nodes.length && isInlineRunNode(nodes[i])) {
           inlineRun.push(nodes[i]);
           i++;
         }
@@ -877,11 +987,16 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
       const tag = node.tag;
 
       if (!isBlockElementTag(tag)) {
+        // If an inline wrapper tag (e.g. <b>, <span>, <font>) contains nested block elements (<p>, <div>, <h2>, <ul>),
+        // preserve its block structure instead of merging paragraphs together.
+        if (hasBlockDescendant(node)) {
+          blocks.push(...convertBlockSequence(node.children));
+          i++;
+          continue;
+        }
+
         const inlineRun: HtmlNode[] = [];
-        while (
-          i < nodes.length &&
-          (nodes[i].type !== 'element' || !isBlockElementTag((nodes[i] as HtmlNode & { type: 'element' }).tag))
-        ) {
+        while (i < nodes.length && isInlineRunNode(nodes[i])) {
           inlineRun.push(nodes[i]);
           i++;
         }
@@ -955,7 +1070,6 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
             stats.listItems++;
             const indent = '  '.repeat(curMeta.depth);
             if (curMeta.ordered) {
-              // Reset deeper level counters when returning to shallower depth
               for (const key of Array.from(counters.keys())) {
                 const [, dStr] = key.split(':');
                 if (Number(dStr) > curMeta.depth && key.startsWith(`${curMeta.listId}:`)) {
@@ -1007,19 +1121,25 @@ export function convertClipboardHtmlToMarkdown(html: string): WordPasteConversio
         continue;
       }
 
-      // Div / container / section: if it contains block children, recurse; otherwise render as paragraph
-      if (tag === 'div' || tag === 'section' || tag === 'article' || tag === 'header' || tag === 'footer' || tag === 'main' || tag === 'aside') {
-        const hasChildBlocks = node.children.some(
-          (c) => c.type === 'element' && (isBlockElementTag(c.tag) || hasListMarkerElement(c))
-        );
-        if (hasChildBlocks) {
+      // Any block container (<div>, <section>, <p>, etc.) with child block elements: recurse to preserve each inner paragraph/heading!
+      if (
+        tag === 'div' ||
+        tag === 'section' ||
+        tag === 'article' ||
+        tag === 'header' ||
+        tag === 'footer' ||
+        tag === 'main' ||
+        tag === 'aside' ||
+        tag === 'p'
+      ) {
+        if (hasBlockDescendant(node)) {
           blocks.push(...convertBlockSequence(node.children));
           i++;
           continue;
         }
       }
 
-      // Standard paragraph (<p> or leaf <div>)
+      // Leaf paragraph (<p> or <div>)
       const paraText = renderInlineClean(node.children).trim();
       if (paraText) {
         blocks.push(paraText);
@@ -1153,4 +1273,152 @@ export function insertConvertedPasteAtSelection(
     isWordHtml: converted.isWordHtml,
     stats: converted.stats,
   };
+}
+
+function escapeHtmlAttrAndText(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const HAS_NESTED_FORMAT_RE = /(\*\*|\*|~~|==|`|<br\s*\/?>|<u>|\[[^\]]+\]\([^)]+\))/i;
+
+function renderNestedInlineHtml(
+  text: string,
+  depth: number,
+  allowLinks: boolean
+): string {
+  if (depth >= 3 || !HAS_NESTED_FORMAT_RE.test(text)) {
+    return escapeHtmlAttrAndText(text);
+  }
+  const innerTokens = parseInlineMarkdown(text, { allowLinks });
+  if (innerTokens.length === 1 && innerTokens[0].type === 'text') {
+    return escapeHtmlAttrAndText(innerTokens[0].text);
+  }
+  return renderInlineTokensToSafeHtml(innerTokens, depth + 1, allowLinks);
+}
+
+function renderInlineTokensToSafeHtml(
+  tokens: InlineMarkdownToken[],
+  depth = 0,
+  allowLinks = true
+): string {
+  return tokens
+    .map((token) => {
+      switch (token.type) {
+        case 'bold_italic':
+          return `<strong><em>${renderNestedInlineHtml(token.text, depth, allowLinks)}</em></strong>`;
+        case 'bold':
+          return `<strong>${renderNestedInlineHtml(token.text, depth, allowLinks)}</strong>`;
+        case 'italic':
+          return `<em>${renderNestedInlineHtml(token.text, depth, allowLinks)}</em>`;
+        case 'underline':
+          return `<u>${renderNestedInlineHtml(token.text, depth, allowLinks)}</u>`;
+        case 'strikethrough':
+          return `<s>${renderNestedInlineHtml(token.text, depth, allowLinks)}</s>`;
+        case 'highlight':
+          return `<mark>${renderNestedInlineHtml(token.text, depth, allowLinks)}</mark>`;
+        case 'code':
+          return `<code>${escapeHtmlAttrAndText(token.text)}</code>`;
+        case 'link': {
+          if (!isSafeBlogLinkUrl(token.url)) {
+            return renderNestedInlineHtml(token.label, depth, false);
+          }
+          const safeHref = escapeHtmlAttrAndText(token.url);
+          const isExternal = /^https?:\/\//i.test(token.url);
+          const targetAttrs = isExternal
+            ? ' target="_blank" rel="noopener noreferrer nofollow"'
+            : '';
+          return `<a href="${safeHref}"${targetAttrs}>${renderNestedInlineHtml(token.label, depth, false)}</a>`;
+        }
+        case 'br':
+          return '<br>';
+        default:
+          return escapeHtmlAttrAndText(token.text);
+      }
+    })
+    .join('');
+}
+
+function renderListItemsToSafeHtml(
+  type: 'unordered_list' | 'ordered_list',
+  items: MarkdownListItem[]
+): string {
+  const tag = type === 'unordered_list' ? 'ul' : 'ol';
+  const inner = items
+    .map((item) => {
+      const textHtml = renderInlineTokensToSafeHtml(item.tokens);
+      const childrenHtml = item.children
+        .map((child) => renderListItemsToSafeHtml(child.type, child.items))
+        .join('');
+      return `<li>${textHtml}${childrenHtml}</li>`;
+    })
+    .join('');
+  return `<${tag}>${inner}</${tag}>`;
+}
+
+export function markdownToSafeEditorHtml(markdown: string): string {
+  const blocks = parseSafeMarkdownBlocks(markdown);
+  if (blocks.length === 0) return '';
+
+  return blocks
+    .map((block) => {
+      switch (block.type) {
+        case 'heading': {
+          const tag = `h${block.level}`;
+          return `<${tag}>${renderInlineTokensToSafeHtml(block.tokens)}</${tag}>`;
+        }
+        case 'paragraph':
+          return `<p>${renderInlineTokensToSafeHtml(block.tokens)}</p>`;
+        case 'unordered_list':
+        case 'ordered_list':
+          return renderListItemsToSafeHtml(block.type, block.items);
+        case 'table': {
+          const thead = `<thead><tr>${block.headers
+            .map((cell) => `<th>${renderInlineTokensToSafeHtml(cell)}</th>`)
+            .join('')}</tr></thead>`;
+          const tbody = `<tbody>${block.rows
+            .map(
+              (row) =>
+                `<tr>${row
+                  .map((cell) => `<td>${renderInlineTokensToSafeHtml(cell)}</td>`)
+                  .join('')}</tr>`
+            )
+            .join('')}</tbody>`;
+          return `<table>${thead}${tbody}</table>`;
+        }
+        case 'blockquote':
+          return `<blockquote>${block.lines
+            .map((lineTokens) => `<p>${renderInlineTokensToSafeHtml(lineTokens)}</p>`)
+            .join('')}</blockquote>`;
+        case 'code_block':
+          return `<pre><code>${escapeHtmlAttrAndText(block.code)}</code></pre>`;
+        case 'hr':
+          return '<hr>';
+        default:
+          return '';
+      }
+    })
+    .filter(Boolean)
+    .join('');
+}
+
+export function plainTextToSafeEditorHtml(plainText: string): string {
+  const normalized = (plainText || '').replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return '';
+  const paragraphs = normalized.split(/\n{2,}/);
+  return paragraphs
+    .map((para) => {
+      const lines = para.split('\n').map((l) => escapeHtmlAttrAndText(l));
+      return `<p>${lines.join('<br>')}</p>`;
+    })
+    .join('');
+}
+
+export function serializeEditorHtmlToMarkdown(html: string): string {
+  if (!html || !html.trim()) return '';
+  return convertClipboardHtmlToMarkdown(html).markdown;
 }

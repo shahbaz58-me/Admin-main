@@ -391,6 +391,7 @@ export type InlineMarkdownToken =
   | { type: 'bold_italic'; text: string }
   | { type: 'underline'; text: string }
   | { type: 'strikethrough'; text: string }
+  | { type: 'highlight'; text: string }
   | { type: 'code'; text: string }
   | { type: 'link'; label: string; url: string }
   | { type: 'br' };
@@ -529,6 +530,21 @@ export function parseInlineMarkdown(
       tokens.push({ type: 'underline', text: unescapeText(uMatch[1]) });
       i += uMatch[0].length;
       continue;
+    }
+
+    // Highlight ==...==
+    if (input.startsWith('==', i)) {
+      const closeIdx = input.indexOf('==', i + 2);
+      const newlineIdx = input.indexOf('\n', i + 2);
+      if (closeIdx !== -1 && (newlineIdx === -1 || closeIdx < newlineIdx) && closeIdx > i + 2) {
+        flushText();
+        tokens.push({
+          type: 'highlight',
+          text: unescapeText(input.slice(i + 2, closeIdx)),
+        });
+        i = closeIdx + 2;
+        continue;
+      }
     }
 
     // Strikethrough ~~...~~

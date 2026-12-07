@@ -4,6 +4,9 @@ import {
   hasStructuredRichHtml,
   insertConvertedPasteAtSelection,
   isMicrosoftWordHtml,
+  markdownToSafeEditorHtml,
+  plainTextToSafeEditorHtml,
+  serializeEditorHtmlToMarkdown,
 } from '../wordToMarkdown';
 import { parseInlineMarkdown, parseSafeMarkdownBlocks } from '../blogCms';
 
@@ -23,7 +26,7 @@ describe('Microsoft Word clipboard detection', () => {
 });
 
 describe('Microsoft Word HTML to Markdown conversion', () => {
-  it('preserves Title, Subtitle, Headings H1-H6, bold, italic, underline, strikethrough, and blockquotes', () => {
+  it('preserves Title, Subtitle, Headings H1-H6, bold, italic, underline, strikethrough, highlights, and blockquotes', () => {
     const wordHtml = `
       <html xmlns:w="urn:schemas-microsoft-com:office:word">
       <body>
@@ -38,7 +41,8 @@ describe('Microsoft Word HTML to Markdown conversion', () => {
       <h6>Revision Note</h6>
       <p class="MsoNormal">
         Always use <strong>300 DPI raster assets </strong>and <span style="font-style:italic">vector outlines</span>,
-        apply <u>spot white underbase</u> where needed, and avoid <span style="text-decoration:line-through">low-res RGB screenshots</span>.
+        apply <u>spot white underbase</u> where needed, highlight <span style="mso-highlight:yellow">safety margins</span>,
+        and avoid <span style="text-decoration:line-through">low-res RGB screenshots</span>.
         Combine <span style="font-weight:700;font-style:italic">critical trim marks</span> cleanly.
       </p>
       <p class="MsoQuote">Always inspect separations before exporting PDF/X-1a.</p>
@@ -65,12 +69,47 @@ describe('Microsoft Word HTML to Markdown conversion', () => {
     // Leading/trailing whitespace hoisted cleanly outside markers:
     expect(md).toContain('**300 DPI raster assets** and *vector outlines*');
     expect(md).toContain('<u>spot white underbase</u>');
+    expect(md).toContain('==safety margins==');
     expect(md).toContain('~~low-res RGB screenshots~~');
     expect(md).toContain('***critical trim marks***');
     expect(md).toContain('> Always inspect separations before exporting PDF/X-1a.');
     expect(md).toContain('\n\nSecond paragraph after empty Office spacer.');
     // No duplicate excessive blank lines
     expect(md).not.toContain('\n\n\n');
+  });
+
+  it('never merges paragraphs across inline wrappers, unclosed p tags, double breaks, or desktop Word conditional markers', () => {
+    const trickyHtml = `
+      <html xmlns:w="urn:schemas-microsoft-com:office:word">
+      <body>
+      <!--StartFragment-->
+      <b style="font-weight:normal">
+        <p class="MsoNormal">First verify all packaging files.</p>
+        <p class="MsoNormal">Over the last two years, prepress standards evolved.</p>
+      </b>
+      <span><p>Your proofs are ready to go.<p>Then the brand owner signs off.</span>
+      <p>Line A<br><br>Line B after double break<br>Line C soft break</p>
+      <p class="MsoListParagraphCxSpFirst" style="mso-list:l0 level1 lfo1">
+        <![if !supportLists]><span>·&nbsp;&nbsp;</span><![endif]>Desktop Word bullet one
+      </p>
+      <p class="MsoListParagraphCxSpLast" style="mso-list:l0 level1 lfo1">
+        <![if !supportLists]><span>·&nbsp;&nbsp;</span><![endif]>Desktop Word bullet two
+      </p>
+      <!--EndFragment-->
+      </body>
+      </html>
+    `;
+
+    const result = convertClipboardHtmlToMarkdown(trickyHtml);
+    const md = result.markdown;
+
+    expect(md).not.toContain('files.Over');
+    expect(md).not.toContain('go.Then');
+    expect(md).not.toContain('·');
+    expect(md).toContain('First verify all packaging files.\n\nOver the last two years');
+    expect(md).toContain('Your proofs are ready to go.\n\nThen the brand owner signs off.');
+    expect(md).toContain('Line A\n\nLine B after double break  \nLine C soft break');
+    expect(md).toContain('- Desktop Word bullet one\n- Desktop Word bullet two');
   });
 
   it('preserves bullet lists, numbered lists, and nested Word MsoListParagraph lists', () => {
@@ -248,6 +287,101 @@ describe('Microsoft Word HTML to Markdown conversion', () => {
     expect(result.markdown).toContain('Bad JS Link');
     expect(result.markdown).toContain('Bad Data Link');
     expect(result.markdown).toContain('[Real Link](https://pressreadyart.com/safe)');
+  });
+});
+
+describe('Single WYSIWYG editor bidirectional conversion & long Word article round-trip', () => {
+  it('round-trips a full 10+ paragraph Word article through Markdown -> WYSIWYG HTML -> Markdown cleanly', () => {
+    const fullWordArticleHtml = `
+      <html xmlns:w="urn:schemas-microsoft-com:office:word">
+      <body>
+      <!--StartFragment-->
+      <p class="MsoTitle">Complete Packaging Artwork Guide for 2026</p>
+      <p class="MsoSubtitle">Prepress specifications for global print production</p>
+      <p class="MsoNormal">Opening paragraph introducing the workflow.</p>
+      <p class="MsoNormal">Second paragraph covering packaging files. Over the last two years, digital proofs became mandatory.</p>
+      <h2>1. Vector &amp; Typography Standards</h2>
+      <p class="MsoNormal">Third paragraph with <strong>bold specs</strong>, <em>italic notes</em>, <u>spot coatings</u>, and <mark>highlighted checks</mark>.</p>
+      <h3>1.1 Fonts &amp; Outlines</h3>
+      <p class="MsoNormal">Fourth paragraph explaining curve conversion and <span style="text-decoration:line-through">embedded Truetype risks</span>.</p>
+      <h4>1.1.1 Bleed Requirements</h4>
+      <p class="MsoNormal">Fifth paragraph ready to go. Then the brand owner signs the final <a href="https://pressreadyart.com/proof-approval">Proof Portal</a>.</p>
+      <ul>
+        <li>Verify 3mm dieline bleed via <a href="https://pressreadyart.com/packaging-dielines">Dieline Tool</a></li>
+        <li>Inspect spot white channels<ul><li>Check overprint settings</li></ul></li>
+      </ul>
+      <ol>
+        <li>Upload clean PDF/X-4 master</li>
+        <li>Confirm color targets in <a href="https://pressreadyart.com/color-separation">Color Studio</a></li>
+      </ol>
+      <p class="MsoQuote">Always verify ink coverage before plating.</p>
+      <table>
+        <thead><tr><th>Print Method</th><th>Minimum DPI</th><th>Reference</th></tr></thead>
+        <tbody>
+          <tr><td>Offset</td><td>300 DPI</td><td><a href="https://pressreadyart.com/offset">Offset Spec</a></td></tr>
+          <tr><td>Screen</td><td>300 DPI</td><td><a href="/blog/screen-guide">Screen Guide</a></td></tr>
+        </tbody>
+      </table>
+      <p class="MsoNormal">Sixth paragraph summarizing plate tolerances.</p>
+      <p class="MsoNormal">Seventh paragraph covering spot Pantone matching.</p>
+      <p class="MsoNormal">Eighth paragraph detailing shrink sleeve distortion.</p>
+      <p class="MsoNormal">Ninth paragraph explaining corrugated flute compensation.</p>
+      <p class="MsoNormal">Tenth concluding paragraph inviting inquiries at <a href="mailto:production@pressreadyart.com">production@pressreadyart.com</a>.</p>
+      <!--EndFragment-->
+      </body>
+      </html>
+    `;
+
+    // Step 1: Word paste HTML -> stored Markdown
+    const pasted = convertClipboardHtmlToMarkdown(fullWordArticleHtml);
+    expect(pasted.stats.headings).toBe(5);
+    expect(pasted.stats.links).toBe(6);
+    expect(pasted.stats.tables).toBe(1);
+
+    // Step 2: Stored Markdown -> Visual WYSIWYG HTML
+    const editorHtml = markdownToSafeEditorHtml(pasted.markdown);
+    expect(editorHtml).toContain('<h1>Complete Packaging Artwork Guide for 2026</h1>');
+    expect(editorHtml).toContain('<h2>Prepress specifications for global print production</h2>');
+    expect(editorHtml).toContain('<h3>1.1 Fonts &amp; Outlines</h3>');
+    expect(editorHtml).toContain('<h4>1.1.1 Bleed Requirements</h4>');
+    expect(editorHtml).toContain('<mark>highlighted checks</mark>');
+    expect(editorHtml).toContain('<u>spot coatings</u>');
+    expect(editorHtml).toContain('<s>embedded Truetype risks</s>');
+    expect(editorHtml).toContain('<blockquote><p>Always verify ink coverage before plating.</p></blockquote>');
+    expect(editorHtml).toContain('<a href="https://pressreadyart.com/proof-approval" target="_blank" rel="noopener noreferrer nofollow">Proof Portal</a>');
+    expect(editorHtml).toContain('<a href="/blog/screen-guide">Screen Guide</a>');
+
+    // Step 3: Serialize visual WYSIWYG DOM HTML back to Markdown (simulating Save / Update / Reopen)
+    const reserializedMarkdown = serializeEditorHtmlToMarkdown(editorHtml);
+    expect(reserializedMarkdown).not.toContain('files.Over');
+    expect(reserializedMarkdown).not.toContain('go.Then');
+    expect(reserializedMarkdown).toContain('Packaging Artwork Guide for 2026');
+    expect(reserializedMarkdown).toContain('==highlighted checks==');
+    expect(reserializedMarkdown).toContain('Sixth paragraph summarizing plate tolerances.\n\nSeventh paragraph covering spot Pantone matching.');
+
+    // Step 4: Verify final rendered blog AST keeps every single block intact
+    const blocks = parseSafeMarkdownBlocks(reserializedMarkdown);
+    const headings = blocks.filter((b) => b.type === 'heading');
+    const paragraphs = blocks.filter((b) => b.type === 'paragraph');
+    expect(headings).toHaveLength(5);
+    expect(paragraphs.length).toBeGreaterThanOrEqual(10);
+    expect(blocks.some((b) => b.type === 'unordered_list')).toBe(true);
+    expect(blocks.some((b) => b.type === 'ordered_list')).toBe(true);
+    expect(blocks.some((b) => b.type === 'blockquote')).toBe(true);
+    expect(blocks.some((b) => b.type === 'table')).toBe(true);
+  });
+
+  it('keeps WYSIWYG HTML helpers safe against XSS payloads in Markdown or plain text', () => {
+    const htmlFromMd = markdownToSafeEditorHtml(
+      'Click [bad](javascript:alert(1)) or [ok](https://pressreadyart.com)\n\n<img src=x onerror=alert(2)>'
+    );
+    expect(htmlFromMd).not.toContain('javascript:');
+    expect(htmlFromMd).not.toContain('<img');
+    expect(htmlFromMd).toContain('&lt;img src=x onerror=alert(2)&gt;');
+    expect(htmlFromMd).toContain('<a href="https://pressreadyart.com"');
+
+    const htmlFromPlain = plainTextToSafeEditorHtml('<script>alert(1)</script>\n\nSecond paragraph.');
+    expect(htmlFromPlain).toBe('<p>&lt;script&gt;alert(1)&lt;/script&gt;</p><p>Second paragraph.</p>');
   });
 });
 

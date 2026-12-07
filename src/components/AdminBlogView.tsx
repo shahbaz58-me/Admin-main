@@ -6,26 +6,39 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
-  Columns,
   Edit3,
+  ExternalLink,
   Eye,
   FileText,
   Globe,
+  Heading1,
   Heading2,
   Heading3,
+  Heading4,
+  Highlighter,
   Image as ImageIcon,
   ImagePlus,
+  Indent,
   Link2,
   List,
   ListOrdered,
   Loader2,
+  Minus,
+  Outdent,
+  Pilcrow,
   Plus,
   Quote,
+  Redo2,
   RefreshCw,
   Search,
   Send,
   Sparkles,
+  Strikethrough,
+  Table2,
   Trash2,
+  Underline,
+  Undo2,
+  Unlink,
   X,
 } from 'lucide-react';
 import { requireSupabase } from '../lib/supabase';
@@ -48,11 +61,16 @@ import {
   validateBlogImageFile,
   validateBlogPostForm,
 } from '../lib/blogCms';
-import { insertConvertedPasteAtSelection } from '../lib/wordToMarkdown';
+import {
+  convertClipboardHtmlToMarkdown,
+  hasStructuredRichHtml,
+  isMicrosoftWordHtml,
+  markdownToSafeEditorHtml,
+  plainTextToSafeEditorHtml,
+  serializeEditorHtmlToMarkdown,
+} from '../lib/wordToMarkdown';
 import { SafeMarkdownPreview } from './SafeMarkdownPreview';
 import { ConfirmDialog } from './ConfirmDialog';
-
-type EditorTabMode = 'write' | 'preview' | 'split';
 
 const PAGE_SIZE = 10;
 const WORD_PASTE_PREF_KEY = 'pra_blog_preserve_word_paste';
@@ -101,19 +119,24 @@ export const AdminBlogView: React.FC = () => {
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [currentPage, setCurrentPage] = useState(1);
 
-  // Editor state
+  // Editor state (single unified WYSIWYG canvas)
   const [editorOpen, setEditorOpen] = useState(false);
+  const [editorSessionKey, setEditorSessionKey] = useState(0);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [slugTouched, setSlugTouched] = useState(false);
   const [seoTitleTouched, setSeoTitleTouched] = useState(false);
-  const [editorMode, setEditorMode] = useState<EditorTabMode>('write');
   const [form, setForm] = useState<BlogPostFormInput>(EMPTY_FORM);
 
-  // Inline link helper popover (avoids window.prompt inside iframe)
+  // Inline link popover & active hyperlink inspector (avoids window.prompt inside iframe)
   const [linkPopoverOpen, setLinkPopoverOpen] = useState(false);
   const [linkLabel, setLinkLabel] = useState('');
   const [linkUrl, setLinkUrl] = useState('https://');
   const [linkError, setLinkError] = useState<string | null>(null);
+  const [activeLink, setActiveLink] = useState<{
+    url: string;
+    label: string;
+    anchorEl: HTMLAnchorElement;
+  } | null>(null);
 
   // Microsoft Word formatting preservation toggle (default ON)
   const [preserveWordFormatting, setPreserveWordFormatting] = useState<boolean>(() => {
@@ -136,7 +159,10 @@ export const AdminBlogView: React.FC = () => {
   // Feedback banner
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const contentRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorRef = useRef<HTMLDivElement | null>(null);
+  const editorInitialHtmlRef = useRef<string>('');
+  const savedSelectionRef = useRef<Range | null>(null);
+  const editingAnchorRef = useRef<HTMLAnchorElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pasteNoticeTimerRef = useRef<number | null>(null);
   const initialFormRef = useRef<BlogPostFormInput>(EMPTY_FORM);
@@ -230,66 +256,218 @@ export const AdminBlogView: React.FC = () => {
     setForm((current) => ({ ...current, [key]: value }));
   };
 
-  const insertMarkdown = (prefix: string, suffix = '', placeholder = 'text') => {
-    const textarea = contentRef.current;
-    const start = textarea?.selectionStart ?? form.content_markdown.length;
-    const end = textarea?.selectionEnd ?? start;
-    const selected = form.content_markdown.slice(start, end);
-    const inserted = prefix + (selected || placeholder) + suffix;
-    const next =
-      form.content_markdown.slice(0, start) + inserted + form.content_markdown.slice(end);
-    updateForm('content_markdown', next);
-    requestAnimationFrame(() => {
-      textarea?.focus();
-      const selStart = start + prefix.length;
-      const selEnd = selStart + (selected || placeholder).length;
-      textarea?.setSelectionRange(selStart, selEnd);
-    });
+  // Hydrate contentEditable WYSIWYG canvas once when opening a new or existing article
+  useEffect(() => {
+    if (!editorOpen) return;
+    const el = editorRef.current;
+    if (!el) return;
+    el.innerHTML = editorInitialHtmlRef.current;
+    try {
+      document.execCommand('defaultParagraphSeparator', false, 'p');
+    } catch {
+      // Ignore in unsupported environments
+    }
+  }, [editorOpen, editorSessionKey]);
+
+  const syncEditorToForm = useCallback(() => {
+    const el = editorRef.current;
+    if (!el) return;
+    const markdown = serializeEditorHtmlToMarkdown(el.innerHTML);
+    setForm((current) =>
+      current.content_markdown === markdown
+        ? current
+        : { ...current, content_markdown: markdown }
+    );
+  }, []);
+
+  const findAncestorElement = <T extends HTMLElement>(
+    node: Node | null,
+    tagNames: string[]
+  ): T | null => {
+    const root = editorRef.current;
+    let cur: Node | null = node;
+    while (cur && cur !== root) {
+      if (cur.nodeType === Node.ELEMENT_NODE) {
+        const el = cur as HTMLElement;
+        if (tagNames.includes(el.tagName.toLowerCase())) {
+          return el as T;
+        }
+      }
+      cur = cur.parentNode;
+    }
+    return null;
   };
 
-  const prefixMarkdownLines = (mode: 'bullet' | 'numbered' | 'quote' | 'h2' | 'h3') => {
-    const textarea = contentRef.current;
-    const start = textarea?.selectionStart ?? form.content_markdown.length;
-    const end = textarea?.selectionEnd ?? start;
-    const fallback =
-      mode === 'h2'
-        ? 'Section heading'
-        : mode === 'h3'
-        ? 'Subsection heading'
-        : mode === 'quote'
-        ? 'Quoted note'
-        : 'List item';
-    const selected = form.content_markdown.slice(start, end) || fallback;
-    const lines = selected.split('\n');
-    const inserted = lines
-      .map((line, index) => {
-        if (mode === 'numbered') return `${index + 1}. ${line}`;
-        if (mode === 'bullet') return `- ${line}`;
-        if (mode === 'quote') return `> ${line}`;
-        if (mode === 'h2') return `## ${line}`;
-        return `### ${line}`;
-      })
-      .join('\n');
+  const inspectActiveSelection = useCallback(() => {
+    const sel = window.getSelection();
+    if (!sel || !editorRef.current || sel.rangeCount === 0) {
+      setActiveLink(null);
+      return;
+    }
+    const anchorEl = findAncestorElement<HTMLAnchorElement>(sel.anchorNode, ['a']);
+    if (anchorEl) {
+      const href = anchorEl.getAttribute('href') || '';
+      if (isSafeBlogLinkUrl(href)) {
+        setActiveLink({
+          url: href,
+          label: anchorEl.textContent || href,
+          anchorEl,
+        });
+        return;
+      }
+    }
+    setActiveLink(null);
+  }, []);
 
-    const needsLeadingNewline =
-      start > 0 && form.content_markdown[start - 1] !== '\n' ? '\n' : '';
-    const finalInsert = needsLeadingNewline + inserted;
-    const next =
-      form.content_markdown.slice(0, start) + finalInsert + form.content_markdown.slice(end);
-    updateForm('content_markdown', next);
-    requestAnimationFrame(() => {
-      textarea?.focus();
-      const cursor = start + finalInsert.length;
-      textarea?.setSelectionRange(cursor, cursor);
-    });
+  const saveEditorSelection = () => {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && editorRef.current?.contains(sel.anchorNode)) {
+      savedSelectionRef.current = sel.getRangeAt(0).cloneRange();
+    } else {
+      savedSelectionRef.current = null;
+    }
   };
 
-  const openLinkPopover = () => {
-    const textarea = contentRef.current;
-    const start = textarea?.selectionStart ?? 0;
-    const end = textarea?.selectionEnd ?? 0;
-    const selected = form.content_markdown.slice(start, end).trim();
-    setLinkLabel(selected || '');
+  const restoreEditorSelection = () => {
+    const el = editorRef.current;
+    if (!el) return;
+    el.focus();
+    const sel = window.getSelection();
+    if (!sel) return;
+    if (savedSelectionRef.current && el.contains(savedSelectionRef.current.startContainer)) {
+      sel.removeAllRanges();
+      sel.addRange(savedSelectionRef.current);
+    } else {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+  };
+
+  const insertSafeHtmlAtCaret = (html: string) => {
+    const el = editorRef.current;
+    if (!el) return;
+    el.focus();
+    let inserted = false;
+    try {
+      if (typeof document.execCommand === 'function') {
+        inserted = document.execCommand('insertHTML', false, html);
+      }
+    } catch {
+      inserted = false;
+    }
+
+    if (!inserted) {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && el.contains(sel.anchorNode)) {
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        const template = document.createElement('template');
+        template.innerHTML = html;
+        const frag = template.content;
+        const lastInserted = frag.lastChild;
+        range.insertNode(frag);
+        if (lastInserted) {
+          const nextRange = document.createRange();
+          nextRange.setStartAfter(lastInserted);
+          nextRange.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(nextRange);
+        }
+      } else {
+        el.innerHTML += html;
+      }
+    }
+  };
+
+  const execEditorCommand = (command: string, value?: string) => {
+    const el = editorRef.current;
+    if (!el) return;
+    el.focus();
+    try {
+      document.execCommand('defaultParagraphSeparator', false, 'p');
+      document.execCommand(command, false, value);
+    } catch {
+      // Ignore unsupported commands cleanly
+    }
+    syncEditorToForm();
+    inspectActiveSelection();
+  };
+
+  const toggleBlockHeading = (tag: 'h1' | 'h2' | 'h3' | 'h4' | 'p') => {
+    const el = editorRef.current;
+    if (!el) return;
+    el.focus();
+    const sel = window.getSelection();
+    const currentBlock = sel
+      ? findAncestorElement<HTMLElement>(sel.anchorNode, ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'blockquote'])
+      : null;
+
+    const targetTag =
+      currentBlock && currentBlock.tagName.toLowerCase() === tag && tag !== 'p' ? 'p' : tag;
+    execEditorCommand('formatBlock', `<${targetTag}>`);
+  };
+
+  const toggleInlineTag = (tagName: 'code' | 'mark') => {
+    const el = editorRef.current;
+    if (!el) return;
+    el.focus();
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+
+    const existing = findAncestorElement<HTMLElement>(sel.anchorNode, [tagName]);
+    if (existing) {
+      const parent = existing.parentNode;
+      if (parent) {
+        const textNode = document.createTextNode(existing.textContent || '');
+        parent.replaceChild(textNode, existing);
+        const nextRange = document.createRange();
+        nextRange.selectNodeContents(textNode);
+        sel.removeAllRanges();
+        sel.addRange(nextRange);
+        syncEditorToForm();
+      }
+      return;
+    }
+
+    const selectedText = sel.toString();
+    const content = selectedText || (tagName === 'code' ? 'code' : 'highlighted text');
+    const escaped = content
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    insertSafeHtmlAtCaret(`<${tagName}>${escaped}</${tagName}>`);
+    syncEditorToForm();
+  };
+
+  const insertStarterTable = () => {
+    const tableHtml =
+      '<table><thead><tr><th>Column 1</th><th>Column 2</th><th>Column 3</th></tr></thead><tbody><tr><td>Item 1</td><td>Details</td><td>Notes</td></tr><tr><td>Item 2</td><td>Details</td><td>Notes</td></tr></tbody></table><p><br></p>';
+    insertSafeHtmlAtCaret(tableHtml);
+    syncEditorToForm();
+  };
+
+  const openLinkPopover = (existingAnchor?: HTMLAnchorElement | null) => {
+    saveEditorSelection();
+    const sel = window.getSelection();
+    const anchor =
+      existingAnchor ??
+      (sel ? findAncestorElement<HTMLAnchorElement>(sel.anchorNode, ['a']) : null);
+
+    if (anchor) {
+      editingAnchorRef.current = anchor;
+      setLinkLabel(anchor.textContent || '');
+      setLinkUrl(anchor.getAttribute('href') || 'https://');
+      setLinkError(null);
+      setLinkPopoverOpen(true);
+      return;
+    }
+
+    editingAnchorRef.current = null;
+    const selectedText = sel?.toString().trim() || '';
+    setLinkLabel(selectedText);
     setLinkUrl('https://');
     setLinkError(null);
     setLinkPopoverOpen((prev) => !prev);
@@ -302,9 +480,53 @@ export const AdminBlogView: React.FC = () => {
       setLinkError('Enter a valid HTTP, HTTPS, mailto:, tel:, or site-relative (/...) URL.');
       return;
     }
-    insertMarkdown(`[${cleanLabel}](`, ')', cleanUrl);
+
+    const existing = editingAnchorRef.current;
+    if (existing && editorRef.current?.contains(existing)) {
+      existing.textContent = cleanLabel;
+      existing.setAttribute('href', cleanUrl);
+      if (/^https?:\/\//i.test(cleanUrl)) {
+        existing.setAttribute('target', '_blank');
+        existing.setAttribute('rel', 'noopener noreferrer nofollow');
+      } else {
+        existing.removeAttribute('target');
+        existing.removeAttribute('rel');
+      }
+      editingAnchorRef.current = null;
+      setLinkPopoverOpen(false);
+      setLinkError(null);
+      syncEditorToForm();
+      inspectActiveSelection();
+      return;
+    }
+
+    restoreEditorSelection();
+    const safeHref = cleanUrl
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;');
+    const safeText = cleanLabel
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    const isExternal = /^https?:\/\//i.test(cleanUrl);
+    const attrs = isExternal ? ' target="_blank" rel="noopener noreferrer nofollow"' : '';
+    insertSafeHtmlAtCaret(`<a href="${safeHref}"${attrs}>${safeText}</a> `);
+
     setLinkPopoverOpen(false);
     setLinkError(null);
+    syncEditorToForm();
+    inspectActiveSelection();
+  };
+
+  const handleRemoveAnchor = (anchorEl: HTMLAnchorElement) => {
+    if (!editorRef.current?.contains(anchorEl)) return;
+    const parent = anchorEl.parentNode;
+    if (parent) {
+      const textNode = document.createTextNode(anchorEl.textContent || '');
+      parent.replaceChild(textNode, anchorEl);
+      syncEditorToForm();
+      setActiveLink(null);
+    }
   };
 
   const togglePreserveWordFormatting = () => {
@@ -327,87 +549,148 @@ export const AdminBlogView: React.FC = () => {
     };
   }, []);
 
-  const handleContentPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    if (!preserveWordFormatting) return;
+  const handleContentPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
     const clipboardData = e.clipboardData;
     if (!clipboardData) return;
 
-    const htmlClipboard = clipboardData.getData('text/html') || '';
-    if (!htmlClipboard.trim()) return;
-
-    const plainClipboard = clipboardData.getData('text/plain') || '';
-    const textarea = e.currentTarget;
-    const selectionStart = textarea.selectionStart ?? form.content_markdown.length;
-    const selectionEnd = textarea.selectionEnd ?? selectionStart;
-
-    const result = insertConvertedPasteAtSelection({
-      currentValue: form.content_markdown,
-      selectionStart,
-      selectionEnd,
-      htmlClipboard,
-      plainClipboard,
-      preserveWordFormatting,
-    });
-
-    if (!result.intercepted) return;
-
     e.preventDefault();
 
-    // Try native execCommand('insertText') first so browser Undo/Redo works smoothly
-    let appliedNatively = false;
-    try {
-      textarea.focus();
-      textarea.setSelectionRange(selectionStart, selectionEnd);
-      if (typeof document.execCommand === 'function') {
-        appliedNatively = document.execCommand('insertText', false, result.insertedText);
+    const htmlClipboard = clipboardData.getData('text/html') || '';
+    const plainClipboard = clipboardData.getData('text/plain') || '';
+
+    const shouldConvertHtml =
+      preserveWordFormatting &&
+      Boolean(htmlClipboard.trim()) &&
+      (isMicrosoftWordHtml(htmlClipboard) || hasStructuredRichHtml(htmlClipboard));
+
+    if (shouldConvertHtml) {
+      const converted = convertClipboardHtmlToMarkdown(htmlClipboard);
+      if (converted.usedHtmlConversion && converted.markdown) {
+        const cleanHtml = markdownToSafeEditorHtml(converted.markdown);
+        insertSafeHtmlAtCaret(cleanHtml);
+        syncEditorToForm();
+        inspectActiveSelection();
+
+        const summaryParts: string[] = [];
+        if (converted.stats.headings > 0) {
+          summaryParts.push(
+            `${converted.stats.headings} heading${converted.stats.headings > 1 ? 's' : ''}`
+          );
+        }
+        if (converted.stats.links > 0) {
+          summaryParts.push(
+            `${converted.stats.links} link${converted.stats.links > 1 ? 's' : ''}`
+          );
+        }
+        if (converted.stats.listItems > 0) {
+          summaryParts.push(
+            `${converted.stats.listItems} list item${converted.stats.listItems > 1 ? 's' : ''}`
+          );
+        }
+        if (converted.stats.tables > 0) {
+          summaryParts.push(
+            `${converted.stats.tables} table${converted.stats.tables > 1 ? 's' : ''}`
+          );
+        }
+
+        const sourceLabel = converted.isWordHtml
+          ? 'Microsoft Word formatting'
+          : 'Rich formatting';
+        const message =
+          summaryParts.length > 0
+            ? `${sourceLabel} preserved (${summaryParts.join(', ')}).`
+            : `${sourceLabel} preserved on paste.`;
+        setPasteNotice(message);
+        if (pasteNoticeTimerRef.current !== null) {
+          window.clearTimeout(pasteNoticeTimerRef.current);
+        }
+        pasteNoticeTimerRef.current = window.setTimeout(() => {
+          setPasteNotice(null);
+        }, 4500);
+        return;
       }
-    } catch {
-      appliedNatively = false;
     }
 
-    if (appliedNatively && textarea.value === result.nextValue) {
-      updateForm('content_markdown', textarea.value);
-    } else {
-      updateForm('content_markdown', result.nextValue);
+    // Sanitized plain-text fallback preserving paragraph breaks cleanly
+    if (plainClipboard) {
+      const safePlainHtml = plainTextToSafeEditorHtml(plainClipboard);
+      if (safePlainHtml) {
+        insertSafeHtmlAtCaret(safePlainHtml);
+        syncEditorToForm();
+      }
+    }
+  };
+
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const isMod = e.metaKey || e.ctrlKey;
+    if (isMod) {
+      const key = e.key.toLowerCase();
+      if (key === 'b') {
+        e.preventDefault();
+        execEditorCommand('bold');
+        return;
+      }
+      if (key === 'i') {
+        e.preventDefault();
+        execEditorCommand('italic');
+        return;
+      }
+      if (key === 'u') {
+        e.preventDefault();
+        execEditorCommand('underline');
+        return;
+      }
+      if (key === 'k') {
+        e.preventDefault();
+        openLinkPopover();
+        return;
+      }
     }
 
-    requestAnimationFrame(() => {
-      textarea.focus();
-      textarea.setSelectionRange(result.nextCaretPos, result.nextCaretPos);
-    });
+    if (e.key === 'Tab') {
+      const sel = window.getSelection();
+      const li = sel ? findAncestorElement<HTMLLIElement>(sel.anchorNode, ['li']) : null;
+      if (li) {
+        e.preventDefault();
+        execEditorCommand(e.shiftKey ? 'outdent' : 'indent');
+        return;
+      }
 
-    const summaryParts: string[] = [];
-    if (result.stats.headings > 0) summaryParts.push(`${result.stats.headings} heading${result.stats.headings > 1 ? 's' : ''}`);
-    if (result.stats.links > 0) summaryParts.push(`${result.stats.links} link${result.stats.links > 1 ? 's' : ''}`);
-    if (result.stats.listItems > 0) summaryParts.push(`${result.stats.listItems} list item${result.stats.listItems > 1 ? 's' : ''}`);
-    if (result.stats.tables > 0) summaryParts.push(`${result.stats.tables} table${result.stats.tables > 1 ? 's' : ''}`);
-
-    const sourceLabel = result.isWordHtml ? 'Microsoft Word formatting' : 'Rich formatting';
-    const message =
-      summaryParts.length > 0
-        ? `${sourceLabel} preserved (${summaryParts.join(', ')}).`
-        : `${sourceLabel} preserved on paste.`;
-    setPasteNotice(message);
-    if (pasteNoticeTimerRef.current !== null) {
-      window.clearTimeout(pasteNoticeTimerRef.current);
+      const cell = sel
+        ? findAncestorElement<HTMLTableCellElement>(sel.anchorNode, ['td', 'th'])
+        : null;
+      const table = cell ? findAncestorElement<HTMLTableElement>(cell, ['table']) : null;
+      if (cell && table) {
+        e.preventDefault();
+        const cells = Array.from(table.querySelectorAll('th, td'));
+        const idx = cells.indexOf(cell);
+        const nextIdx = e.shiftKey ? idx - 1 : idx + 1;
+        if (idx !== -1 && nextIdx >= 0 && nextIdx < cells.length) {
+          const targetCell = cells[nextIdx];
+          const range = document.createRange();
+          range.selectNodeContents(targetCell);
+          range.collapse(false);
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+        }
+      }
     }
-    pasteNoticeTimerRef.current = window.setTimeout(() => {
-      setPasteNotice(null);
-    }, 4500);
   };
 
   const openNewPost = () => {
     setEditingId(null);
     setSlugTouched(false);
     setSeoTitleTouched(false);
-    setEditorMode('write');
     setLinkPopoverOpen(false);
+    setActiveLink(null);
     setImagePreviewError(false);
     setUploadProgress(0);
     setUploadFileName('');
     initialFormRef.current = { ...EMPTY_FORM };
+    editorInitialHtmlRef.current = '';
     setForm(EMPTY_FORM);
     setNotice(null);
+    setEditorSessionKey((k) => k + 1);
     setEditorOpen(true);
   };
 
@@ -426,14 +709,16 @@ export const AdminBlogView: React.FC = () => {
     setEditingId(post.id);
     setSlugTouched(true);
     setSeoTitleTouched(Boolean(post.seo_title?.trim()));
-    setEditorMode('write');
     setLinkPopoverOpen(false);
+    setActiveLink(null);
     setImagePreviewError(false);
     setUploadProgress(0);
     setUploadFileName('');
     initialFormRef.current = initialForm;
+    editorInitialHtmlRef.current = markdownToSafeEditorHtml(post.content_markdown);
     setForm(initialForm);
     setNotice(null);
+    setEditorSessionKey((k) => k + 1);
     setEditorOpen(true);
   };
 
@@ -868,269 +1153,396 @@ export const AdminBlogView: React.FC = () => {
               </div>
             </div>
 
-            {/* Markdown Content Editor + Safe Live Preview */}
+            {/* Single Unified WYSIWYG Content Editor */}
             <div className="rounded-2xl border border-black/[0.06] bg-white p-5 shadow-[0_2px_8px_rgba(0,0,0,0.02)] space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
                 <div>
                   <label htmlFor="blog-content" className="text-xs font-semibold text-slate-800 block">
-                    Article Content (Markdown) <span className="text-slate-400 font-normal">(required to publish)</span>
+                    Article Content <span className="text-slate-400 font-normal">(required to publish)</span>
                   </label>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    Safe Markdown formatting only. Raw HTML and scripts are automatically escaped.
+                    Visual WYSIWYG editor matching published PressReadyArt typography. Paste directly from Microsoft Word.
                   </p>
                 </div>
 
-                <div
-                  className="inline-flex items-center gap-1 rounded-xl bg-slate-100 p-1"
-                  role="tablist"
-                  aria-label="Editor view mode"
-                >
-                  {(
-                    [
-                      { id: 'write', label: 'Write', icon: Edit3 },
-                      { id: 'split', label: 'Split', icon: Columns },
-                      { id: 'preview', label: 'Preview', icon: Eye },
-                    ] as const
-                  ).map((mode) => {
-                    const Icon = mode.icon;
-                    const active = editorMode === mode.id;
-                    return (
-                      <button
-                        key={mode.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onClick={() => setEditorMode(mode.id)}
-                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
-                          active
-                            ? 'bg-white text-slate-900 shadow-2xs'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        <Icon className="w-3.5 h-3.5" />
-                        <span>{mode.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <span className="text-[11px] font-medium text-slate-500 tabular-nums">
+                  {readingMinutes} min read
+                </span>
               </div>
 
-              {/* Formatting Toolbar */}
-              {editorMode !== 'preview' && (
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div
-                      className="flex flex-wrap items-center gap-1.5"
-                      role="toolbar"
-                      aria-label="Markdown formatting"
+              {/* Unified Formatting Toolbar + Word Paste Toggle */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    className="flex flex-wrap items-center gap-1"
+                    role="toolbar"
+                    aria-label="Article formatting"
+                  >
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => execEditorCommand('undo')}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Undo (Ctrl+Z)"
                     >
-                      <button
-                        type="button"
-                        onClick={() => insertMarkdown('**', '**', 'bold text')}
-                        className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                        title="Bold"
-                      >
-                        B
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => insertMarkdown('*', '*', 'italic text')}
-                        className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs italic font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                        title="Italic"
-                      >
-                        I
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => prefixMarkdownLines('h2')}
-                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                        title="Heading 2"
-                      >
-                        <Heading2 className="w-3.5 h-3.5" />
-                        <span>H2</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => prefixMarkdownLines('h3')}
-                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                        title="Heading 3"
-                      >
-                        <Heading3 className="w-3.5 h-3.5" />
-                        <span>H3</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={openLinkPopover}
-                        className={`min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
-                          linkPopoverOpen
-                            ? 'border-emerald-500 bg-emerald-50 text-emerald-800'
-                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                        }`}
-                        title="Insert link"
-                      >
-                        <Link2 className="w-3.5 h-3.5" />
-                        <span>Link</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => prefixMarkdownLines('bullet')}
-                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                        title="Bulleted list"
-                      >
-                        <List className="w-3.5 h-3.5" />
-                        <span>Bullets</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => prefixMarkdownLines('numbered')}
-                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                        title="Numbered list"
-                      >
-                        <ListOrdered className="w-3.5 h-3.5" />
-                        <span>Numbered</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => prefixMarkdownLines('quote')}
-                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                        title="Blockquote"
-                      >
-                        <Quote className="w-3.5 h-3.5" />
-                        <span>Quote</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => insertMarkdown('`', '`', 'code')}
-                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                        title="Inline code"
-                      >
-                        <Code2 className="w-3.5 h-3.5" />
-                        <span>Code</span>
-                      </button>
-                    </div>
+                      <Undo2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => execEditorCommand('redo')}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Redo (Ctrl+Y)"
+                    >
+                      <Redo2 className="w-3.5 h-3.5" />
+                    </button>
+
+                    <span className="h-5 w-px bg-slate-200 mx-0.5" aria-hidden="true" />
 
                     <button
                       type="button"
-                      role="switch"
-                      aria-checked={preserveWordFormatting}
-                      onClick={togglePreserveWordFormatting}
-                      className="min-h-[34px] inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition cursor-pointer whitespace-nowrap"
-                      title="Automatically convert Microsoft Word headings, formatting, lists, tables, and hyperlinks when pasting into the editor."
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => toggleBlockHeading('p')}
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Paragraph"
                     >
-                      <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                      <span>Preserve Word Formatting on Paste</span>
-                      <span
-                        className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
-                          preserveWordFormatting
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-slate-200 text-slate-600'
-                        }`}
-                      >
-                        {preserveWordFormatting ? 'ON' : 'OFF'}
-                      </span>
+                      <Pilcrow className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => toggleBlockHeading('h1')}
+                      className="min-h-[34px] inline-flex items-center gap-0.5 px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Heading 1"
+                    >
+                      <Heading1 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => toggleBlockHeading('h2')}
+                      className="min-h-[34px] inline-flex items-center gap-0.5 px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Heading 2"
+                    >
+                      <Heading2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => toggleBlockHeading('h3')}
+                      className="min-h-[34px] inline-flex items-center gap-0.5 px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Heading 3"
+                    >
+                      <Heading3 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => toggleBlockHeading('h4')}
+                      className="min-h-[34px] inline-flex items-center gap-0.5 px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Heading 4"
+                    >
+                      <Heading4 className="w-3.5 h-3.5" />
+                    </button>
+
+                    <span className="h-5 w-px bg-slate-200 mx-0.5" aria-hidden="true" />
+
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => execEditorCommand('bold')}
+                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Bold (Ctrl+B)"
+                    >
+                      B
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => execEditorCommand('italic')}
+                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs italic font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Italic (Ctrl+I)"
+                    >
+                      I
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => execEditorCommand('underline')}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Underline (Ctrl+U)"
+                    >
+                      <Underline className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => execEditorCommand('strikeThrough')}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Strikethrough"
+                    >
+                      <Strikethrough className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => toggleInlineTag('mark')}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Highlight text"
+                    >
+                      <Highlighter className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => toggleInlineTag('code')}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Inline code"
+                    >
+                      <Code2 className="w-3.5 h-3.5" />
+                    </button>
+
+                    <span className="h-5 w-px bg-slate-200 mx-0.5" aria-hidden="true" />
+
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => openLinkPopover()}
+                      className={`min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
+                        linkPopoverOpen || activeLink
+                          ? 'border-emerald-500 bg-emerald-50 text-emerald-800'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                      title="Insert or edit hyperlink (Ctrl+K)"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Link</span>
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => execEditorCommand('insertUnorderedList')}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Bulleted list"
+                    >
+                      <List className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => execEditorCommand('insertOrderedList')}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Numbered list"
+                    >
+                      <ListOrdered className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => execEditorCommand('outdent')}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Decrease list indent"
+                    >
+                      <Outdent className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => execEditorCommand('indent')}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Increase list indent"
+                    >
+                      <Indent className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => execEditorCommand('formatBlock', '<blockquote>')}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Blockquote"
+                    >
+                      <Quote className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={insertStarterTable}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Insert table"
+                    >
+                      <Table2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => execEditorCommand('insertHorizontalRule')}
+                      className="min-h-[34px] px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      title="Horizontal divider"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
                     </button>
                   </div>
 
-                  {pasteNotice && (
-                    <p
-                      role="status"
-                      className="text-[11px] font-medium text-emerald-700 bg-emerald-50/80 border border-emerald-200/80 rounded-lg px-3 py-1.5"
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={preserveWordFormatting}
+                    onClick={togglePreserveWordFormatting}
+                    className="min-h-[34px] inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition cursor-pointer whitespace-nowrap"
+                    title="Automatically convert Microsoft Word headings, formatting, lists, tables, and hyperlinks when pasting into the editor."
+                  >
+                    <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <span>Preserve Word Formatting on Paste</span>
+                    <span
+                      className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                        preserveWordFormatting
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-200 text-slate-600'
+                      }`}
                     >
-                      {pasteNotice}
-                    </p>
-                  )}
-
-                  {linkPopoverOpen && (
-                    <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        <input
-                          type="text"
-                          value={linkLabel}
-                          onChange={(e) => setLinkLabel(e.target.value)}
-                          placeholder="Link text (e.g. Read our prepress guide)"
-                          className={inputClass}
-                        />
-                        <input
-                          type="url"
-                          value={linkUrl}
-                          onChange={(e) => {
-                            setLinkUrl(e.target.value);
-                            if (linkError) setLinkError(null);
-                          }}
-                          placeholder="https://pressreadyart.com/..."
-                          className={inputClass}
-                        />
-                      </div>
-                      {linkError && <p className="text-xs text-rose-700 font-medium">{linkError}</p>}
-                      <div className="flex items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setLinkPopoverOpen(false)}
-                          className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-200/60 cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleInsertLinkConfirm}
-                          className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 cursor-pointer"
-                        >
-                          Insert Link
-                        </button>
-                      </div>
-                    </div>
-                  )}
+                      {preserveWordFormatting ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
                 </div>
-              )}
 
-              {/* Editor + Preview Panes */}
-              <div
-                className={
-                  editorMode === 'split'
-                    ? 'grid grid-cols-1 gap-4 lg:grid-cols-2'
-                    : 'block'
-                }
-              >
-                {editorMode !== 'preview' && (
-                  <textarea
-                    id="blog-content"
-                    ref={contentRef}
-                    className={`${inputClass} min-h-[440px] font-mono text-[13px] leading-6 resize-y`}
-                    value={form.content_markdown}
-                    onChange={(e) => updateForm('content_markdown', e.target.value)}
-                    onPaste={handleContentPaste}
-                    placeholder={`## Introduction\n\nWrite your article using Markdown or paste directly from Microsoft Word. Use the toolbar above for headings, lists, links, blockquotes, and inline code.`}
-                  />
+                {pasteNotice && (
+                  <p
+                    role="status"
+                    className="text-[11px] font-medium text-emerald-700 bg-emerald-50/80 border border-emerald-200/80 rounded-lg px-3 py-1.5"
+                  >
+                    {pasteNotice}
+                  </p>
                 )}
 
-                {editorMode !== 'write' && (
-                  <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-5 min-h-[440px] max-h-[600px] overflow-y-auto">
-                    {form.title.trim() && (
-                      <div className="mb-5 pb-4 border-b border-slate-200/80 space-y-2">
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                          <span className="font-semibold text-emerald-700">{form.category}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="tabular-nums">{readingMinutes} min read</span>
-                        </div>
-                        <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-                          {form.title}
-                        </h1>
-                        {form.excerpt.trim() && (
-                          <p className="text-sm text-slate-600 leading-relaxed">{form.excerpt}</p>
-                        )}
-                        {form.featured_image_url && !imagePreviewError && (
-                          <img
-                            src={form.featured_image_url}
-                            alt={form.title}
-                            referrerPolicy="no-referrer"
-                            className="mt-3 aspect-video w-full rounded-xl border border-slate-200 object-cover"
-                          />
-                        )}
-                      </div>
-                    )}
-                    <SafeMarkdownPreview markdown={form.content_markdown} />
+                {activeLink && !linkPopoverOpen && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Link2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                      <span className="font-medium text-slate-700 truncate max-w-[180px]">
+                        {activeLink.label}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-400">→</span>
+                      <a
+                        href={activeLink.url}
+                        target={/^https?:\/\//i.test(activeLink.url) ? '_blank' : undefined}
+                        rel={/^https?:\/\//i.test(activeLink.url) ? 'noopener noreferrer nofollow' : undefined}
+                        className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-700 underline truncate max-w-xs hover:text-emerald-800"
+                      >
+                        <span className="truncate">{activeLink.url}</span>
+                        <ExternalLink className="w-3 h-3 shrink-0" />
+                      </a>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => openLinkPopover(activeLink.anchorEl)}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        Edit URL
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveAnchor(activeLink.anchorEl)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50 cursor-pointer"
+                      >
+                        <Unlink className="w-3 h-3" />
+                        <span>Unlink</span>
+                      </button>
+                    </div>
                   </div>
                 )}
+
+                {linkPopoverOpen && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        value={linkLabel}
+                        onChange={(e) => setLinkLabel(e.target.value)}
+                        placeholder="Link text (e.g. Read our prepress guide)"
+                        className={inputClass}
+                      />
+                      <input
+                        type="url"
+                        value={linkUrl}
+                        onChange={(e) => {
+                          setLinkUrl(e.target.value);
+                          if (linkError) setLinkError(null);
+                        }}
+                        placeholder="https://pressreadyart.com/..."
+                        className={inputClass}
+                      />
+                    </div>
+                    {linkError && <p className="text-xs text-rose-700 font-medium">{linkError}</p>}
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          editingAnchorRef.current = null;
+                          setLinkPopoverOpen(false);
+                        }}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-200/60 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleInsertLinkConfirm}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 cursor-pointer"
+                      >
+                        {editingAnchorRef.current ? 'Update Link' : 'Insert Link'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Single Unified WYSIWYG Article Canvas (Matches Published Appearance) */}
+              <div className="relative rounded-xl border border-slate-200 bg-white focus-within:border-emerald-600 focus-within:ring-3 focus-within:ring-emerald-600/10 transition">
+                {!form.content_markdown.trim() && (
+                  <p
+                    aria-hidden="true"
+                    className="pointer-events-none absolute left-6 top-5 text-[15px] leading-7 text-slate-400"
+                  >
+                    Start writing your article here or paste directly from Microsoft Word...
+                  </p>
+                )}
+
+                <div
+                  id="blog-content"
+                  ref={editorRef}
+                  role="textbox"
+                  aria-multiline="true"
+                  aria-label="Article Content"
+                  contentEditable
+                  suppressContentEditableWarning
+                  onInput={syncEditorToForm}
+                  onBlur={() => {
+                    syncEditorToForm();
+                  }}
+                  onPaste={handleContentPaste}
+                  onKeyDown={handleEditorKeyDown}
+                  onKeyUp={inspectActiveSelection}
+                  onMouseUp={inspectActiveSelection}
+                  onClick={(e) => {
+                    inspectActiveSelection();
+                    const targetAnchor = (e.target as HTMLElement | null)?.closest('a');
+                    if (targetAnchor && (e.metaKey || e.ctrlKey)) {
+                      const href = targetAnchor.getAttribute('href') || '';
+                      if (isSafeBlogLinkUrl(href)) {
+                        e.preventDefault();
+                        const linkEl = document.createElement('a');
+                        linkEl.href = href;
+                        if (/^https?:\/\//i.test(href)) {
+                          linkEl.target = '_blank';
+                          linkEl.rel = 'noopener noreferrer nofollow';
+                        }
+                        linkEl.click();
+                      }
+                    }
+                  }}
+                  className="min-h-[480px] max-h-[760px] overflow-y-auto px-6 py-5 outline-none space-y-4 text-[15px] leading-relaxed text-slate-700 [&_h1]:text-2xl [&_h1]:font-bold [&_h1]:tracking-tight [&_h1]:text-slate-900 [&_h1]:pt-2 [&_h1:first-child]:pt-0 [&_h2]:text-xl [&_h2]:font-bold [&_h2]:tracking-tight [&_h2]:text-slate-900 [&_h2]:pt-3 [&_h2]:border-t [&_h2]:border-slate-100 [&_h2:first-child]:border-t-0 [&_h2:first-child]:pt-0 [&_h3]:text-lg [&_h3]:font-semibold [&_h3]:text-slate-900 [&_h3]:pt-2 [&_h4]:text-base [&_h4]:font-semibold [&_h4]:text-slate-900 [&_h4]:pt-1 [&_h5]:text-sm [&_h5]:font-semibold [&_h5]:uppercase [&_h5]:tracking-wide [&_h5]:text-slate-800 [&_h6]:text-xs [&_h6]:font-semibold [&_h6]:uppercase [&_h6]:tracking-wider [&_h6]:text-slate-600 [&_p]:text-slate-700 [&_p]:leading-7 [&_strong]:font-semibold [&_strong]:text-slate-900 [&_b]:font-semibold [&_b]:text-slate-900 [&_em]:italic [&_em]:text-slate-800 [&_i]:italic [&_i]:text-slate-800 [&_u]:underline [&_u]:decoration-slate-400 [&_u]:underline-offset-2 [&_s]:line-through [&_s]:text-slate-500 [&_mark]:rounded [&_mark]:bg-amber-200/75 [&_mark]:px-1 [&_mark]:py-0.5 [&_mark]:text-slate-900 [&_code]:rounded-md [&_code]:bg-slate-100 [&_code]:border [&_code]:border-slate-200/80 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[12px] [&_code]:text-emerald-800 [&_a]:font-medium [&_a]:text-emerald-700 [&_a]:underline [&_a]:decoration-emerald-600/40 [&_a]:underline-offset-2 [&_a]:cursor-pointer [&_ul]:list-disc [&_ul]:pl-6 [&_ul]:space-y-1.5 [&_ul_ul]:list-[circle] [&_ul_ul]:mt-1.5 [&_ol]:list-decimal [&_ol]:pl-6 [&_ol]:space-y-1.5 [&_ol_ol]:mt-1.5 [&_li]:leading-6 [&_blockquote]:rounded-xl [&_blockquote]:border [&_blockquote]:border-slate-200 [&_blockquote]:bg-slate-50/90 [&_blockquote]:px-4 [&_blockquote]:py-3 [&_blockquote]:text-slate-700 [&_blockquote]:italic [&_blockquote]:space-y-1 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:bg-slate-900 [&_pre]:p-4 [&_pre]:text-xs [&_pre]:font-mono [&_pre]:text-slate-100 [&_pre_code]:bg-transparent [&_pre_code]:border-0 [&_pre_code]:p-0 [&_pre_code]:text-slate-100 [&_hr]:border-slate-200 [&_hr]:my-4 [&_table]:w-full [&_table]:border-collapse [&_table]:rounded-xl [&_table]:border [&_table]:border-slate-200 [&_table]:text-left [&_table]:text-xs sm:[&_table]:text-sm [&_thead]:bg-slate-50 [&_th]:border [&_th]:border-slate-200 [&_th]:px-3.5 [&_th]:py-2.5 [&_th]:font-semibold [&_th]:text-slate-900 [&_td]:border [&_td]:border-slate-200 [&_td]:px-3.5 [&_td]:py-2.5 [&_td]:text-slate-700 [&_td]:align-top"
+                />
               </div>
             </div>
           </div>

@@ -12,7 +12,7 @@ interface SafeMarkdownPreviewProps {
 }
 
 const hasNestedFormattingSyntax = (text: string) =>
-  /(\*\*|\*|~~|`|<br\s*\/?>|<u>|\[[^\]]+\]\([^)]+\))/i.test(text);
+  /(\*\*|\*|~~|==|`|<br\s*\/?>|<u>|\[[^\]]+\]\([^)]+\))/i.test(text);
 
 const renderNestedInline = (
   text: string,
@@ -68,6 +68,12 @@ const renderInlineTokens = (
           <s key={key} className="line-through text-slate-500">
             {renderNestedInline(token.text, key, depth, allowLinks)}
           </s>
+        );
+      case 'highlight':
+        return (
+          <mark key={key} className="rounded bg-amber-200/75 px-1 py-0.5 text-slate-900">
+            {renderNestedInline(token.text, key, depth, allowLinks)}
+          </mark>
         );
       case 'code':
         return (

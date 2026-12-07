@@ -232,7 +232,7 @@ describe('blogCms safe Markdown parser and URL sanitization', () => {
     expect(isSafeBlogLinkUrl('vbscript:msgbox(1)')).toBe(false);
 
     const inline = parseInlineMarkdown(
-      'Read [Wiki](https://en.wikipedia.org/wiki/Prepress_(printing)), <u>spot</u>, ~~old~~, and ***note***.'
+      'Read [Wiki](https://en.wikipedia.org/wiki/Prepress_(printing)), <u>spot</u>, ~~old~~, ==key==, and ***note***.'
     );
     expect(inline).toContainEqual({
       type: 'link',
@@ -241,6 +241,7 @@ describe('blogCms safe Markdown parser and URL sanitization', () => {
     });
     expect(inline).toContainEqual({ type: 'underline', text: 'spot' });
     expect(inline).toContainEqual({ type: 'strikethrough', text: 'old' });
+    expect(inline).toContainEqual({ type: 'highlight', text: 'key' });
     expect(inline).toContainEqual({ type: 'bold_italic', text: 'note' });
 
     const md = [
