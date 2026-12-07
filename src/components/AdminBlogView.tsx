@@ -898,7 +898,8 @@ export const AdminBlogView: React.FC = () => {
     }
 
     // New articles and existing drafts are automatically saved as drafts before returning.
-    const shouldAutoSaveDraft = isDirty && hasContent && !currentExisting;
+    const shouldAutoSaveDraft =
+      isDirty && hasContent && (!currentExisting || currentExisting.status !== 'published');
 
     if (!shouldAutoSaveDraft) {
       setEditorOpen(false);
