@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft, BookOpen, CheckCircle2, Edit3, FileText,
   ImagePlus, Loader2, Plus, Search, Send, Trash2, X,
@@ -33,6 +33,7 @@ export const AdminBlogView: React.FC = () => {
     title: '', slug: '', excerpt: '', content_markdown: '', category: 'Prepress',
     tags: '', featured_image_url: '', seo_title: '', seo_description: '',
   });
+  const contentRef = useRef<HTMLTextAreaElement | null>(null);
 
   const loadPosts = useCallback(async () => {
     setLoading(true);
@@ -66,6 +67,36 @@ export const AdminBlogView: React.FC = () => {
 
   const updateForm = (key: keyof typeof form, value: string) =>
     setForm((current) => ({ ...current, [key]: value }));
+
+  const insertMarkdown = (prefix: string, suffix = '', placeholder = 'text') => {
+    const textarea = contentRef.current;
+    const start = textarea?.selectionStart ?? form.content_markdown.length;
+    const end = textarea?.selectionEnd ?? start;
+    const selected = form.content_markdown.slice(start, end);
+    const inserted = prefix + (selected || placeholder) + suffix;
+    const next = form.content_markdown.slice(0, start) + inserted + form.content_markdown.slice(end);
+    updateForm('content_markdown', next);
+    requestAnimationFrame(() => {
+      textarea?.focus();
+      const cursor = start + inserted.length;
+      textarea?.setSelectionRange(cursor, cursor);
+    });
+  };
+
+  const prefixMarkdownLines = (prefix: string) => {
+    const textarea = contentRef.current;
+    const start = textarea?.selectionStart ?? form.content_markdown.length;
+    const end = textarea?.selectionEnd ?? start;
+    const selected = form.content_markdown.slice(start, end) || 'List item';
+    const inserted = selected.split('\n').map((line) => prefix + line).join('\n');
+    const next = form.content_markdown.slice(0, start) + inserted + form.content_markdown.slice(end);
+    updateForm('content_markdown', next);
+    requestAnimationFrame(() => {
+      textarea?.focus();
+      const cursor = start + inserted.length;
+      textarea?.setSelectionRange(cursor, cursor);
+    });
+  };
 
   const openNewPost = () => {
     setEditingId(null);
@@ -206,7 +237,21 @@ export const AdminBlogView: React.FC = () => {
             <div><label className={labelClass}>Article title</label><input className={inputClass} value={form.title} maxLength={180} onChange={(e) => { const title = e.target.value; setForm((v) => ({ ...v, title, slug: editingId ? v.slug : slugify(title), seo_title: v.seo_title || title })); }} placeholder="e.g. How to Prepare Artwork for Flexographic Printing" /></div>
             <div><label className={labelClass}>URL slug</label><input className={inputClass} value={form.slug} onChange={(e) => updateForm('slug', slugify(e.target.value))} placeholder="article-url-slug" /><p className="mt-1 text-xs text-slate-400">/blog/{form.slug || 'your-article-slug'}</p></div>
             <div><label className={labelClass}>Short excerpt</label><textarea className={inputClass} rows={2} maxLength={320} value={form.excerpt} onChange={(e) => updateForm('excerpt', e.target.value)} placeholder="A concise summary for blog cards and search previews." /><p className="mt-1 text-right text-xs text-slate-400">{form.excerpt.length}/320</p></div>
-            <div><label className={labelClass}>Article content (Markdown)</label><textarea className={inputClass + ' min-h-[420px] font-mono text-[13px] leading-6'} value={form.content_markdown} onChange={(e) => updateForm('content_markdown', e.target.value)} placeholder={'# Main heading\n\nWrite your article here. Use Markdown for headings, lists, links and emphasis.'} /><p className="mt-1 text-xs text-slate-400">Use Markdown headings (#, ##), lists, links and bold text. Avoid pasting raw HTML.</p></div>
+            <div>
+              <label className={labelClass}>Article content</label>
+              <div className="mb-2 flex flex-wrap gap-1.5" role="toolbar" aria-label="Article formatting">
+                <button type="button" onClick={() => insertMarkdown('**', '**', 'bold text')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50" title="Bold">B</button>
+                <button type="button" onClick={() => insertMarkdown('*', '*', 'italic text')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs italic text-slate-700 hover:bg-slate-50" title="Italic">I</button>
+                <button type="button" onClick={() => insertMarkdown('## ', '', 'Section heading')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" title="Heading">H2</button>
+                <button type="button" onClick={() => insertMarkdown('[', '](https://)', 'link text')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" title="Link">Link</button>
+                <button type="button" onClick={() => prefixMarkdownLines('- ')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" title="Bulleted list">• List</button>
+                <button type="button" onClick={() => prefixMarkdownLines('1. ')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" title="Numbered list">1. List</button>
+                <button type="button" onClick={() => prefixMarkdownLines('> ')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" title="Quote">Quote</button>
+                <button type="button" onClick={() => insertMarkdown('`', '`', 'code')} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" title="Inline code">`code`</button>
+              </div>
+              <textarea ref={contentRef} className={inputClass + ' min-h-[420px] font-mono text-[13px] leading-6'} value={form.content_markdown} onChange={(e) => updateForm('content_markdown', e.target.value)} placeholder={'# Main heading\\n\\nWrite your article here. Use the toolbar for headings, lists, links and emphasis.'} />
+              <p className="mt-1 text-xs text-slate-400">Content is stored as Markdown and safely rendered on published article pages. Raw HTML is not supported.</p>
+            </div>
           </div>
 
           <aside className="space-y-4">
