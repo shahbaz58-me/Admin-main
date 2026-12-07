@@ -5,6 +5,7 @@ import {
   Bell,
   Shield,
   Cloud,
+  BookOpen,
   LogOut,
   X,
   CheckCircle2,
@@ -73,6 +74,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: Shield,
       badge: 'Protected',
       badgeColor: 'text-emerald-700 bg-emerald-50 border-emerald-200',
+    },
+    {
+      id: 'blog',
+      label: 'Blog Management',
+      icon: BookOpen,
+      badge: null,
     },
     {
       id: 'hosting',
