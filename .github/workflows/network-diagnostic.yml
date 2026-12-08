@@ -1,0 +1,63 @@
+name: Production Network and Broken-Link Diagnostic
+
+on:
+  push:
+    branches:
+      - diagnostics/quic-and-html-link
+
+permissions:
+  contents: read
+
+jobs:
+  compare-http-protocols:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compare HTTP/1.1 and HTTP/2 for production hosts and inspect HTML path
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner curl capabilities:"
+          curl --version | head -n 2
+
+          probe() {
+            local url="$1"
+            local proto="$2"
+            local body headers errors result rc status redirects effective version
+            body="$(mktemp)"
+            headers="$(mktemp)"
+            errors="$(mktemp)"
+
+            echo
+            echo "=== $url via $proto ==="
+            set +e
+            result="$(curl "$proto" --silent --show-error --location --max-redirs 8 \
+              --connect-timeout 12 --max-time 35 \
+              --dump-header "$headers" --output "$body" \
+              --write-out '%{http_code}|%{num_redirects}|%{url_effective}|%{http_version}|%{time_total}' \
+              "$url" 2>"$errors")"
+            rc=$?
+            set -e
+
+            IFS='|' read -r status redirects effective version total <<< "$result"
+            echo "curl_exit=$rc status=${status:-unknown} redirects=${redirects:-unknown} final_url=${effective:-unknown} negotiated_http=${version:-unknown} total_seconds=${total:-unknown}"
+            grep -iE '^(HTTP/|location:|alt-svc:|server:|cf-ray:)' "$headers" || true
+            if [[ -s "$errors" ]]; then cat "$errors"; fi
+            if [[ "$url" == "https://pressreadyart.com/HTML" ]]; then
+              echo "HTML_PATH_BODY_PREVIEW:"
+              head -c 600 "$body" | tr '\n' ' '
+              echo
+            fi
+            rm -f "$body" "$headers" "$errors"
+          }
+
+          for url in \
+            "https://admin.pressreadyart.com/" \
+            "https://pressreadyart.com/" \
+            "https://pressreadyart.com/HTML"; do
+            probe "$url" --http1.1
+            probe "$url" --http2
+          done
+
+          echo
+          echo "Protocol comparison completed. These are public edge checks from a GitHub-hosted runner."
