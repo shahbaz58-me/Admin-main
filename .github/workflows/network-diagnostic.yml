@@ -54,6 +54,8 @@ jobs:
           for url in \
             "https://admin.pressreadyart.com/" \
             "https://pressreadyart.com/" \
+            "https://pressreadyart.com/brief.html" \
+            "https://pressreadyart.com/brief" \
             "https://pressreadyart.com/HTML"; do
             probe "$url" --http1.1
             probe "$url" --http2
