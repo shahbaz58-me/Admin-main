@@ -756,3 +756,34 @@ describe('Admin Username + OTP Authentication and Privacy Invariants', () => {
   });
 });
 
+describe('Verified Admin Session with Recreated UID c48e8203-903e-4803-ab5c-586d1da7cdf0', () => {
+  it('correctly validates verified admin session claims for the recreated UID and PressAdmin username', () => {
+    const recreatedAdminSessionInput = {
+      uid: 'c48e8203-903e-4803-ab5c-586d1da7cdf0',
+      email: 'txrespect6@gmail.com',
+      emailConfirmedAt: '2026-12-11T00:00:00.000Z',
+      userRole: 'authenticated',
+      bannedUntil: null,
+      profile: {
+        id: 'c48e8203-903e-4803-ab5c-586d1da7cdf0',
+        email: 'txrespect6@gmail.com',
+        role: 'admin',
+      },
+      adminRecord: {
+        id: 'c48e8203-903e-4803-ab5c-586d1da7cdf0',
+        email: 'txrespect6@gmail.com',
+        role: 'superadmin',
+        username: 'PressAdmin',
+        is_active: true,
+      },
+      isAdminRpcResult: true,
+    };
+
+    expect(isVerifiedAdminSessionClaims(recreatedAdminSessionInput)).toBe(true);
+    expect(validateAdminUsernameInput('PressAdmin')).toEqual({
+      valid: true,
+      username: 'PressAdmin',
+    });
+  });
+});
+
