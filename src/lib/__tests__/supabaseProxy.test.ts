@@ -6,6 +6,7 @@ const ADMIN_ORIGIN = 'https://admin.pressreadyart.com';
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe('Admin Supabase Pages proxy', () => {
@@ -39,6 +40,44 @@ describe('Admin Supabase Pages proxy', () => {
     expect(upstreamFetch).toHaveBeenCalledTimes(1);
   });
 
+  it('emits redacted structured logs that distinguish REST resources from RPC', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('ok', { status: 200 })));
+
+    const response = await onRequest({
+      request: new Request(
+        `${ADMIN_ORIGIN}/_supabase/rest/v1/briefs?select=private_columns`,
+        {
+          headers: {
+            Authorization: 'Bearer do-not-log-this-token',
+            Cookie: 'do-not-log-this-cookie',
+          },
+        }
+      ),
+    });
+    await response.text();
+
+    const logLines = logSpy.mock.calls.map(([line]) => String(line));
+    const records = logLines.map((line) => JSON.parse(line));
+    const started = records.find((record) => record.event === 'request_started');
+
+    expect(started.endpoint).toBe('rest_resource:briefs');
+    expect(records.map((record) => record.event)).toEqual(
+      expect.arrayContaining([
+        'request_started',
+        'request_body_buffered',
+        'upstream_response_headers',
+        'upstream_body_completed',
+      ])
+    );
+    expect(records.every((record) => record.request_id === started.request_id)).toBe(true);
+
+    const serializedLogs = logLines.join('\n');
+    expect(serializedLogs).not.toContain('do-not-log-this-token');
+    expect(serializedLogs).not.toContain('do-not-log-this-cookie');
+    expect(serializedLogs).not.toContain('select=private_columns');
+  });
+
   it('rejects requests outside the Supabase API allowlist', async () => {
     const upstreamFetch = vi.fn();
     vi.stubGlobal('fetch', upstreamFetch);
@@ -66,6 +105,7 @@ describe('Admin Supabase Pages proxy', () => {
 
   it('returns a bounded 504 response when the Supabase upstream does not respond', async () => {
     vi.useFakeTimers();
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const upstreamFetch = vi.fn((request: Request) =>
       new Promise<Response>((_resolve, reject) => {
         request.signal.addEventListener('abort', () => {
@@ -82,12 +122,14 @@ describe('Admin Supabase Pages proxy', () => {
     await vi.advanceTimersByTimeAsync(20_000);
     const response = await responsePromise;
     const body = await response.json() as { message: string; request_id: string };
+    const records = logSpy.mock.calls.map(([line]) => JSON.parse(String(line)));
 
     expect(response.status).toBe(504);
     expect(body.message).toMatch(/timed out/i);
     expect(body.request_id).toBeTruthy();
     expect(response.headers.get('X-Request-ID')).toBe(body.request_id);
     expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect(records.some((record) => record.event === 'upstream_fetch_failed' && record.timed_out)).toBe(true);
     expect(upstreamFetch).toHaveBeenCalledTimes(1);
   });
 });
