@@ -56,7 +56,7 @@ describe('Admin Supabase Pages proxy', () => {
     vi.stubGlobal('fetch', upstreamFetch);
 
     const response = await onRequest({
-      request: new Request(`${ADMIN_ORIGIN}/_supabase/auth/v1/user`, { method: 'TRACE' }),
+      request: new Request(`${ADMIN_ORIGIN}/_supabase/auth/v1/user`, { method: 'FOO' }),
     });
 
     expect(response.status).toBe(405);
