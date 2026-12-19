@@ -170,85 +170,10 @@ interface OrderContextType {
 
 const OrderContext = createContext<OrderContextType | undefined>(undefined);
 
-type ApiCallOutcome =
-  | { handled: true; data: Record<string, unknown> }
-  | { handled: false; reason: 'iam_unavailable' | 'network' };
-
 async function getSupabaseAccessToken(): Promise<string | null> {
   if (!supabase) return null;
   const { data } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
   return data.session?.access_token ?? null;
-}
-
-async function callPrivilegedOrderApi(
-  endpoint: string,
-  body: Record<string, unknown>
-): Promise<ApiCallOutcome> {
-  const accessToken = await getSupabaseAccessToken();
-  if (!accessToken) {
-    return { handled: false, reason: 'network' };
-  }
-
-  let response: Response;
-  try {
-    response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    });
-  } catch {
-    return { handled: false, reason: 'network' };
-  }
-
-  const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  const rawText = await response.text().catch(() => '');
-  const isHtml =
-    contentType.includes('text/html') ||
-    rawText.trim().toLowerCase().startsWith('<!doctype') ||
-    rawText.trim().toLowerCase().startsWith('<html') ||
-    /<html[\s>]/i.test(rawText);
-
-  if (isHtml || response.status === 404) {
-    return { handled: false, reason: 'network' };
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    return { handled: false, reason: 'network' };
-  }
-
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return { handled: false, reason: 'network' };
-  }
-
-  const record = parsed as Record<string, unknown>;
-
-  if (response.status === 503 && record.code === 'SERVER_IAM_NOT_CONFIGURED') {
-    return { handled: false, reason: 'iam_unavailable' };
-  }
-
-  if (!response.ok) {
-    const errorMsg =
-      typeof record.error === 'string' && record.error.trim()
-        ? record.error.trim()
-        : `Server request failed with HTTP ${response.status}.`;
-    throw new Error(errorMsg);
-  }
-
-  if (record.success !== true) {
-    const errorMsg =
-      typeof record.error === 'string' && record.error.trim()
-        ? record.error.trim()
-        : `API operation failed: Unconfirmed success response from ${endpoint}.`;
-    throw new Error(errorMsg);
-  }
-
-  return { handled: true, data: record };
 }
 
 export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -738,20 +663,9 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const cleanRef = (paymentReference || '').trim();
-    const apiOutcome = await callPrivilegedOrderApi(
-      `/api/orders/${encodeURIComponent(orderId)}/verify-payment`,
-      {
-        paymentReference: cleanRef,
-      }
-    );
 
-    if (apiOutcome.handled) {
-      await refreshSupabaseOrders();
-      return;
-    }
-
-    // Use the atomic database RPC fallback so private payment_reference stays in
-    // brief_admin_private and workflow/payment invariants are enforced in Postgres.
+    // Use the authenticated, atomic Supabase RPC directly. The old same-origin
+    // /api route is not deployed as a Pages Function and caused HTTP 405 responses.
     await adminVerifyPayment(orderId, cleanRef || null);
     await refreshSupabaseOrders();
   };
@@ -1751,14 +1665,9 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error(eligibility.reason);
     }
 
-    const apiOutcome = await callPrivilegedOrderApi(
-      `/api/orders/${encodeURIComponent(orderId)}/delete`,
-      {}
-    );
-
-    if (!apiOutcome.handled) {
-      await adminDeleteBriefCompletely(orderId);
-    }
+    // Run the existing RLS-protected cleanup directly through Supabase.
+    // The legacy same-origin /api route is not deployed as a Pages Function.
+    await adminDeleteBriefCompletely(orderId);
 
     setOrders((prev) => prev.filter((item) => item.id !== orderId));
     if (selectedOrderId === orderId) {
