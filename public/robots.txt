@@ -1,0 +1,3 @@
+# Temporarily allow crawling so search engines can process noindex directives.
+User-agent: *
+Allow: /
