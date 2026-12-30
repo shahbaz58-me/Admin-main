@@ -16,6 +16,7 @@ import {
   extractClientBriefFields,
   normalizeSyncedMessage,
   sanitizeActivityHistoryForClient,
+  selectLastDeliveredFiles,
 } from '../syncMappers';
 import { shouldSendStatusEmail } from '../emailjs';
 import { parseApiResponse } from '../apiHelper';
@@ -504,5 +505,24 @@ describe('Press Ready Art Admin Workflow & Security Validation', () => {
     await expect(
       parseApiResponse(iam503Resp, '/api/test', { allowIamUnavailable: false })
     ).rejects.toThrow(/HTTP 503/);
+  });
+
+  it('selects only the single last delivered file by version, timestamp, and order', () => {
+    expect(selectLastDeliveredFiles([])).toEqual([]);
+
+    const outOfOrder = [
+      { id: 'd2', name: 'second.ai', version: 2, uploadedAt: '2026-06-02T10:00:00.000Z' },
+      { id: 'd1', name: 'first.ai', version: 1, uploadedAt: '2026-06-01T10:00:00.000Z' },
+      { id: 'd3', name: 'latest.ai', version: 3, uploadedAt: '2026-06-03T10:00:00.000Z' },
+    ];
+    expect(selectLastDeliveredFiles(outOfOrder)).toEqual([outOfOrder[2]]);
+
+    const sameVersionDifferentDates = [
+      { id: 'a', name: 'older.ai', version: 1, uploadedAt: '2026-06-01T08:00:00.000Z' },
+      { id: 'b', name: 'newer.ai', version: 1, uploadedAt: '2026-06-01T09:00:00.000Z' },
+    ];
+    expect(selectLastDeliveredFiles(sameVersionDifferentDates)).toEqual([
+      sameVersionDifferentDates[1],
+    ]);
   });
 });

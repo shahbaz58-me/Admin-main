@@ -59,7 +59,11 @@ import {
   adminSetBriefStatus,
   adminVerifyPayment,
 } from '../lib/supabaseWorkflow';
-import { buildDeliverableSummaries, sanitizeActivityHistoryForClient } from '../lib/syncMappers';
+import {
+  buildDeliverableSummaries,
+  sanitizeActivityHistoryForClient,
+  selectLastDeliveredFiles,
+} from '../lib/syncMappers';
 import { useAuth } from './AuthContext';
 import { useNotifications } from './NotificationContext';
 
@@ -174,6 +178,64 @@ async function getSupabaseAccessToken(): Promise<string | null> {
   if (!supabase) return null;
   const { data } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
   return data.session?.access_token ?? null;
+}
+
+async function cleanupSupersededFinalDeliverables(params: {
+  orderId: string;
+  keepDeliverable: DeliverableFile | undefined;
+  protectedStoragePaths?: Array<string | undefined>;
+}): Promise<void> {
+  const { orderId, keepDeliverable, protectedStoragePaths = [] } = params;
+  if (!keepDeliverable) return;
+
+  const client = requireSupabase();
+  const { data: rows, error: listError } = await client
+    .from('deliverables')
+    .select('id, storage_path, is_preview')
+    .eq('brief_id', orderId);
+  if (listError) throw listError;
+
+  const allRows = rows ?? [];
+  const supersededRows = allRows.filter(
+    (row) => !row.is_preview && row.id !== keepDeliverable.id
+  );
+  if (supersededRows.length === 0) {
+    return;
+  }
+
+  const protectedSet = new Set<string>(
+    [
+      keepDeliverable.storagePath,
+      ...protectedStoragePaths,
+      ...allRows.filter((row) => row.is_preview).map((row) => row.storage_path),
+    ]
+      .filter((p): p is string => typeof p === 'string' && Boolean(p.trim()))
+      .map((p) => p.trim())
+  );
+
+  const supersededIds = supersededRows.map((row) => row.id);
+  const { error: deleteError } = await client
+    .from('deliverables')
+    .delete()
+    .eq('brief_id', orderId)
+    .in('id', supersededIds);
+  if (deleteError) throw deleteError;
+
+  const pathsToRemove = Array.from(
+    new Set(
+      supersededRows
+        .map((row) => (typeof row.storage_path === 'string' ? row.storage_path.trim() : ''))
+        .filter((p) => Boolean(p) && !protectedSet.has(p) && isValidOrderStoragePath(p))
+    )
+  );
+
+  await Promise.all(
+    pathsToRemove.map((storagePath) =>
+      removePrivateFile(STORAGE_BUCKET_DELIVERABLES, storagePath).catch((err) => {
+        console.warn('Could not delete superseded deliverable object from storage:', err);
+      })
+    )
+  );
 }
 
 export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -848,6 +910,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const now = new Date().toISOString();
     const mergedDeliverables = appendDeliverablesUnique(order.deliverables, uploadedDeliverables);
+    const latestDeliverables = selectLastDeliveredFiles<DeliverableFile>(mergedDeliverables);
     const nextStatus: OrderStatus = publishForReview ? 'Delivered' : order.status;
     const nextRevisionHistory = shouldResubmit
       ? resolveOpenRevisions(order.revisionHistory, 'Studio Admin', options.notes)
@@ -868,8 +931,9 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     await updateSupabaseBrief(orderId, {
       briefDataPatch: {
-        deliverableSummaries: buildDeliverableSummaries(mergedDeliverables),
-        deliverables: mergedDeliverables,
+        deliverableSummaries: buildDeliverableSummaries(latestDeliverables),
+        deliverables: latestDeliverables,
+        finalPrintReadyUrls: [],
         downloadUnlocked: false,
         revisionHistory: nextRevisionHistory,
         status: nextStatus,
@@ -896,9 +960,15 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       },
     });
 
+    await cleanupSupersededFinalDeliverables({
+      orderId,
+      keepDeliverable: latestDeliverables[0],
+      protectedStoragePaths: [order.watermarkedProofStoragePath],
+    });
+
     if (publishForReview) {
       await triggerOrderStatusEmailIfNeeded(
-        { ...order, deliverables: mergedDeliverables },
+        { ...order, deliverables: latestDeliverables },
         order.status,
         nextStatus
       ).catch(() => {});
@@ -978,10 +1048,10 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       uploadedBy: adminEmail || 'Admin',
       notes: published.notes || '',
     };
-    const nextDeliverables = [
+    const nextDeliverables = selectLastDeliveredFiles<DeliverableFile>([
       ...(order.deliverables || []).filter((d) => d.id !== deliverableId),
       replacement,
-    ];
+    ]);
     const updatedHistory = appendActivityEvent(order.activityHistory, {
       action: 'Deliverable Replaced',
       details: `Replaced "${existing.name}" (v${existing.version}) with "${replacement.name}" (v${replacement.version}).`,
@@ -994,6 +1064,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       briefDataPatch: {
         deliverableSummaries: buildDeliverableSummaries(nextDeliverables),
         deliverables: nextDeliverables,
+        finalPrintReadyUrls: [],
         downloadUnlocked: false,
         activityHistory: sanitizeActivityHistoryForClient(updatedHistory),
         updatedAt: now,
@@ -1001,18 +1072,11 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       },
     });
 
-    // Remove the replaced metadata/object only after the new record is committed.
-    if (existing.storagePath) {
-      const { error: deleteError } = await requireSupabase()
-        .from('deliverables')
-        .delete()
-        .eq('brief_id', orderId)
-        .eq('storage_path', existing.storagePath);
-      if (deleteError) throw deleteError;
-      if (isValidOrderStoragePath(existing.storagePath)) {
-        await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, existing.storagePath);
-      }
-    }
+    await cleanupSupersededFinalDeliverables({
+      orderId,
+      keepDeliverable: nextDeliverables[0],
+      protectedStoragePaths: [order.watermarkedProofStoragePath],
+    });
 
     await refreshSupabaseOrders();
     return replacement;
@@ -1221,6 +1285,7 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const now = new Date().toISOString();
     const nextStatus: OrderStatus = shouldSetReview ? 'Delivered' : order.status;
     const mergedDeliverables = appendDeliverablesUnique(order.deliverables || [], newDeliverables);
+    const latestDeliverables = selectLastDeliveredFiles<DeliverableFile>(mergedDeliverables);
     const isInRevision = order.status === 'In Revision';
     const nextRevisionHistory =
       shouldSetReview && isInRevision
@@ -1241,8 +1306,8 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     await updateSupabaseBrief(orderId, {
       briefDataPatch: {
-        deliverableSummaries: buildDeliverableSummaries(mergedDeliverables),
-        deliverables: mergedDeliverables,
+        deliverableSummaries: buildDeliverableSummaries(latestDeliverables),
+        deliverables: latestDeliverables,
         finalPrintReadyUrls: [],
         downloadUnlocked: false,
         revisionHistory: nextRevisionHistory,
@@ -1278,9 +1343,19 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       briefDataDeleteKeys: ['finalFilesUrl', 'proofUrl'],
     });
 
+    if (latestDeliverables.length > 0) {
+      await cleanupSupersededFinalDeliverables({
+        orderId,
+        keepDeliverable: latestDeliverables[0],
+        protectedStoragePaths: [
+          publishedPreviewPath || order.watermarkedProofStoragePath,
+        ],
+      });
+    }
+
     if (shouldSetReview) {
       await triggerOrderStatusEmailIfNeeded(
-        { ...order, deliverables: mergedDeliverables },
+        { ...order, deliverables: latestDeliverables },
         order.status,
         nextStatus
       ).catch(() => {});
@@ -1327,11 +1402,15 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const resubmitEmailStage = shouldSendStatusEmail(order.status, 'Delivered');
     const clientEmailJsActive = isClientEmailJsConfigured();
+    const latestDeliverables = selectLastDeliveredFiles<DeliverableFile>(order.deliverables);
 
     await updateSupabaseBrief(orderId, {
       briefDataPatch: {
         status: 'Delivered',
         proofReadyAt: now,
+        deliverableSummaries: buildDeliverableSummaries(latestDeliverables),
+        deliverables: latestDeliverables,
+        finalPrintReadyUrls: [],
         downloadUnlocked: false,
         clientNotification: {
           type: 'order_delivered',
@@ -1352,7 +1431,19 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       },
     });
 
-    await triggerOrderStatusEmailIfNeeded(order, order.status, 'Delivered').catch(() => {});
+    if (latestDeliverables.length > 0) {
+      await cleanupSupersededFinalDeliverables({
+        orderId,
+        keepDeliverable: latestDeliverables[0],
+        protectedStoragePaths: [order.watermarkedProofStoragePath],
+      });
+    }
+
+    await triggerOrderStatusEmailIfNeeded(
+      { ...order, deliverables: latestDeliverables },
+      order.status,
+      'Delivered'
+    ).catch(() => {});
     await refreshSupabaseOrders();
   };
 

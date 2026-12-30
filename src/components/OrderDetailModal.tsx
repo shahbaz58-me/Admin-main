@@ -63,6 +63,7 @@ import {
   triggerAuthorizedFileDownload,
   uploadOrderStorageObject,
 } from '../lib/supabaseStorage';
+import { selectLastDeliveredFiles } from '../lib/syncMappers';
 import { useAuth } from '../context/AuthContext';
 import { useOrders } from '../context/OrderContext';
 import { useOrderMessages } from '../hooks/useOrderMessages';
@@ -797,6 +798,10 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
     }
   };
 
+  const latestDeliverable = selectLastDeliveredFiles<DeliverableFile>(
+    order.deliverables || []
+  )[0];
+
   const handleDownloadAllDeliverables = async () => {
     const validFiles = (order.deliverables || []).filter(
       (d) => isValidOrderStoragePath(d.storagePath) || isSafeExternalUrl(d.url)
@@ -805,13 +810,16 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
       showError('No valid deliverable download links found.');
       return;
     }
-    for (let idx = 0; idx < validFiles.length; idx++) {
-      await downloadAdminDeliverable(validFiles[idx]);
-      if (idx < validFiles.length - 1) {
+    const targetFiles = selectLastDeliveredFiles<DeliverableFile>(validFiles);
+    for (let idx = 0; idx < targetFiles.length; idx++) {
+      await downloadAdminDeliverable(targetFiles[idx]);
+      if (idx < targetFiles.length - 1) {
         await new Promise((r) => setTimeout(r, 250));
       }
     }
-    showSuccess(`Initiated download for ${validFiles.length} deliverable file(s).`);
+    showSuccess(
+      `Initiated download for last delivered file (${targetFiles[0].name}).`
+    );
   };
 
   const handleSaveNotes = async () => {
@@ -1025,14 +1033,14 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                     . Further revisions and edits are locked.
                   </span>
                 </div>
-                {(order.deliverables?.length || 0) > 0 && (
+                {latestDeliverable && (
                   <button
                     type="button"
                     onClick={handleDownloadAllDeliverables}
                     className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-2xs cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Download All Files ({order.deliverables.length})</span>
+                    <span>Download Last Deliverable</span>
                   </button>
                 )}
               </div>
@@ -2077,18 +2085,23 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
               {/* Minimal Past Deliveries List */}
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                    Past Deliveries ({order.deliverables?.length || 0})
-                  </h3>
-                  {(order.deliverables?.length || 0) > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                      Past Deliveries ({order.deliverables?.length || 0})
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Only the last delivered file is unlocked for client download after order acceptance.
+                    </p>
+                  </div>
+                  {latestDeliverable && (
                     <button
                       type="button"
                       onClick={handleDownloadAllDeliverables}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-black/[0.06] rounded-xl transition-colors cursor-pointer"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>Download All</span>
+                      <span>Download Latest</span>
                     </button>
                   )}
                 </div>
@@ -2112,6 +2125,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                       const isProofMatch =
                         validUrl &&
                         (deliv.url === order.proofUrl || deliv.url === order.watermarkedProofUrl);
+                      const isLatestClientDownload = latestDeliverable?.id === deliv.id;
                       return (
                         <div
                           key={deliv.id}
@@ -2126,6 +2140,15 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                                 <span className="text-xs font-semibold text-slate-900 truncate font-mono">
                                   {deliv.name}
                                 </span>
+                                {isLatestClientDownload ? (
+                                  <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200/70 px-2 py-0.5 rounded-full">
+                                    Client Download (Last Delivered)
+                                  </span>
+                                ) : (
+                                  <span className="text-[11px] font-medium text-slate-500 bg-slate-100 border border-slate-200/70 px-2 py-0.5 rounded-full">
+                                    Superseded
+                                  </span>
+                                )}
                                 {isProofMatch && (
                                   <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200/70 px-2 py-0.5 rounded-full">
                                     Preview

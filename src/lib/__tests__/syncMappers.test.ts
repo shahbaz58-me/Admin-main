@@ -5,6 +5,8 @@ import {
   buildOrderUpdateFromClientBrief,
   isOrderDownloadUnlocked,
   isSyncEcho,
+  selectLastDeliveredFiles,
+  selectLastFinalPrintReadyUrls,
 } from '../syncMappers';
 
 describe('Brief Sync Mappers & Client Isolation', () => {
@@ -177,5 +179,104 @@ describe('Brief Sync Mappers & Client Isolation', () => {
     expect(patch!.clientPaymentReference).toBe('ZELLE-88412');
     expect(patch!.paymentStatus).toBeUndefined();
     expect(patch!.paymentVerifiedAt).toBeUndefined();
+  });
+
+  it('exposes ONLY the last delivered file (not all historical delivered files) after client acceptance', () => {
+    const multiDeliverables = [
+      {
+        id: 'deliv_1',
+        name: 'draft_v1.ai',
+        url: 'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/o2/deliverables/draft_v1.ai',
+        version: 1,
+        fileType: 'Vector AI',
+        fileSize: '3.1 MB',
+        uploadedAt: '2026-05-01T10:00:00.000Z',
+        notes: 'Initial delivery',
+      },
+      {
+        id: 'deliv_2',
+        name: 'revised_v2.ai',
+        url: 'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/o2/deliverables/revised_v2.ai',
+        version: 2,
+        fileType: 'Vector AI',
+        fileSize: '3.4 MB',
+        uploadedAt: '2026-05-02T12:00:00.000Z',
+        notes: 'First revision',
+      },
+      {
+        id: 'deliv_3',
+        name: 'final_v3.ai',
+        url: 'https://gjafmjbsnkkoofxhybky.supabase.co/storage/v1/object/sign/deliverables/briefs/o2/deliverables/final_v3.ai',
+        version: 3,
+        fileType: 'Vector AI',
+        fileSize: '3.8 MB',
+        uploadedAt: '2026-05-03T15:30:00.000Z',
+        notes: 'Final approved artwork',
+      },
+    ];
+
+    expect(selectLastDeliveredFiles(multiDeliverables)).toEqual([multiDeliverables[2]]);
+    expect(
+      selectLastFinalPrintReadyUrls(
+        multiDeliverables.map((d) => d.url),
+        selectLastDeliveredFiles(multiDeliverables)
+      )
+    ).toEqual([multiDeliverables[2].url]);
+
+    const adminOrder = {
+      orderNumber: 'PRA-5002',
+      clientName: 'Client Studio',
+      clientEmail: 'buyer@studio.com',
+      designName: 'Eagle Crest',
+      status: 'Completed',
+      paymentStatus: 'Paid',
+      acceptedAt: '2026-05-04T09:00:00.000Z',
+      deliverables: multiDeliverables,
+      finalPrintReadyUrls: multiDeliverables.map((d) => d.url),
+      finalFilesUrl: multiDeliverables[2].url,
+    };
+
+    const syncedNew = buildNewClientBriefFromAdminOrder(
+      adminOrder,
+      'o2',
+      '2026-05-04T09:00:01.000Z',
+      'admin_sync:tok_3'
+    );
+    expect(syncedNew).not.toBeNull();
+    expect(syncedNew!.deliverables).toEqual([multiDeliverables[2]]);
+    expect(syncedNew!.finalPrintReadyUrls).toEqual([multiDeliverables[2].url]);
+    expect(syncedNew!.deliverableSummaries).toEqual([
+      {
+        id: 'deliv_3',
+        name: 'final_v3.ai',
+        version: 3,
+        fileType: 'Vector AI',
+        fileSize: '3.8 MB',
+        uploadedAt: '2026-05-03T15:30:00.000Z',
+        notes: 'Final approved artwork',
+      },
+    ]);
+
+    const existingBriefBeforeAccept = {
+      status: 'Delivered',
+      paymentStatus: 'Paid',
+      deliverables: [],
+      deliverableSummaries: [],
+      finalPrintReadyUrls: [],
+      downloadUnlocked: false,
+    };
+    const updatePatch = buildClientBriefUpdateFromAdminOrder(
+      adminOrder,
+      { ...adminOrder, status: 'Delivered', acceptedAt: undefined },
+      existingBriefBeforeAccept,
+      '2026-05-04T09:00:01.000Z',
+      'admin_sync:tok_4'
+    );
+    expect(updatePatch).not.toBeNull();
+    expect(updatePatch!.downloadUnlocked).toBe(true);
+    expect(updatePatch!.deliverables).toEqual([multiDeliverables[2]]);
+    expect(updatePatch!.finalPrintReadyUrls).toEqual([multiDeliverables[2].url]);
+    expect(updatePatch!.deliverableSummaries).toHaveLength(1);
+    expect((updatePatch!.deliverableSummaries as Array<{ id: string }>)[0].id).toBe('deliv_3');
   });
 });

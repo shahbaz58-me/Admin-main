@@ -533,6 +533,78 @@ export function isOrderDownloadUnlocked(orderData: Record<string, unknown>): boo
   return normalizedStatus === 'Completed' || hasAcceptedAt;
 }
 
+export function selectLastDeliveredFiles<T extends object>(
+  rawDeliverables: unknown
+): T[] {
+  if (!Array.isArray(rawDeliverables) || rawDeliverables.length === 0) {
+    return [];
+  }
+
+  let bestItem: T | null = null;
+  let bestVersion = -Infinity;
+  let bestTimestamp = -Infinity;
+  let bestIndex = -1;
+
+  for (let i = 0; i < rawDeliverables.length; i++) {
+    const candidate = rawDeliverables[i];
+    if (!candidate || typeof candidate !== 'object') continue;
+    const record = candidate as Record<string, unknown>;
+
+    const version =
+      typeof record.version === 'number' && Number.isFinite(record.version)
+        ? record.version
+        : 0;
+    const rawTs = record.uploadedAt ?? record.createdAt ?? record.created_at;
+    const parsedTs =
+      typeof rawTs === 'string' || typeof rawTs === 'number'
+        ? Date.parse(parseSyncTimestamp(rawTs, ''))
+        : NaN;
+    const ts = Number.isFinite(parsedTs) ? parsedTs : -Infinity;
+
+    const isNewer =
+      bestItem === null ||
+      version > bestVersion ||
+      (version === bestVersion && ts > bestTimestamp) ||
+      (version === bestVersion && ts === bestTimestamp && i > bestIndex);
+
+    if (isNewer) {
+      bestItem = candidate as T;
+      bestVersion = version;
+      bestTimestamp = ts;
+      bestIndex = i;
+    }
+  }
+
+  return bestItem ? [bestItem] : [];
+}
+
+export function selectLastFinalPrintReadyUrls(
+  rawFinalUrls: unknown,
+  latestDeliverables: unknown[]
+): string[] {
+  for (const item of latestDeliverables) {
+    if (item && typeof item === 'object') {
+      const url = cleanString((item as Record<string, unknown>).url, 2048);
+      if (url) {
+        return [url];
+      }
+    }
+  }
+
+  if (!Array.isArray(rawFinalUrls) || rawFinalUrls.length === 0) {
+    return [];
+  }
+
+  const validUrls = rawFinalUrls
+    .map((u) => cleanString(u, 2048))
+    .filter((u) => Boolean(u));
+  if (validUrls.length === 0) {
+    return [];
+  }
+
+  return [validUrls[validUrls.length - 1]];
+}
+
 export function buildDeliverableSummaries(
   rawDeliverables: unknown
 ): Array<{
@@ -545,6 +617,7 @@ export function buildDeliverableSummaries(
   notes?: string;
 }> {
   if (!Array.isArray(rawDeliverables)) return [];
+  const latestOnly = selectLastDeliveredFiles<Record<string, unknown>>(rawDeliverables);
   const summaries: Array<{
     id: string;
     name: string;
@@ -555,10 +628,8 @@ export function buildDeliverableSummaries(
     notes?: string;
   }> = [];
 
-  for (let i = 0; i < rawDeliverables.length; i++) {
-    const item = rawDeliverables[i];
-    if (!item || typeof item !== 'object') continue;
-    const d = item as Record<string, unknown>;
+  for (let i = 0; i < latestOnly.length; i++) {
+    const d = latestOnly[i];
     const summary: {
       id: string;
       name: string;
@@ -677,17 +748,16 @@ export function buildNewClientBriefFromAdminOrder(
     paymentInstructions: cleanString(orderData.paymentInstructions, 2000),
     paymentStatus,
     deliverableSummaries: buildDeliverableSummaries(orderData.deliverables),
-    deliverables:
-      downloadUnlocked && Array.isArray(orderData.deliverables)
-        ? orderData.deliverables
-        : [],
+    deliverables: downloadUnlocked ? selectLastDeliveredFiles(orderData.deliverables) : [],
     proofUrl: cleanString(orderData.proofUrl, 2048),
     finalFilesUrl: downloadUnlocked ? cleanString(orderData.finalFilesUrl, 2048) : '',
     watermarkedProofUrl: cleanString(orderData.watermarkedProofUrl, 2048),
-    finalPrintReadyUrls:
-      downloadUnlocked && Array.isArray(orderData.finalPrintReadyUrls)
-        ? orderData.finalPrintReadyUrls
-        : [],
+    finalPrintReadyUrls: downloadUnlocked
+      ? selectLastFinalPrintReadyUrls(
+          orderData.finalPrintReadyUrls,
+          selectLastDeliveredFiles(orderData.deliverables)
+        )
+      : [],
     downloadUnlocked,
     revisionHistory: Array.isArray(orderData.revisionHistory)
       ? orderData.revisionHistory
@@ -807,8 +877,19 @@ export function buildClientBriefUpdateFromAdminOrder(
       continue;
     }
 
-    if (field === 'deliverables' || field === 'finalPrintReadyUrls') {
-      const targetVal = downloadUnlocked ? newOrder[field] : [];
+    if (field === 'deliverables') {
+      const targetVal = downloadUnlocked ? selectLastDeliveredFiles(newOrder.deliverables) : [];
+      if (JSON.stringify(targetVal) !== JSON.stringify(existingBrief[field] ?? [])) {
+        updatePayload[field] = targetVal;
+      }
+      continue;
+    }
+
+    if (field === 'finalPrintReadyUrls') {
+      const latestDeliverables = selectLastDeliveredFiles(newOrder.deliverables);
+      const targetVal = downloadUnlocked
+        ? selectLastFinalPrintReadyUrls(newOrder.finalPrintReadyUrls, latestDeliverables)
+        : [];
       if (JSON.stringify(targetVal) !== JSON.stringify(existingBrief[field] ?? [])) {
         updatePayload[field] = targetVal;
       }
