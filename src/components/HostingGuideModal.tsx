@@ -17,7 +17,7 @@ export const HostingGuideModal: React.FC = () => {
   };
 
   const envTemplate = `VITE_SUPABASE_URL=https://gjafmjbsnkkoofxhybky.supabase.co
-VITE_SUPABASE_ANON_KEY=sb_publishable_a-_vh2tKHtGhP6qY2Wh0BA_R7_KV297`;
+VITE_SUPABASE_ANON_KEY=<your-supabase-legacy-anon-jwt>`;
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
@@ -75,6 +75,9 @@ VITE_SUPABASE_ANON_KEY=sb_publishable_a-_vh2tKHtGhP6qY2Wh0BA_R7_KV297`;
             <pre className="font-mono text-xs text-slate-800 bg-white p-3 rounded-lg border border-slate-200 overflow-x-auto">
               {envTemplate}
             </pre>
+            <p className="text-xs text-slate-600">
+              Use the Supabase <strong>Legacy anon JWT</strong> (starts with <code className="font-mono">eyJ...</code>). Do not use <code className="font-mono">sb_publishable_*</code> keys.
+            </p>
           </div>
 
           <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
@@ -118,12 +121,12 @@ VITE_SUPABASE_ANON_KEY=sb_publishable_a-_vh2tKHtGhP6qY2Wh0BA_R7_KV297`;
           <div className="flex items-center justify-between">
             <h4 className="font-bold text-slate-900 flex items-center gap-2">
               <Zap className="w-5 h-5 text-sky-600" />
-              <span>Option 2: Vercel (Static SPA)</span>
+              <span>Option 2: Cloudflare Pages / Vercel (Static SPA)</span>
             </h4>
             <span className="text-xs text-emerald-700 font-mono font-semibold">Instant Deploy</span>
           </div>
           <p className="text-slate-600 leading-relaxed text-xs">
-            Push this codebase to a private GitHub repository, connect Vercel, set <code className="font-mono">VITE_SUPABASE_*</code> env vars, and deploy.
+            Deploy <code className="font-mono">dist</code> with the included <code className="font-mono">functions/_supabase/[[path]].js</code> proxy, set <code className="font-mono">VITE_SUPABASE_*</code>, and set <code className="font-mono">VITE_EMAILJS_*</code> for client-side email notifications.
           </p>
           <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 font-mono text-xs text-slate-800 space-y-1">
             <div>Build Command: <span className="text-emerald-700 font-bold">npm run build</span></div>

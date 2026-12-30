@@ -1126,7 +1126,9 @@ var SENSITIVE_BRIEF_DATA_KEYS = [
 function getSupabaseServerConfig() {
   const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || DEFAULT_SUPABASE_URL2).replace(/\/+$/, "");
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
-  const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY2).trim();
+  const configuredAnonKey2 = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || "").trim();
+  const hasUnsupportedAnonKey = configuredAnonKey2.startsWith("sb_publishable_") || configuredAnonKey2.startsWith("sb_secret_");
+  const anonKey = configuredAnonKey2 && !hasUnsupportedAnonKey ? configuredAnonKey2 : url === DEFAULT_SUPABASE_URL2 ? DEFAULT_SUPABASE_ANON_KEY2 : "";
   return { url, serviceRoleKey, anonKey };
 }
 function createServerSupabaseClient(bearerToken) {

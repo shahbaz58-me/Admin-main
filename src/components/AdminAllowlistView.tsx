@@ -108,6 +108,9 @@ export const AdminAllowlistView: React.FC = () => {
       setAdmins(Array.from(merged.values()));
     } catch (err) {
       console.warn('Could not load Supabase admin directory:', err);
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Could not load Supabase admin directory.'
+      );
     } finally {
       setLoading(false);
     }
@@ -248,7 +251,17 @@ export const AdminAllowlistView: React.FC = () => {
         .update({ role: 'client', updated_at: new Date().toISOString() })
         .eq('id', revokeTarget.id);
 
-      if (profileErr) throw profileErr;
+      if (profileErr) {
+        try {
+          await client
+            .from('admins')
+            .update({ is_active: true, updated_at: new Date().toISOString() })
+            .eq('user_id', revokeTarget.id);
+        } catch {
+          // Best-effort rollback of admins.is_active on profile update failure
+        }
+        throw profileErr;
+      }
 
       setSuccessMsg(`Revoked admin access for ${revokeTarget.email}.`);
       setRevokeTarget(null);

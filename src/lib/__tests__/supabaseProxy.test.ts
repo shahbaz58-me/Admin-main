@@ -128,8 +128,40 @@ describe('Admin Supabase Pages proxy', () => {
     expect(body.message).toMatch(/timed out/i);
     expect(body.request_id).toBeTruthy();
     expect(response.headers.get('X-Request-ID')).toBe(body.request_id);
+    expect(response.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(response.headers.get('Referrer-Policy')).toBe('strict-origin-when-cross-origin');
     expect(response.headers.get('Cache-Control')).toBe('no-store');
     expect(records.some((record) => record.event === 'upstream_fetch_failed' && record.timed_out)).toBe(true);
     expect(upstreamFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects oversized requests above 55 MiB with 413 before contacting upstream', async () => {
+    const upstreamFetch = vi.fn();
+    vi.stubGlobal('fetch', upstreamFetch);
+
+    // 1. Declared Content-Length over 55 MiB
+    const oversizedHeaderResp = await onRequest({
+      request: new Request(`${ADMIN_ORIGIN}/_supabase/storage/v1/object/deliverables/file.zip`, {
+        method: 'POST',
+        headers: {
+          'Content-Length': String(56 * 1024 * 1024),
+          'Content-Type': 'application/octet-stream',
+        },
+        body: 'small-placeholder',
+      }),
+    });
+    expect(oversizedHeaderResp.status).toBe(413);
+    expect(oversizedHeaderResp.headers.get('X-Content-Type-Options')).toBe('nosniff');
+
+    // 2. Actual body over 55 MiB without trusting Content-Length
+    const largeBuffer = new Uint8Array(55 * 1024 * 1024 + 1024);
+    const oversizedBodyResp = await onRequest({
+      request: new Request(`${ADMIN_ORIGIN}/_supabase/storage/v1/object/deliverables/file.zip`, {
+        method: 'POST',
+        body: largeBuffer,
+      }),
+    });
+    expect(oversizedBodyResp.status).toBe(413);
+    expect(upstreamFetch).not.toHaveBeenCalled();
   });
 });

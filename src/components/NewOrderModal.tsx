@@ -10,7 +10,7 @@ import {
   validateNumberOfRevisions,
   validateQuoteAmount,
 } from '../lib/validation';
-import { parseApiResponse } from '../lib/apiHelper';
+import { sendBriefInvitationEmail } from '../lib/emailjs';
 
 interface NewOrderModalProps {
   onClose: () => void;
@@ -73,32 +73,36 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({ onClose, onSuccess
       const resolvedStatus =
         statusLabel || (parsedAmount > 0 || Boolean(cleanLink) ? 'Payment Pending' : 'Under Review');
 
-      const res = await fetch('/api/briefs/send-invitation', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          orderId,
-          clientEmail: email.trim().toLowerCase(),
-          clientName: name.trim(),
-          designName: title.trim(),
-          quoteAmount: parsedAmount,
-          paymentLink: cleanLink,
-          status: resolvedStatus,
-        }),
+      const dispatchResult = await sendBriefInvitationEmail({
+        orderId,
+        clientEmail: email.trim().toLowerCase(),
+        clientName: name.trim(),
+        designName: title.trim(),
+        quoteAmount: parsedAmount,
+        paymentLink: cleanLink,
+        status: resolvedStatus,
+        idToken,
       });
-      const data = await parseApiResponse<{
-        success?: boolean;
-        error?: string;
-        sentAt?: string;
-      }>(res, '/api/briefs/send-invitation', { allowIamUnavailable: false });
+
+      if (dispatchResult.sent) {
+        await recordEmailDispatchStatus(orderId, {
+          emailSent: true,
+          emailSentAt: dispatchResult.sentAt,
+        });
+        onSuccess(orderId);
+        return;
+      }
+
+      const notice =
+        dispatchResult.error ||
+        dispatchResult.reason ||
+        'Automated email dispatch is not configured on this host.';
       await recordEmailDispatchStatus(orderId, {
-        emailSent: true,
-        emailSentAt: data.sentAt || new Date().toISOString(),
+        emailSent: false,
+        emailDeliveryError: notice,
       });
-      onSuccess(orderId);
+      setEmailError(notice);
+      setCreatedOrderId(orderId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to deliver invitation email.';
       await recordEmailDispatchStatus(orderId, {

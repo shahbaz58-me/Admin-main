@@ -1389,9 +1389,6 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         .eq('brief_id', orderId)
         .eq('storage_path', target.storagePath);
       if (deleteError) throw deleteError;
-      if (isValidOrderStoragePath(target.storagePath)) {
-        await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, target.storagePath);
-      }
     }
 
     await updateSupabaseBrief(orderId, {
@@ -1404,6 +1401,12 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         lastSyncedBy: 'admin_panel',
       },
     });
+
+    if (target.storagePath && isValidOrderStoragePath(target.storagePath)) {
+      await removePrivateFile(STORAGE_BUCKET_DELIVERABLES, target.storagePath).catch((err) => {
+        console.warn('Could not delete removed deliverable object from storage:', err);
+      });
+    }
     await refreshSupabaseOrders();
   };
 
@@ -1603,9 +1606,37 @@ export const OrderProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const orderId = crypto.randomUUID();
     const now = new Date().toISOString();
 
+    let resolvedClientUid =
+      typeof orderData.clientUid === 'string' ? orderData.clientUid.trim() : '';
+    const normalizedClientEmail =
+      typeof orderData.clientEmail === 'string'
+        ? orderData.clientEmail.trim().toLowerCase()
+        : '';
+
+    if (!resolvedClientUid && normalizedClientEmail) {
+      try {
+        const { data: matchedProfile } = await client
+          .from('profiles')
+          .select('id')
+          .ilike('email', normalizedClientEmail)
+          .order('created_at', { ascending: true })
+          .limit(1)
+          .maybeSingle();
+        if (matchedProfile?.id) {
+          resolvedClientUid = matchedProfile.id;
+        }
+      } catch {
+        // Non-blocking lookup: fall back cleanly if profile lookup is unavailable
+      }
+    }
+
+    const effectiveOrderData = resolvedClientUid
+      ? { ...orderData, clientUid: resolvedClientUid }
+      : orderData;
+
     const { orderNumber, documentData, briefInsert } = buildNewBriefSupabasePayload({
       orderId,
-      orderData,
+      orderData: effectiveOrderData,
       existingOrders: orders,
       fallbackClientId: user?.uid || '',
       now,

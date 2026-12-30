@@ -254,31 +254,56 @@ export async function sendOrderStatusEmailNotification(params: {
           portalUrl: cfg.portalUrl,
         }),
       });
-      if (resp.status === 503) {
+      if (resp.status === 404 || resp.status === 405 || resp.status === 501 || resp.status === 503) {
         const contentType = (resp.headers.get('content-type') || '').toLowerCase();
         const rawText = await resp.text();
         const isHtml =
           contentType.includes('text/html') ||
           rawText.trim().toLowerCase().startsWith('<!doctype') ||
           /<html[\s>]/i.test(rawText);
-        if (isHtml) {
-          throw new Error(
-            'API operation failed: Received HTML response from /api/orders/notify-status (HTTP 503). Expected JSON.'
-          );
+        if (isHtml || resp.status === 404 || resp.status === 405 || resp.status === 501) {
+          return {
+            sent: false,
+            skipped: true,
+            stage,
+            reason:
+              'Automated status email backend (/api/orders/notify-status) is not available on this static host. Configure VITE_EMAILJS_* environment variables to send status emails directly.',
+          };
         }
-        let json503: { error?: string } = {};
+        let jsonErr: { error?: string } = {};
         try {
-          json503 = JSON.parse(rawText) as { error?: string };
+          jsonErr = JSON.parse(rawText) as { error?: string };
         } catch {
           throw new Error(
-            'API operation failed: Malformed JSON response received from /api/orders/notify-status (HTTP 503).'
+            `API operation failed: Malformed JSON response received from /api/orders/notify-status (HTTP ${resp.status}).`
           );
         }
         return {
           sent: false,
           skipped: true,
           stage,
-          reason: json503.error || 'Email notification provider not configured.',
+          reason: jsonErr.error || 'Email notification provider not configured.',
+        };
+      }
+      const clonedResp = resp.clone();
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html')) {
+        return {
+          sent: false,
+          skipped: true,
+          stage,
+          reason:
+            'Automated status email backend (/api/orders/notify-status) is unavailable on this static host. Configure VITE_EMAILJS_* environment variables to enable status emails.',
+        };
+      }
+      const previewText = (await clonedResp.text()).trim().toLowerCase();
+      if (previewText.startsWith('<!doctype') || /^<html[\s>]/i.test(previewText)) {
+        return {
+          sent: false,
+          skipped: true,
+          stage,
+          reason:
+            'Automated status email backend (/api/orders/notify-status) is unavailable on this static host. Configure VITE_EMAILJS_* environment variables to enable status emails.',
         };
       }
       const json = await parseApiResponse<{
@@ -309,4 +334,194 @@ export async function sendOrderStatusEmailNotification(params: {
     stage,
     reason: 'EmailJS client credentials not configured.',
   };
+}
+
+export type BriefInvitationDispatchResult =
+  | {
+      sent: true;
+      provider: 'emailjs' | 'sendgrid' | 'mailgun';
+      sentAt: string;
+    }
+  | {
+      sent: false;
+      skipped: boolean;
+      reason?: string;
+      error?: string;
+    };
+
+export async function sendBriefInvitationEmail(params: {
+  orderId: string;
+  orderNumber?: string;
+  clientEmail: string;
+  clientName: string;
+  designName: string;
+  quoteAmount: number;
+  paymentLink?: string;
+  status: string;
+  idToken?: string | null;
+  configOverride?: Partial<ClientEmailJsConfig>;
+  emailJsSender?: (
+    serviceId: string,
+    templateId: string,
+    templateParams: Record<string, unknown>,
+    options: { publicKey: string }
+  ) => Promise<unknown>;
+  fetchImpl?: typeof fetch;
+}): Promise<BriefInvitationDispatchResult> {
+  const cleanEmail = (params.clientEmail || '').trim().toLowerCase();
+  if (!isValidEmail(cleanEmail)) {
+    return {
+      sent: false,
+      skipped: true,
+      reason: 'Valid client email address is required for email notification.',
+    };
+  }
+
+  const cleanName = (params.clientName || '').trim().slice(0, 100) || 'Client';
+  const cleanTitle = (params.designName || '').trim().slice(0, 128) || 'Artwork Brief';
+  const cleanLink = (params.paymentLink || '').trim();
+  const normalizedQuote = Math.round((Number(params.quoteAmount) || 0) * 100) / 100;
+  const cfg = getClientEmailJsConfig(params.configOverride);
+
+  if (cfg.serviceId && cfg.templateId && cfg.publicKey) {
+    try {
+      const subject = `Artwork Brief Recorded: ${cleanTitle}${
+        params.orderNumber ? ` (${params.orderNumber})` : ''
+      }`;
+      const messageLines = [
+        `Your artwork brief "${cleanTitle}" has been recorded under status ${params.status}.`,
+        `Quoted Amount: $${normalizedQuote.toFixed(2)} USD.`,
+        cleanLink ? `Payment Link: ${cleanLink}` : '',
+        `View your project portal at ${cfg.portalUrl}.`,
+      ].filter(Boolean);
+      const message = messageLines.join(' ');
+
+      const sender = params.emailJsSender || emailjs.send;
+      await sender(
+        cfg.serviceId,
+        cfg.templateId,
+        {
+          to_email: cleanEmail,
+          client_email: cleanEmail,
+          to_name: cleanName,
+          client_name: cleanName,
+          order_id: params.orderId,
+          order_number: params.orderNumber || params.orderId,
+          design_name: cleanTitle,
+          project_name: cleanTitle,
+          status: params.status,
+          status_label: params.status,
+          quote_amount: `$${normalizedQuote.toFixed(2)} USD`,
+          payment_link: cleanLink,
+          subject: subject.slice(0, 160),
+          status_message: message,
+          message,
+          portal_url: cfg.portalUrl,
+          project_url: cfg.portalUrl,
+          deliverable_count: 0,
+          from_name: 'Press Ready Art Studio',
+          reply_to: 'no-reply@pressreadyart.com',
+        },
+        { publicKey: cfg.publicKey }
+      );
+
+      return {
+        sent: true,
+        provider: 'emailjs',
+        sentAt: new Date().toISOString(),
+      };
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'object' && err !== null && 'text' in err
+            ? String((err as { text?: unknown }).text)
+            : String(err);
+      return {
+        sent: false,
+        skipped: false,
+        error: message.slice(0, 500),
+      };
+    }
+  }
+
+  if (!params.idToken) {
+    return {
+      sent: false,
+      skipped: true,
+      reason: 'EmailJS credentials are not configured and no API session token was provided.',
+    };
+  }
+
+  try {
+    const fetchFn = params.fetchImpl || fetch;
+    const res = await fetchFn('/api/briefs/send-invitation', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.idToken}`,
+      },
+      body: JSON.stringify({
+        orderId: params.orderId,
+        orderNumber: params.orderNumber,
+        clientEmail: cleanEmail,
+        clientName: cleanName,
+        designName: cleanTitle,
+        quoteAmount: normalizedQuote,
+        paymentLink: cleanLink,
+        status: params.status,
+      }),
+    });
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const clonedText = (await res.clone().text()).trim();
+    const isHtmlFallback =
+      contentType.includes('text/html') ||
+      clonedText.toLowerCase().startsWith('<!doctype') ||
+      /<html[\s>]/i.test(clonedText);
+
+    if (isHtmlFallback || res.status === 404 || res.status === 405 || res.status === 501) {
+      return {
+        sent: false,
+        skipped: true,
+        reason:
+          'Brief saved in Supabase. Automated invitation email requires VITE_EMAILJS_* configured for browser dispatch or the Node.js email server (/api/briefs/send-invitation).',
+      };
+    }
+
+    if (res.status === 503) {
+      let parsed503: { error?: string } = {};
+      try {
+        parsed503 = JSON.parse(clonedText) as { error?: string };
+      } catch {
+        // fall through cleanly
+      }
+      return {
+        sent: false,
+        skipped: true,
+        reason:
+          parsed503.error ||
+          'Email provider is not configured on the server. Brief saved in Supabase; share the portal link with the client.',
+      };
+    }
+
+    const data = await parseApiResponse<{
+      success?: boolean;
+      provider?: 'emailjs' | 'sendgrid' | 'mailgun';
+      error?: string;
+      sentAt?: string;
+    }>(res, '/api/briefs/send-invitation', { allowIamUnavailable: false });
+
+    return {
+      sent: true,
+      provider: data.provider || 'sendgrid',
+      sentAt: data.sentAt || new Date().toISOString(),
+    };
+  } catch (err) {
+    return {
+      sent: false,
+      skipped: false,
+      error: err instanceof Error ? err.message : 'Failed to deliver invitation email.',
+    };
+  }
 }

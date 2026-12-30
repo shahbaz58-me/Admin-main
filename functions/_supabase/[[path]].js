@@ -1,6 +1,7 @@
 const SUPABASE_UPSTREAM_ORIGIN = 'https://gjafmjbsnkkoofxhybky.supabase.co';
 const AUTH_PROXY_PREFIX = '/_supabase';
 const UPSTREAM_TIMEOUT_MS = 20_000;
+const MAX_REQUEST_BODY_BYTES = 55 * 1024 * 1024;
 
 function createRequestId() {
   const cryptoApi = globalThis.crypto;
@@ -19,6 +20,8 @@ function jsonError(message, status, requestId) {
       headers: {
         'Cache-Control': 'no-store',
         'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'strict-origin-when-cross-origin',
         'X-Request-ID': requestId,
       },
     }
@@ -134,8 +137,32 @@ export async function onRequest({ request }) {
   headers.set('X-Request-ID', requestId);
 
   const methodHasBody = !['GET', 'HEAD', 'OPTIONS'].includes(request.method);
+  const declaredContentLength = Number(request.headers.get('content-length') || '');
+  if (
+    methodHasBody &&
+    Number.isFinite(declaredContentLength) &&
+    declaredContentLength > MAX_REQUEST_BODY_BYTES
+  ) {
+    logProxyEvent('request_rejected', {
+      ...logContext,
+      status: 413,
+      reason: 'payload_too_large',
+      declared_bytes: declaredContentLength,
+    });
+    return jsonError('Request payload exceeds the maximum allowed size.', 413, requestId);
+  }
+
   const bodyReadStartedAt = Date.now();
   const rawBody = methodHasBody ? await request.arrayBuffer() : undefined;
+  if (rawBody && rawBody.byteLength > MAX_REQUEST_BODY_BYTES) {
+    logProxyEvent('request_rejected', {
+      ...logContext,
+      status: 413,
+      reason: 'payload_too_large',
+      body_bytes: rawBody.byteLength,
+    });
+    return jsonError('Request payload exceeds the maximum allowed size.', 413, requestId);
+  }
   const body = rawBody && rawBody.byteLength > 0 ? rawBody : undefined;
 
   logProxyEvent('request_body_buffered', {
@@ -170,6 +197,8 @@ export async function onRequest({ request }) {
     const responseHeaders = new Headers(upstreamResponse.headers);
     responseHeaders.set('Cache-Control', 'no-store');
     responseHeaders.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    responseHeaders.set('X-Content-Type-Options', 'nosniff');
+    responseHeaders.set('Referrer-Policy', 'strict-origin-when-cross-origin');
     responseHeaders.set('X-Request-ID', requestId);
     responseHeaders.set('Server-Timing', `supabase_upstream;dur=${timeToHeadersMs}`);
 

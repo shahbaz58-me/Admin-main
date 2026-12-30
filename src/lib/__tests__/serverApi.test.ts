@@ -595,5 +595,73 @@ describe('Express Privileged Order API Authorization & Workflow (Supabase)', () 
     expect(unverifiedJson.reason).toBe('payment_unverified');
     expect(briefsStore.ord_unverified).toBeUndefined();
   });
+
+  it('fails closed on /api/auth/admin-login when upstream admin-login Edge Function errors or is unreachable', async () => {
+    const { adapter } = createMockSupabaseAdapter();
+    const { server, baseUrl } = await startTestServer(adapter, tokens);
+    activeServers.push(server);
+
+    const originalFetch = globalThis.fetch;
+    let upstreamMode: '404' | '500' | 'throw' = '404';
+    const upstreamCalls: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith(baseUrl)) {
+        return originalFetch(input, init);
+      }
+      upstreamCalls.push(url);
+      if (upstreamMode === 'throw') {
+        throw new Error('Upstream connection refused');
+      }
+      return new Response(JSON.stringify({ error: `Upstream returned ${upstreamMode}` }), {
+        status: Number(upstreamMode),
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      // 1. Upstream 404 must NOT issue a local-fallback challenge
+      upstreamMode = '404';
+      const challengeResp = await originalFetch(`${baseUrl}/api/auth/admin-login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'challenge' }),
+      });
+      expect(challengeResp.status).toBe(404);
+      const challengeJson = (await challengeResp.json()) as { challenge?: unknown; error?: string };
+      expect(challengeJson.challenge).toBeUndefined();
+      expect(challengeJson.error).toContain('Upstream returned 404');
+
+      // 2. Upstream 500 must NOT bypass password verification or mint a session
+      upstreamMode = '500';
+      const login500Resp = await originalFetch(`${baseUrl}/api/auth/admin-login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'pressadmin', password: 'wrong-password' }),
+      });
+      expect(login500Resp.status).toBe(500);
+      const login500Json = (await login500Resp.json()) as { session?: unknown; error?: string };
+      expect(login500Json.session).toBeUndefined();
+
+      // 3. Upstream network exception returns 502 fail-closed without touching auth admin APIs
+      upstreamMode = 'throw';
+      const loginThrowResp = await originalFetch(`${baseUrl}/api/auth/admin-login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'pressadmin', password: 'wrong-password' }),
+      });
+      expect(loginThrowResp.status).toBe(502);
+      const loginThrowJson = (await loginThrowResp.json()) as { session?: unknown; error?: string };
+      expect(loginThrowJson.session).toBeUndefined();
+      expect(loginThrowJson.error).toContain('temporarily unreachable');
+
+      // Ensure every call went exclusively to the Supabase admin-login Edge Function
+      expect(upstreamCalls).toHaveLength(3);
+      expect(upstreamCalls.every((u) => u.endsWith('/functions/v1/admin-login'))).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
 
